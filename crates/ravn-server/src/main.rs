@@ -32,6 +32,18 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_env()?;
     init_tracing(&config);
 
+    if config.insecure_no_auth {
+        const WARNING: &str =
+            "RAVN_INSECURE_NO_AUTH=1 allows the API to start without authentication";
+        tracing::warn!("{WARNING}");
+        tokio::spawn(async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                tracing::warn!("{WARNING}");
+            }
+        });
+    }
+
     if config::is_airgapped() {
         tracing::info!(
             "RAVN_AIRGAPPED=1 — air-gapped mode active: \
@@ -51,7 +63,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(url = %config.nats_url, "NATS connected");
 
     let (events_tx, _) = tokio::sync::broadcast::channel(256);
-    if config.admin_token.is_some() || config.viewer_token.is_some() {
+    if config.admin_token.is_some() || config.viewer_token.is_some() || config.oidc.is_some() {
         tracing::info!("API auth enabled (bearer token + RBAC)");
     } else {
         tracing::warn!("API auth disabled — set RAVN_ADMIN_TOKEN / RAVN_VIEWER_TOKEN to enable");

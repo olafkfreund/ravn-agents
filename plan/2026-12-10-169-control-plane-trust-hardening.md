@@ -453,6 +453,12 @@ fault will produce a new proposal.
 
 ## Evidence
 
+- 1 red: `cargo test -p ravn-server config::` before the change → error[E0425] cannot find function `validate_auth`/`auth_token` (reported by Codex run 27ca1910; not re-run by the manager)
+- 1: `cargo test -p ravn-server config::` → 3 passed; 0 failed
+- 1: `nix eval …demo-control-plane / airgap-control-plane …toplevel.drvPath` → both evaluate
+- 1: demo-control-plane with `insecureNoAuth = lib.mkForce false` → "Failed assertions: A public services.ravn.controlPlane.bind requires adminTokenFile, viewerTokenFile, user OIDC, or insecureNoAuth."
+- 1: `docker compose -f dist/docker-compose/docker-compose.quickstart.yml config` → fails without RAVN_ADMIN_TOKEN, passes with it
+- O1: same commands as step 1
 - 3 red: `cargo test -p ravn-server policy::` → `guarded_never_auto_executes` FAILED (left: Auto, right: Approve)
 - 3: `cargo test -p ravn-server policy::` → 12 passed; 0 failed
 

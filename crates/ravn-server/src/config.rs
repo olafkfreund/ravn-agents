@@ -19,6 +19,8 @@ pub struct Config {
     pub admin_token: Option<String>,
     /// Bearer token granting read-only API access. `RAVN_VIEWER_TOKEN`.
     pub viewer_token: Option<String>,
+    /// Explicit opt-in to allow public binds without API authentication.
+    pub insecure_no_auth: bool,
     /// Agent enrollment config (#19). `Some` only when the bootstrap token and
     /// CA cert/key are all provided.
     pub enroll: Option<EnrollConfig>,
@@ -175,6 +177,39 @@ pub struct EnrollConfig {
     pub cert_ttl_days: i64,
 }
 
+fn auth_token(
+    name: &str,
+    token: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(value) = token(name) {
+        return Ok(Some(value));
+    }
+    let file_key = format!("{name}_FILE");
+    let Some(path) = token(&file_key) else {
+        return Ok(None);
+    };
+    let contents = std::fs::read_to_string(path).with_context(|| format!("reading {file_key}"))?;
+    let value = contents.trim();
+    anyhow::ensure!(!value.is_empty(), "{file_key} contains an empty token");
+    Ok(Some(value.to_owned()))
+}
+
+fn validate_auth(
+    bind: SocketAddr,
+    has_admin: bool,
+    has_viewer: bool,
+    has_oidc: bool,
+    insecure: bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        bind.ip().is_loopback() || has_admin || has_viewer || has_oidc || insecure,
+        "non-loopback RAVN_BIND {bind} requires RAVN_ADMIN_TOKEN or RAVN_VIEWER_TOKEN \
+         (or their _FILE variants), or user OIDC. Bind to loopback or explicitly set \
+         RAVN_INSECURE_NO_AUTH=1 for development."
+    );
+    Ok(())
+}
+
 impl Config {
     /// Build configuration from environment variables, applying defaults.
     pub fn from_env() -> anyhow::Result<Self> {
@@ -192,8 +227,9 @@ impl Config {
             std::env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".to_string());
 
         let token = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let admin_token = token("RAVN_ADMIN_TOKEN");
-        let viewer_token = token("RAVN_VIEWER_TOKEN");
+        let admin_token = auth_token("RAVN_ADMIN_TOKEN", &token)?;
+        let viewer_token = auth_token("RAVN_VIEWER_TOKEN", &token)?;
+        let insecure_no_auth = token("RAVN_INSECURE_NO_AUTH").as_deref() == Some("1");
 
         let enroll = Self::enroll_from_env(&token)?;
         let ingest_auth = Self::ingest_auth_from_env(&token)?;
@@ -239,6 +275,14 @@ impl Config {
             .and_then(|v| v.parse().ok())
             .unwrap_or(10.0);
 
+        validate_auth(
+            bind,
+            admin_token.is_some(),
+            viewer_token.is_some(),
+            oidc.is_some(),
+            insecure_no_auth,
+        )?;
+
         Ok(Self {
             bind,
             log,
@@ -246,6 +290,7 @@ impl Config {
             nats_url,
             admin_token,
             viewer_token,
+            insecure_no_auth,
             enroll,
             ingest_auth,
             ingest_token_review,
@@ -438,4 +483,52 @@ pub fn is_airgapped() -> bool {
         std::env::var("RAVN_AIRGAPPED").ok().as_deref(),
         Some("1" | "true" | "yes" | "on")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_required_for_public_bind() {
+        let bind = "0.0.0.0:8080".parse().unwrap();
+        assert!(validate_auth(bind, false, false, false, false).is_err());
+        assert!(validate_auth(bind, true, false, false, false).is_ok());
+        assert!(validate_auth(bind, false, true, false, false).is_ok());
+        assert!(validate_auth(bind, false, false, true, false).is_ok());
+        assert!(validate_auth(bind, false, false, false, true).is_ok());
+        assert!(validate_auth("[::]:8080".parse().unwrap(), false, false, false, false).is_err());
+    }
+
+    #[test]
+    fn loopback_allows_no_auth() {
+        for bind in ["127.0.0.1:8080", "[::1]:8080"] {
+            assert!(validate_auth(bind.parse().unwrap(), false, false, false, false).is_ok());
+        }
+    }
+
+    #[test]
+    fn reads_trimmed_token_file_unless_plain_token_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        for name in ["RAVN_ADMIN_TOKEN", "RAVN_VIEWER_TOKEN"] {
+            let file_key = format!("{name}_FILE");
+            let file_env = |k: &str| (k == file_key).then(|| path.display().to_string());
+            std::fs::write(&path, " file-value\n").unwrap();
+            assert_eq!(
+                auth_token(name, &file_env).unwrap().as_deref(),
+                Some("file-value")
+            );
+            std::fs::write(&path, "\n").unwrap();
+            assert!(auth_token(name, &file_env).is_err());
+            std::fs::remove_file(&path).unwrap();
+            assert!(auth_token(name, &file_env).is_err());
+            let both = |k: &str| {
+                (k == name)
+                    .then(|| "plain".to_string())
+                    .or_else(|| file_env(k))
+            };
+            assert_eq!(auth_token(name, &both).unwrap().as_deref(), Some("plain"));
+        }
+    }
 }

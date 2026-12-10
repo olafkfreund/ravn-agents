@@ -326,47 +326,70 @@ async fn metrics(State(state): State<AppState>) -> Response {
 
 /// Agent enrollment (#19): exchange a bootstrap token + CSR for a signed
 /// client certificate. Authenticated by the bootstrap token itself (so it is
-/// exempt from bearer auth), compared in constant time. Idempotent.
+/// exempt from bearer auth). Re-enrollment also requires the current agent token.
 async fn enroll(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<ravn_core::EnrollRequest>,
-) -> Response {
+) -> Result<Response, ApiError> {
     let (Some(ca), Some(expected)) = (state.ca.as_ref(), state.enroll_token.as_deref()) else {
-        return (StatusCode::NOT_FOUND, "enrollment is not enabled").into_response();
+        return Ok((StatusCode::NOT_FOUND, "enrollment is not enabled").into_response());
     };
 
     if !constant_time_eq(req.bootstrap_token.as_bytes(), expected.as_bytes()) {
-        return (StatusCode::UNAUTHORIZED, "invalid bootstrap token").into_response();
+        return Ok((StatusCode::UNAUTHORIZED, "invalid bootstrap token").into_response());
+    }
+
+    enroll_agent(&state.pool, ca, &state.command_signer, &headers, req).await
+}
+
+async fn enroll_agent(
+    pool: &sqlx::PgPool,
+    ca: &crate::ca::Ca,
+    signer: &crate::command::CommandSigner,
+    headers: &axum::http::HeaderMap,
+    req: ravn_core::EnrollRequest,
+) -> Result<Response, ApiError> {
+    let id = req.agent_id.0;
+    let mut tx = pool.begin().await?;
+    // The upsert locks even a newly created row until token issuance commits.
+    db::touch_agent(&mut *tx, id, &req.host).await?;
+    if let Some(expected) = db::agent_token_hash_for(&mut *tx, id).await? {
+        let matches = headers.get("X-Ravn-Agent-Token")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|token| constant_time_eq(&ravn_crypto::agent_token_hash(token), &expected));
+        if !matches {
+            return Ok((StatusCode::UNAUTHORIZED, "invalid agent token").into_response());
+        }
     }
 
     let (certificate_pem, not_after) = match ca.sign(&req.csr_pem, req.agent_id.0) {
         Ok(v) => v,
         Err(error) => {
             tracing::warn!(%error, agent_id = %req.agent_id.0, "enrollment CSR signing failed");
-            return (StatusCode::BAD_REQUEST, "could not sign CSR").into_response();
+            return Ok((StatusCode::BAD_REQUEST, "could not sign CSR").into_response());
         }
     };
 
     let not_after = chrono::DateTime::from_timestamp(not_after.unix_timestamp(), 0)
         .unwrap_or_else(chrono::Utc::now);
 
-    if let Err(error) =
-        db::record_enrollment(&state.pool, req.agent_id.0, &req.host, not_after).await
-    {
-        tracing::error!(%error, "recording enrollment failed");
-        return (StatusCode::INTERNAL_SERVER_ERROR, "could not record enrollment").into_response();
-    }
+    let agent_token = ravn_crypto::new_agent_token();
+    db::record_enrollment(&mut *tx, id, not_after).await?;
+    db::set_agent_token_hash(&mut *tx, id, &ravn_crypto::agent_token_hash(&agent_token)).await?;
+    tx.commit().await?;
 
     tracing::info!(agent_id = %req.agent_id.0, host = %req.host, %not_after, "agent enrolled");
-    Json(ravn_core::EnrollResponse {
+    Ok(Json(ravn_core::EnrollResponse {
+        agent_token: Some(agent_token),
         agent_id: req.agent_id,
         certificate_pem,
         ca_certificate_pem: ca.ca_cert_pem().to_string(),
-        command_signing_pubkey: state.command_signer.pubkey_b64().to_string(),
-        command_keyring: state.command_signer.keyring_json().to_string(),
+        command_signing_pubkey: signer.pubkey_b64().to_string(),
+        command_keyring: signer.keyring_json().to_string(),
         not_after,
     })
-    .into_response()
+    .into_response())
 }
 
 /// Publish the current command-signing keyring (#150): the active key plus any
@@ -986,6 +1009,56 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
     use tower::ServiceExt; // for `oneshot`
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn agent_tokens_enroll() {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+        async fn issued_token(response: Response) -> String {
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<ravn_core::EnrollResponse>(&body).unwrap().agent_token.unwrap()
+        }
+
+        let pool = db::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL required"))
+            .await.unwrap();
+        db::migrate(&pool).await.unwrap();
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let cert = params.self_signed(&key).unwrap();
+        let ca = crate::ca::Ca::load(&cert.pem(), &key.serialize_pem(), 1).unwrap();
+        let signer = crate::command::CommandSigner::load_or_generate(None).unwrap();
+        let id = Uuid::now_v7();
+        let req = ravn_core::EnrollRequest {
+            agent_id: ravn_core::AgentId(id),
+            host: "agent-token-test".into(),
+            bootstrap_token: "test".into(),
+            csr_pem: CertificateParams::default().serialize_request(&KeyPair::generate().unwrap())
+                .unwrap().pem().unwrap(),
+        };
+        let enroll = |headers| enroll_agent(&pool, &ca, &signer, headers, req.clone());
+        let empty = axum::http::HeaderMap::new();
+        let old = issued_token(enroll(&empty).await.into_response()).await;
+        let old_hash = ravn_crypto::agent_token_hash(&old);
+        assert_eq!(db::agent_token_hash_for(&pool, id).await.unwrap(), Some(old_hash.to_vec()));
+        assert_eq!(enroll(&empty).await.into_response().status(), StatusCode::UNAUTHORIZED);
+
+        let mut current = axum::http::HeaderMap::new();
+        current.insert("X-Ravn-Agent-Token", old.parse().unwrap());
+        let (a, b) = tokio::join!(enroll(&current), enroll(&current));
+        let (a, b) = (a.into_response(), b.into_response());
+        let (winner, stale) = if a.status() == StatusCode::OK { (a, b) } else { (b, a) };
+        assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+        let new = issued_token(winner).await;
+        assert!(old != new);
+        assert!(db::agent_for_token_hash(&pool, &old_hash).await.unwrap().is_none());
+        let new_hash = ravn_crypto::agent_token_hash(&new);
+        assert_eq!(db::agent_for_token_hash(&pool, &new_hash).await.unwrap(), Some(id.to_string()));
+        assert!(db::delete_agent(&pool, id).await.unwrap());
+        assert!(db::agent_for_token_hash(&pool, &new_hash).await.unwrap().is_none());
+    }
 
     // Exercises only the stateless system routes — no DB/NATS required, so
     // these run in the hermetic Nix build. `/ready` is covered by an ignored

@@ -3,7 +3,7 @@
 //! An agent proves it holds a shared bootstrap token, sends a certificate
 //! signing request, and receives a per-agent client certificate signed by the
 //! control plane's internal CA (the agent-credential mechanism of #26). The
-//! exchange is idempotent: re-enrolling the same `agent_id` simply re-issues.
+//! exchange also issues an agent token, required for subsequent re-enrollment.
 
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -27,6 +27,9 @@ pub struct EnrollRequest {
 /// Returned on a successful enrollment.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EnrollResponse {
+    /// Bearer token issued or rotated by the control plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token: Option<String>,
     /// Echoes the enrolled agent's identity.
     pub agent_id: AgentId,
     /// PEM client certificate signed by the control-plane CA. Its identity is
@@ -48,4 +51,21 @@ pub struct EnrollResponse {
     pub command_keyring: String,
     /// When the issued certificate expires.
     pub not_after: DateTime<Utc>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_response_without_agent_token() {
+        let response: EnrollResponse = serde_json::from_value(serde_json::json!({
+            "agent_id": "00000000-0000-0000-0000-000000000001",
+            "certificate_pem": "cert",
+            "ca_certificate_pem": "ca",
+            "command_signing_pubkey": "key",
+            "not_after": "2026-12-11T00:00:00Z"
+        })).unwrap();
+        assert!(response.agent_token.is_none());
+    }
 }

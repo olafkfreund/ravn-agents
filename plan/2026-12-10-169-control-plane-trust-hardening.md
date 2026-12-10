@@ -489,6 +489,10 @@ fault will produce a new proposal.
 - O6: `cargo test -p ravn-server policy::` → 12 passed
 - 11: `devenv shell -- …` → `RAVN_BIND=127.0.0.1:8080`, `RAVN_COMMAND_KEY=.devenv/state/ravn/command.key`, scripts `ravn-server-dev` and `test-live` on PATH
 - 11: in the devenv shell, `ravn-server` on loopback passes config and stops at the DB connect (services not up); with `RAVN_BIND=0.0.0.0:8080` → "Error: non-loopback RAVN_BIND 0.0.0.0:8080 requires RAVN_ADMIN_TOKEN …"
+- 4: `cargo test -p ravn-crypto -p ravn-core -p ravn-server` → 18, 28, 83 passed (2 ignored)
+- 4: `cargo test -p ravn-server -- --ignored agent_tokens_enroll` (throwaway Postgres 17) → 1 passed: issue, 401 without token, concurrent rotation one 200 + one 401, old hash gone, delete clears hash
+- 4: `cargo clippy -p ravn-server -p ravn-core -p ravn-crypto --all-targets -- -D warnings` → clean; `cargo tree -i sha2` → single sha2 v0.10.9
+- 4 red: `cargo test -p ravn-crypto agent_tokens` on pre-step code → error[E0425]: cannot find function `new_agent_token`
 - 3 red: `cargo test -p ravn-server policy::` → `guarded_never_auto_executes` FAILED (left: Auto, right: Approve)
 - 3: `cargo test -p ravn-server policy::` → 12 passed; 0 failed
 

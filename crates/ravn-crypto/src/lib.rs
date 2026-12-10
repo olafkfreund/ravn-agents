@@ -18,12 +18,26 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer, Verifier};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use ravn_core::CommandEnvelope;
+use sha2::{Digest, Sha256};
 
 // Re-exported so consumers (agent, actuator, server) name the key types through
 // this crate and never take a direct ed25519 dependency. Also brings them into
 // this module's scope for internal use.
 pub use ed25519_dalek::{SigningKey, VerifyingKey};
+
+/// Generate a 256-bit bearer token for an enrolled agent.
+pub fn new_agent_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Digest used for storage and authentication of an agent token.
+pub fn agent_token_hash(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
 
 /// Generate a fresh Ed25519 signing keypair (control-plane startup, #114 server side).
 pub fn generate_signing_key() -> SigningKey {
@@ -303,6 +317,17 @@ mod tests {
     use chrono::Duration;
     use ravn_core::{AgentId, ApprovalRef, Capability, CommandEnvelope, RiskTier};
     use uuid::Uuid;
+
+    #[test]
+    fn agent_tokens_are_random_lowercase_hex_with_stable_hashes() {
+        let a = new_agent_token();
+        let b = new_agent_token();
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+        assert!(a != b);
+        assert_eq!(agent_token_hash(&a), agent_token_hash(&a));
+        assert_ne!(agent_token_hash(&a), agent_token_hash(&b));
+    }
 
     fn envelope(expires_at: DateTime<Utc>) -> CommandEnvelope {
         let now = Utc::now();

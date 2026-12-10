@@ -472,6 +472,20 @@ fault will produce a new proposal.
   stacked on the PR A branch (`fix/169-pr-b-agent-tokens`, base
   `fix/169-control-plane-trust-hardening`) and is retargeted to `main` after
   PR A merges. Step content and order are unchanged.
+- PR B: after step 5 the quickstart's agents (no enrollment, `RAVN_API_TOKEN`
+  = admin token) would get 403 on the command routes. The quickstart now
+  enables enrollment: `dist/docker-compose/docker-compose.quickstart.yml`
+  turns on the CA and bootstrap-token secrets, and `docs/host-quickstart.md`
+  generates them (RSA CA, as in the air-gapped guide) and gives ravnd the
+  bootstrap token as a systemd credential instead of the admin token.
+  `nixos/modules/agent.nix` `remediation.apiToken` description updated
+  (text only). Found: an openssl EC (SEC1) CA key fails to load ("Could not
+  parse key pair"), pre-existing; the docs use RSA.
+- PR B review follow-up: fixed the quickstart's pre-existing problems (#170):
+  `/healthz` → `/health` in the docs and the compose healthcheck (which also
+  used `wget`, absent from the runtime image; now bash `/dev/tcp`), NATS 4222
+  published with a firewall warning (#175 tracks NATS auth), and step 1 clones
+  the repository because the compose file builds from source.
 
 ## Evidence
 
@@ -489,6 +503,23 @@ fault will produce a new proposal.
 - O6: `cargo test -p ravn-server policy::` → 12 passed
 - 11: `devenv shell -- …` → `RAVN_BIND=127.0.0.1:8080`, `RAVN_COMMAND_KEY=.devenv/state/ravn/command.key`, scripts `ravn-server-dev` and `test-live` on PATH
 - 11: in the devenv shell, `ravn-server` on loopback passes config and stops at the DB connect (services not up); with `RAVN_BIND=0.0.0.0:8080` → "Error: non-loopback RAVN_BIND 0.0.0.0:8080 requires RAVN_ADMIN_TOKEN …"
+- 4: `cargo test -p ravn-crypto -p ravn-core -p ravn-server` → 18, 28, 83 passed (2 ignored)
+- 4: `cargo test -p ravn-server -- --ignored agent_tokens_enroll` (throwaway Postgres 17) → 1 passed: issue, 401 without token, concurrent rotation one 200 + one 401, old hash gone, delete clears hash
+- 4: `cargo clippy -p ravn-server -p ravn-core -p ravn-crypto --all-targets -- -D warnings` → clean; `cargo tree -i sha2` → single sha2 v0.10.9
+- 4 red: `cargo test -p ravn-crypto agent_tokens` on pre-step code → error[E0425]: cannot find function `new_agent_token`
+- 5: `cargo test -p ravn-server` → 85 passed (3 ignored), incl. `agent_routes_permissions` (viewer/admin 403, other agent 403, own agent 200, admin+legacy 200 with one WARN, mismatched command_id 403, insecure 200)
+- 5: `cargo test -p ravn-server -- --ignored` (throwaway Postgres 17) → 3 passed: `agent_tokens_enroll`, `agent_tokens_routes_and_replica_rotation`, durable remediation round-trip
+- 5: real server with RAVN_ADMIN_TOKEN + RAVN_VIEWER_TOKEN: `curl -H "Authorization: Bearer <viewer>" /agents/<id>/commands` → 403; admin → 403; viewer `/command-keys` → 200; no token → 401 with WARN "agent request denied" (no token in log)
+- 5: `cargo clippy -p ravn-server --all-targets -- -D warnings` → clean
+- 5 red: same server probe on pre-step code (ad01b26): viewer `GET /agents/<id>/commands` → 200, admin → 200
+- 6: `cargo test -p ravn-agent` → 7 + 64 passed (token file 0600, old-server response → no token file, cert without token re-enrolls once, X-Ravn-Agent-Token on re-enroll, bearer selection, one retry on 401 across the three routes)
+- 6: `cargo clippy -p ravn-agent --all-targets -- -D warnings` → clean
+- 6 red: `cargo test -p ravn-agent enrollment` with the token write removed from `ensure_enrolled` → panicked in `complete_cert_without_token_reenrolls_once_when_bootstrap_configured` and `reenroll_with_existing_token_sends_header_and_rotates`
+- 11 (PR B): real server with enrollment and an openssl RSA CA: `curl POST /enroll` → 200 with a 64-char token (not in the server log); own commands 200, other agent 403, `/api/events` 403, `/command-keys` 200; re-enroll without token 401, with token 200; old token after rotation 401
+- 11 (PR B): `RAVN_ADMIN_TOKEN=x docker compose -f dist/docker-compose/docker-compose.quickstart.yml config` → ok; `nix eval` of all four nixosConfigurations → ok
+- 11 (PR B): `grep -n "RAVN_INSECURE_NO_AUTH\|RAVN_LEGACY_AGENT_AUTH" docs/upgrading.md` → present
+- O2: steps 4-6 evidence above; real-server probes in 5 and 11 (PR B)
+- 11 (PR B): compose healthcheck command `bash -c "exec 3<>/dev/tcp/127.0.0.1/<port> && printf 'GET /health ...' >&3 && head -1 <&3 | grep -q ' 200 '"` against the real ravn-server → healthy; against a stopped port → unhealthy
 - 3 red: `cargo test -p ravn-server policy::` → `guarded_never_auto_executes` FAILED (left: Auto, right: Approve)
 - 3: `cargo test -p ravn-server policy::` → 12 passed; 0 failed
 
@@ -515,3 +546,8 @@ fault will produce a new proposal.
 - claude-diff r1 F5 NixOS loopback regex disagrees with Rust is_loopback (rejects 127.0.0.2, accepts localhost) => fixed (nixos/modules/control-plane.nix)
 - claude-diff r1 F6 LoadCredential comment deleted rather than updated => fixed (nixos/modules/control-plane.nix)
 - claude-diff r1 F7 quickstart probes /healthz, the server serves /health and /ready (pre-existing) => deferred: #170
+- claude-diff r2: 4 findings (PR B diff review, Claude opus; verdict READY)
+- claude-diff r2 F1 docs/upgrading.md "Limit" understates the bootstrap-token claim window: any existing agent ID without a token hash (heartbeat-only, mid-upgrade, deleted for recovery) can be claimed => fixed (docs/upgrading.md)
+- claude-diff r2 F2 token committed before the agent saves it; lost response, failed write or a pre-#169 ravnd enrolling against the new server leaves the agent locked out => fixed (docs/upgrading.md lost-in-transit note)
+- claude-diff r2 F3 failed bearer causes an unthrottled DB lookup and WARN on /agents/<uuid> => deferred: #174
+- claude-diff r2 F4 quickstart pre-existing: /healthz probe, NATS 4222 not published, tarball download but compose builds from source => fixed (docs/host-quickstart.md, dist/docker-compose/docker-compose.quickstart.yml); NATS has no auth, deferred: #175

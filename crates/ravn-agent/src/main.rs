@@ -63,11 +63,16 @@ async fn main() -> anyhow::Result<()> {
     // Enrollment (#19): obtain/reuse the agent's mTLS identity before
     // connecting. Best-effort — a failure must not stop detection (the mTLS
     // handshake on the transport itself is wired in #26).
-    match enrollment::ensure_enrolled(&config).await {
-        Ok(Some(_)) => {}
-        Ok(None) => {}
-        Err(error) => tracing::warn!(%error, "enrollment failed; continuing without an mTLS identity"),
-    }
+    let identity = match enrollment::ensure_enrolled(&config).await {
+        Ok(id) => id,
+        Err(error) => {
+            tracing::warn!(%error, "enrollment failed; continuing without an mTLS identity");
+            None
+        }
+    };
+    let agent_token = identity
+        .unwrap_or_else(|| enrollment::Identity::in_dir(&config.cred_dir))
+        .agent_token();
 
     let transport = Arc::new(Transport::connect(&config.server_url, config.agent_id).await?);
     tracing::info!("transport connected");
@@ -109,7 +114,7 @@ async fn main() -> anyhow::Result<()> {
     // existing outbound HTTP path, verify against the pinned key, and relay to
     // the privileged actuator. ravnd never executes a capability itself.
     if config.remediation_enable {
-        spawn_remediation(&config);
+        spawn_remediation(&config, agent_token);
     }
 
     // Flush task: drain the offline buffer to the control plane.
@@ -160,7 +165,7 @@ fn spawn_heartbeat(config: &Config, transport: Arc<Transport>, health: Health) {
 
 /// Spawn the remediation command-pull loop (#114) when a pinned key and an HTTP
 /// control-plane endpoint are available; otherwise log why it stays off.
-fn spawn_remediation(config: &Config) {
+fn spawn_remediation(config: &Config, agent_token: Option<String>) {
     let Some(ring) = remediation::load_pinned_keyring(&config.cred_dir) else {
         tracing::warn!("remediation enabled but no pinned command key (enroll first); pull disabled");
         return;
@@ -172,12 +177,13 @@ fn spawn_remediation(config: &Config) {
         return;
     };
     let ledger = Arc::new(remediation::Ledger::load(config.cred_dir.join("command-ledger")));
+    let bearer = remediation::Bearer::new(agent_token, config.api_token.clone());
     tracing::info!(socket = %config.actuator_socket.display(), "remediation command pull enabled");
     tokio::spawn(remediation::run(
         reqwest::Client::new(),
         base,
         config.agent_id,
-        config.api_token.clone(),
+        bearer,
         ring,
         config.cred_dir.clone(),
         ledger,

@@ -343,9 +343,11 @@ in
         type = types.nullOr types.str;
         default = null;
         description = ''
-          Bearer token ravnd presents on the command endpoints (a P1 placeholder
-          until per-agent transport auth, #26). NOTE: lands in the Nix store —
-          use a non-sensitive token, or leave control-plane API auth disabled.
+          Fallback bearer token for the command endpoints. Enrolled agents use
+          the per-agent token issued at enrollment (#169) and send this only
+          when they have none, or once after a 401. An authenticated server
+          accepts it there only with RAVN_LEGACY_AGENT_AUTH=1. NOTE: lands in
+          the Nix store; prefer enrollment.
         '';
       };
     };

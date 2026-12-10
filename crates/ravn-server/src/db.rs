@@ -10,7 +10,7 @@ use chrono::{DateTime, Duration, Utc};
 use ravn_core::{ActionResult, Decision, Heartbeat, Message, RemediationProposal, RemediationRecord};
 use serde::Serialize;
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgExecutor, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -238,7 +238,11 @@ fn agent_status(last_seen: DateTime<Utc>, now: DateTime<Utc>) -> &'static str {
 }
 
 /// Record that an agent is alive (called on every ingested event).
-pub async fn touch_agent(pool: &PgPool, agent_id: Uuid, host: &str) -> anyhow::Result<()> {
+pub async fn touch_agent<'e>(
+    pool: impl PgExecutor<'e>,
+    agent_id: Uuid,
+    host: &str,
+) -> anyhow::Result<()> {
     sqlx::query(
         r#"
         INSERT INTO agents (agent_id, host, last_seen) VALUES ($1, $2, now())
@@ -253,32 +257,50 @@ pub async fn touch_agent(pool: &PgPool, agent_id: Uuid, host: &str) -> anyhow::R
     Ok(())
 }
 
-/// Record a successful enrollment (#19): upsert the agent and stamp its cert
-/// issuance/expiry. Idempotent — re-enrolling the same `agent_id` updates in
-/// place.
-pub async fn record_enrollment(
-    pool: &PgPool,
+/// Stamp issuance and expiry on the row locked by the enrollment transaction.
+pub async fn record_enrollment<'e>(
+    pool: impl PgExecutor<'e>,
     agent_id: Uuid,
-    host: &str,
     cert_not_after: DateTime<Utc>,
 ) -> anyhow::Result<()> {
-    sqlx::query(
-        r#"
-        INSERT INTO agents (agent_id, host, last_seen, enrolled_at, cert_not_after)
-        VALUES ($1, $2, now(), now(), $3)
-        ON CONFLICT (agent_id) DO UPDATE SET
-            host = EXCLUDED.host,
-            enrolled_at = now(),
-            cert_not_after = EXCLUDED.cert_not_after
-        "#,
-    )
-    .bind(agent_id)
-    .bind(host)
-    .bind(cert_not_after)
-    .execute(pool)
-    .await
-    .context("recording enrollment")?;
+    sqlx::query("UPDATE agents SET enrolled_at = now(), cert_not_after = $2 WHERE agent_id = $1")
+        .bind(agent_id)
+        .bind(cert_not_after)
+        .execute(pool)
+        .await
+        .context("recording enrollment")?;
     Ok(())
+}
+
+pub async fn agent_token_hash_for<'e>(
+    pool: impl PgExecutor<'e>,
+    id: Uuid,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    Ok(sqlx::query_scalar("SELECT agent_token_hash FROM agents WHERE agent_id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .flatten())
+}
+
+pub async fn set_agent_token_hash<'e>(
+    pool: impl PgExecutor<'e>,
+    id: Uuid,
+    hash: &[u8],
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE agents SET agent_token_hash = $2 WHERE agent_id = $1")
+        .bind(id)
+        .bind(hash)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn agent_for_token_hash(pool: &PgPool, hash: &[u8]) -> anyhow::Result<Option<String>> {
+    Ok(sqlx::query_scalar("SELECT agent_id::text FROM agents WHERE agent_token_hash = $1")
+        .bind(hash)
+        .fetch_optional(pool)
+        .await?)
 }
 
 /// All registered agents with status and labels.
@@ -738,6 +760,7 @@ pub async fn reject_remediation(
 /// update the knowledge base. `None` if no matching record is found.
 pub async fn record_remediation_result(
     pool: &PgPool,
+    agent_id: Uuid,
     result: &ActionResult,
 ) -> anyhow::Result<Option<(RemediationRecord, String)>> {
     // Single round-trip: UPDATE … RETURNING gives us the full row.
@@ -746,7 +769,7 @@ pub async fn record_remediation_result(
         UPDATE remediation_records
         SET    result_json = $2,
                updated_at  = now()
-        WHERE  command_id = $1
+        WHERE  command_id = $1 AND agent_id = $3
         RETURNING
             proposal_id, proposal_created_at, proposal,
             decision_state, decision_json,
@@ -756,6 +779,7 @@ pub async fn record_remediation_result(
     )
     .bind(result.command_id)
     .bind(sqlx::types::Json(result))
+    .bind(agent_id)
     .fetch_optional(pool)
     .await
     .context("recording remediation result")?;

@@ -506,6 +506,11 @@ pub struct RemediationStore {
 }
 
 impl RemediationStore {
+    #[cfg(test)]
+    pub fn empty(pool: PgPool) -> Self {
+        Self { pool, pending_keys: Mutex::default() }
+    }
+
     /// Wrap an existing pool, rebuilding the in-memory dedup cache from live
     /// pending rows. Call this once at startup after migrations have run.
     pub async fn new(pool: PgPool) -> anyhow::Result<Self> {
@@ -674,19 +679,13 @@ impl RemediationStore {
         }
     }
 
-    /// Attach the agent-reported result and return the closed record + fault
-    /// signature (for knowledge-base update). `None` if no record matches.
+    /// Close the command only if its issuing record belongs to this agent.
     pub async fn record_result(
         &self,
-        result: ActionResult,
-    ) -> Option<(RemediationRecord, String)> {
-        match db::record_remediation_result(&self.pool, &result).await {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!(error = %e, command_id = %result.command_id, "failed to record remediation result");
-                None
-            }
-        }
+        agent_id: Uuid,
+        result: &ActionResult,
+    ) -> anyhow::Result<Option<(RemediationRecord, String)>> {
+        db::record_remediation_result(&self.pool, agent_id, result).await
     }
 }
 
@@ -1005,7 +1004,7 @@ mod tests {
             observed_state: Some("active".into()),
             finished_at: Utc::now(),
         };
-        let outcome = store2.record_result(result).await;
+        let outcome = store2.record_result(rec.proposal.agent_id.0, &result).await.unwrap();
         assert!(outcome.is_some(), "result must be recorded");
         let (closed, _sig) = outcome.unwrap();
         assert_eq!(closed.result.unwrap().status, ActionStatus::Succeeded);

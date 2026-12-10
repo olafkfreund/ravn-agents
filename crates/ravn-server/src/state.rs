@@ -24,6 +24,15 @@ pub struct OidcPublic {
     pub scopes: String,
 }
 
+pub type AgentLookup = fn(&PgPool, [u8; 32]) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<uuid::Uuid>>>;
+
+pub fn lookup_agent(pool: &PgPool, hash: [u8; 32]) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<uuid::Uuid>>> {
+    Box::pin(async move {
+        crate::db::agent_for_token_hash(pool, &hash).await?
+            .map(|id| id.parse().map_err(Into::into)).transpose()
+    })
+}
+
 /// Cloneable handle to the control plane's runtime dependencies.
 #[derive(Clone)]
 pub struct AppState {
@@ -36,6 +45,9 @@ pub struct AppState {
     /// API auth tokens (#26). Auth is enforced only when at least one is set.
     pub admin_token: Option<String>,
     pub viewer_token: Option<String>,
+    pub agent_lookup: AgentLookup,
+    pub legacy_agent_auth: bool,
+    pub legacy_warnings: Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, std::time::Instant>>>,
     /// Prometheus metrics (#40).
     pub metrics: Arc<Metrics>,
     /// Internal CA for agent enrollment (#19). `None` disables `/enroll`.

@@ -2488,6 +2488,7 @@ dependencies = [
  "ravn-core",
  "serde",
  "serde_json",
+ "sha2",
  "uuid",
 ]
 

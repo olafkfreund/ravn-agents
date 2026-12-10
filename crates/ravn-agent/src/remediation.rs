@@ -263,6 +263,66 @@ impl PollState {
     }
 }
 
+/// Bearer credentials for the control-plane remediation routes.
+///
+/// Prefers the per-agent token issued at enrollment; falls back to the legacy
+/// shared `RAVN_API_TOKEN` when absent or after a 401 (e.g. control-plane
+/// rollback). Token values are never logged.
+#[derive(Clone, Default)]
+pub struct Bearer {
+    agent: Option<String>,
+    api: Option<String>,
+}
+
+impl std::fmt::Debug for Bearer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bearer")
+            .field("has_agent", &self.agent.is_some())
+            .field("has_api", &self.api.is_some())
+            .finish()
+    }
+}
+
+impl Bearer {
+    pub fn new(agent: Option<String>, api: Option<String>) -> Self {
+        Self {
+            agent: agent.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            api: api.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        }
+    }
+
+    /// The primary bearer token to present: agent token when present, else `api`.
+    pub fn primary(&self) -> Option<&str> {
+        self.agent.as_deref().or(self.api.as_deref())
+    }
+
+    /// Execute a request built by `build`, attaching [`Self::primary`]. If the
+    /// per-agent token was used and rejected with `401 Unauthorized`, retries
+    /// that call once with `RAVN_API_TOKEN` (when set) and logs a warning
+    /// without logging any token value.
+    async fn send<F>(&self, build: F) -> Result<reqwest::Response, reqwest::Error>
+    where
+        F: Fn() -> reqwest::RequestBuilder,
+    {
+        let mut req = build();
+        if let Some(tok) = self.primary() {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await?;
+
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && self.agent.is_some() {
+            if let Some(fallback) = self.api.as_deref() {
+                tracing::warn!(
+                    "agent token rejected with 401; retrying request once with fallback RAVN_API_TOKEN"
+                );
+                return build().bearer_auth(fallback).send().await;
+            }
+        }
+
+        Ok(resp)
+    }
+}
+
 /// The pull loop: every `poll_secs` (minimum [`MIN_POLL_SECS`]), refresh the
 /// trusted keyring (so a key rotation reaches the fleet on the next check-in,
 /// #150), then fetch pending commands and process them.
@@ -281,7 +341,7 @@ pub async fn run(
     http: reqwest::Client,
     base_url: String,
     agent_id: Uuid,
-    api_token: Option<String>,
+    bearer: Bearer,
     ring: Keyring,
     cred_dir: PathBuf,
     ledger: std::sync::Arc<Ledger>,
@@ -315,11 +375,9 @@ pub async fn run(
 
         // Refresh the keyring first: a rotation published since the last tick is
         // pinned now, before any command signed by the new key arrives (#150).
-        refresh_keyring(&http, &base_url, api_token.as_deref(), &ring, &cred_dir).await;
+        refresh_keyring(&http, &base_url, &bearer, &ring, &cred_dir).await;
 
-        match poll_once(&http, &base_url, agent_id, api_token.as_deref(), &ring, &ledger, &socket)
-            .await
-        {
+        match poll_once(&http, &base_url, agent_id, &bearer, &ring, &ledger, &socket).await {
             Ok(()) => state.record_success(),
             Err(e) => {
                 let (_delay, _opened) = state.record_error(&e);
@@ -335,16 +393,14 @@ pub async fn run(
 async fn refresh_keyring(
     http: &reqwest::Client,
     base_url: &str,
-    api_token: Option<&str>,
+    bearer: &Bearer,
     ring: &RwLock<Keyring>,
     cred_dir: &Path,
 ) {
-    let base = base_url.trim_end_matches('/');
-    let mut req = http.get(format!("{base}/command-keys"));
-    if let Some(t) = api_token {
-        req = req.bearer_auth(t);
-    }
-    let json = match async { req.send().await?.error_for_status()?.text().await }.await {
+    let url = format!("{}/command-keys", base_url.trim_end_matches('/'));
+    let json = match async { bearer.send(|| http.get(&url)).await?.error_for_status()?.text().await }
+        .await
+    {
         Ok(j) => j,
         Err(e) => {
             tracing::debug!(%e, "keyring refresh fetch failed; keeping pinned keyring");
@@ -383,17 +439,15 @@ async fn poll_once(
     http: &reqwest::Client,
     base_url: &str,
     agent_id: Uuid,
-    api_token: Option<&str>,
+    bearer: &Bearer,
     ring: &RwLock<Keyring>,
     ledger: &Ledger,
     socket: &Path,
 ) -> anyhow::Result<()> {
     let base = base_url.trim_end_matches('/');
-    let mut req = http.get(format!("{base}/agents/{agent_id}/commands"));
-    if let Some(t) = api_token {
-        req = req.bearer_auth(t);
-    }
-    let envelopes: Vec<CommandEnvelope> = req.send().await?.error_for_status()?.json().await?;
+    let url = format!("{base}/agents/{agent_id}/commands");
+    let envelopes: Vec<CommandEnvelope> =
+        bearer.send(|| http.get(&url)).await?.error_for_status()?.json().await?;
 
     for env in &envelopes {
         let result = {
@@ -403,14 +457,16 @@ async fn poll_once(
         let Some(result) = result else {
             continue;
         };
-        let mut post = http
-            .post(format!("{base}/agents/{agent_id}/commands/{}/result", result.command_id))
-            .json(&result);
-        if let Some(t) = api_token {
-            post = post.bearer_auth(t);
-        }
-        if let Err(e) = post.send().await {
-            tracing::warn!(command_id = %result.command_id, %e, "reporting command result failed");
+        let post_url = format!("{base}/agents/{agent_id}/commands/{}/result", result.command_id);
+        match bearer.send(|| http.post(&post_url).json(&result)).await {
+            Ok(resp) => {
+                if let Err(e) = resp.error_for_status() {
+                    tracing::warn!(command_id = %result.command_id, %e, "reporting command result failed");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(command_id = %result.command_id, %e, "reporting command result failed");
+            }
         }
     }
     Ok(())
@@ -773,5 +829,237 @@ mod tests {
         assert_eq!(ring.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // Bearer selection & 401 fallback tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn bearer_prefers_agent_token_else_api_token() {
+        let both = Bearer::new(Some("agent-secret".into()), Some("api-secret".into()));
+        assert_eq!(both.primary(), Some("agent-secret"));
+        let dbg = format!("{both:?}");
+        assert!(!dbg.contains("agent-secret") && !dbg.contains("api-secret"));
+
+        let agent_only = Bearer::new(Some("  agent-secret\n".into()), None);
+        assert_eq!(agent_only.primary(), Some("agent-secret"));
+
+        let api_only = Bearer::new(None, Some("api-secret".into()));
+        assert_eq!(api_only.primary(), Some("api-secret"));
+
+        let blank_agent = Bearer::new(Some("   ".into()), Some("api-secret".into()));
+        assert_eq!(blank_agent.primary(), Some("api-secret"));
+
+        let neither = Bearer::new(None, None);
+        assert_eq!(neither.primary(), None);
+    }
+
+    async fn read_http(
+        stream: &mut tokio::net::TcpStream,
+    ) -> (String, std::collections::HashMap<String, String>, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF before headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut lines = header_str.split("\r\n");
+        let req_line = lines.next().unwrap_or_default().to_string();
+        let mut headers = std::collections::HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let content_len: usize =
+            headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        (req_line, headers, buf[header_end..].to_vec())
+    }
+
+    async fn spawn_mock_http(
+        responses: Vec<(u16, String)>,
+    ) -> (
+        String,
+        std::sync::Arc<tokio::sync::Mutex<Vec<(String, Option<String>)>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let seen_bg = seen.clone();
+        let handle = tokio::spawn(async move {
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (req_line, headers, _body) = read_http(&mut stream).await;
+                let auth = headers.get("authorization").cloned();
+                seen_bg.lock().await.push((req_line, auth));
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), seen, handle)
+    }
+
+    #[tokio::test]
+    async fn bearer_401_with_agent_token_retries_once_with_api_token() {
+        let (base, seen, handle) =
+            spawn_mock_http(vec![(401, "unauthorized".into()), (200, "ok".into())]).await;
+        let http = reqwest::Client::new();
+        let bearer = Bearer::new(Some("agent-tok".into()), Some("api-tok".into()));
+
+        let resp = bearer.send(|| http.get(format!("{base}/test"))).await.unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let calls = seen.lock().await;
+        assert_eq!(calls.len(), 2, "must retry exactly once");
+        assert_eq!(calls[0].1.as_deref(), Some("Bearer agent-tok"));
+        assert_eq!(calls[1].1.as_deref(), Some("Bearer api-tok"));
+    }
+
+    #[tokio::test]
+    async fn bearer_401_retry_stops_after_one_attempt() {
+        let (base, seen, handle) =
+            spawn_mock_http(vec![(401, "nope".into()), (401, "still nope".into())]).await;
+        let http = reqwest::Client::new();
+        let bearer = Bearer::new(Some("agent-tok".into()), Some("api-tok".into()));
+
+        let resp = bearer.send(|| http.get(format!("{base}/test"))).await.unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let calls = seen.lock().await;
+        assert_eq!(calls.len(), 2, "must not retry more than once");
+        assert_eq!(calls[0].1.as_deref(), Some("Bearer agent-tok"));
+        assert_eq!(calls[1].1.as_deref(), Some("Bearer api-tok"));
+    }
+
+    #[tokio::test]
+    async fn bearer_401_without_agent_token_does_not_retry() {
+        let (base, seen, handle) = spawn_mock_http(vec![(401, "nope".into())]).await;
+        let http = reqwest::Client::new();
+        let bearer = Bearer::new(None, Some("api-tok".into()));
+
+        let resp = bearer.send(|| http.get(format!("{base}/test"))).await.unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let calls = seen.lock().await;
+        assert_eq!(calls.len(), 1, "api-token-only 401 must not retry");
+        assert_eq!(calls[0].1.as_deref(), Some("Bearer api-tok"));
+    }
+
+    #[tokio::test]
+    async fn remediation_routes_send_agent_token_and_retry_on_401() {
+        let initial_key = generate_signing_key();
+        let rotated_key = generate_signing_key();
+        let mut new_ring = Keyring::single(initial_key.verifying_key());
+        new_ring.insert(rotated_key.verifying_key());
+
+        // Sign a command with an untrusted key so process_command yields a Rejected
+        // ActionResult without needing an actuator socket, exercising the POST route too.
+        let untrusted = generate_signing_key();
+        let env = signed(&untrusted);
+        let agent_id = Uuid::now_v7();
+        let cmd_id = env.command_id;
+
+        let (base, seen, handle) = spawn_mock_http(vec![
+            // 1-2: GET /command-keys (401 -> retry 200)
+            (401, "unauthorized".into()),
+            (200, new_ring.to_json()),
+            // 3-4: GET /agents/{id}/commands (401 -> retry 200)
+            (401, "unauthorized".into()),
+            (200, serde_json::to_string(&vec![env]).unwrap()),
+            // 5-6: POST /agents/{id}/commands/{cmd}/result (401 -> retry 200)
+            (401, "unauthorized".into()),
+            (200, "{}".into()),
+        ])
+        .await;
+
+        let http = reqwest::Client::new();
+        let bearer = Bearer::new(Some("agent-tok".into()), Some("api-tok".into()));
+        let ring = RwLock::new(ring_of(&initial_key));
+        let cred_dir = temp_path("remediation-creds");
+        let ledger = Ledger::load(temp_path("remediation-ledger"));
+        let unused_socket = temp_path("unused.sock");
+
+        refresh_keyring(&http, &base, &bearer, &ring, &cred_dir).await;
+        assert_eq!(ring.read().unwrap().len(), 2, "refreshed keyring should be swapped in");
+
+        poll_once(&http, &base, agent_id, &bearer, &ring, &ledger, &unused_socket).await.unwrap();
+        handle.await.unwrap();
+
+        let calls = seen.lock().await;
+        assert_eq!(calls.len(), 6);
+        let expected_paths = [
+            "GET /command-keys HTTP/1.1".to_string(),
+            "GET /command-keys HTTP/1.1".to_string(),
+            format!("GET /agents/{agent_id}/commands HTTP/1.1"),
+            format!("GET /agents/{agent_id}/commands HTTP/1.1"),
+            format!("POST /agents/{agent_id}/commands/{cmd_id}/result HTTP/1.1"),
+            format!("POST /agents/{agent_id}/commands/{cmd_id}/result HTTP/1.1"),
+        ];
+        for (i, expected_line) in expected_paths.iter().enumerate() {
+            assert_eq!(&calls[i].0, expected_line);
+            let expected_auth = if i % 2 == 0 { "Bearer agent-tok" } else { "Bearer api-tok" };
+            assert_eq!(calls[i].1.as_deref(), Some(expected_auth));
+        }
+
+        let _ = std::fs::remove_dir_all(&cred_dir);
+    }
+
+    #[tokio::test]
+    async fn remediation_routes_fall_back_to_api_token_without_agent_token() {
+        let key = generate_signing_key();
+        let ring_json = ring_of(&key).to_json();
+        let agent_id = Uuid::now_v7();
+
+        let (base, seen, handle) = spawn_mock_http(vec![
+            (200, ring_json),
+            (200, "[]".into()),
+        ])
+        .await;
+
+        let http = reqwest::Client::new();
+        let bearer = Bearer::new(None, Some("api-tok".into()));
+        let ring = RwLock::new(ring_of(&key));
+        let cred_dir = temp_path("fallback-creds");
+        let ledger = Ledger::load(temp_path("fallback-ledger"));
+        let unused_socket = temp_path("unused.sock");
+
+        refresh_keyring(&http, &base, &bearer, &ring, &cred_dir).await;
+        poll_once(&http, &base, agent_id, &bearer, &ring, &ledger, &unused_socket).await.unwrap();
+        handle.await.unwrap();
+
+        let calls = seen.lock().await;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1.as_deref(), Some("Bearer api-tok"));
+        assert_eq!(calls[1].1.as_deref(), Some("Bearer api-tok"));
+
+        let _ = std::fs::remove_dir_all(&cred_dir);
     }
 }

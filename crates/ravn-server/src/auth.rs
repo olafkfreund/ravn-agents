@@ -210,20 +210,23 @@ impl UserAuth {
     /// Verify a user's token and resolve their role. `Err` means the token is
     /// invalid; `Ok(None)` means a valid user who is not authorized for any
     /// role (authenticated but not in an allowed group).
-    pub fn authorize(&self, token: &str) -> anyhow::Result<Option<Role>> {
+    pub fn authorize(&self, token: &str) -> anyhow::Result<Option<(Role, String)>> {
         let claims = verify(&self.jwks, &self.issuer, self.audience.as_deref(), token)?;
+        let subject = ["email", "preferred_username", "sub"].into_iter()
+            .find_map(|key| claims.get(key)?.as_str().filter(|s| !s.is_empty()))
+            .ok_or_else(|| anyhow!("missing OIDC subject"))?.to_owned();
         let groups = extract_groups(&claims, &self.groups_claim);
 
         if let Some(admin) = &self.admin_group {
             if groups.iter().any(|g| g == admin) {
-                return Ok(Some(Role::Admin));
+                return Ok(Some((Role::Admin, subject)));
             }
         }
         let viewer_ok = match &self.viewer_group {
             Some(vg) => groups.iter().any(|g| g == vg),
             None => true, // any authenticated user is at least a viewer
         };
-        Ok(viewer_ok.then_some(Role::Viewer))
+        Ok(viewer_ok.then_some((Role::Viewer, subject)))
     }
 }
 
@@ -393,14 +396,29 @@ fv0uzdhEI+5TFOnO7jqhncO6
     fn admin_group_member_is_admin() {
         let token = user_token(serde_json::json!(["staff", "ravn-admins"]));
         let role = user_auth(Some("ravn-admins"), None).authorize(&token).unwrap();
-        assert_eq!(role, Some(Role::Admin));
+        assert_eq!(role, Some((Role::Admin, "alice".into())));
     }
 
     #[test]
     fn non_admin_authenticated_user_is_viewer_by_default() {
         let token = user_token(serde_json::json!(["staff"]));
         let role = user_auth(Some("ravn-admins"), None).authorize(&token).unwrap();
-        assert_eq!(role, Some(Role::Viewer));
+        assert_eq!(role, Some((Role::Viewer, "alice".into())));
+    }
+
+    #[test]
+    fn user_subject_prefers_email_then_username_then_sub() {
+        let auth = user_auth(None, None);
+        let mut claims = serde_json::json!({
+            "iss": "https://idp.test", "aud": "ravn-portal",
+            "exp": chrono::Utc::now().timestamp() + 600,
+            "sub": "user-id", "preferred_username": "alice", "email": "alice@example.test"
+        });
+        for (key, expected) in [("email", "alice@example.test"), ("preferred_username", "alice"), ("sub", "user-id")] {
+            assert_eq!(auth.authorize(&sign_value(&claims)).unwrap(), Some((Role::Viewer, expected.into())));
+            claims.as_object_mut().unwrap().remove(key);
+        }
+        assert!(auth.authorize(&sign_value(&claims)).is_err());
     }
 
     #[test]
@@ -427,7 +445,7 @@ fv0uzdhEI+5TFOnO7jqhncO6
     fn space_separated_groups_claim_is_parsed() {
         let token = user_token(serde_json::json!("staff ravn-admins"));
         let role = user_auth(Some("ravn-admins"), None).authorize(&token).unwrap();
-        assert_eq!(role, Some(Role::Admin));
+        assert_eq!(role, Some((Role::Admin, "alice".into())));
     }
 
     #[test]

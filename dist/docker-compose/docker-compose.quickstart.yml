@@ -33,8 +33,11 @@ services:
     image: nats:2-alpine
     restart: unless-stopped
     command: ["--jetstream", "--http_port", "8222"]
-    # NATS monitoring port — remove if you don't need it.
     ports:
+      # Agents publish events here. No NATS auth in this file: firewall it to
+      # your agent hosts.
+      - "4222:4222"
+      # NATS monitoring port — remove if you don't need it.
       - "18222:8222"
 
   ravn-server:
@@ -51,16 +54,17 @@ services:
       DATABASE_URL: "postgres://ravn:ravn@postgres:5432/ravn"
       NATS_URL: "nats://nats:4222"
       RUST_LOG: "info"
-      # --- Enrollment (optional but recommended) ---
-      # Generate a CA and token before first boot; see docs/host-quickstart.md.
-      # RAVN_CA_CERT: /run/secrets/ca_cert
-      # RAVN_CA_KEY:  /run/secrets/ca_key
-      # RAVN_ENROLL_TOKEN_FILE: /run/secrets/enroll_token
+      # --- Enrollment: agents exchange the bootstrap token for a certificate
+      # and their own API token (#169). Generate ./secrets/ before first boot;
+      # see docs/host-quickstart.md, Step 1.
+      RAVN_CA_CERT: /run/secrets/ca_cert
+      RAVN_CA_KEY: /run/secrets/ca_key
+      RAVN_ENROLL_TOKEN_FILE: /run/secrets/enroll_token
       # RAVN_CERT_TTL_DAYS: "90"
-    # secrets:
-    #   - ca_cert
-    #   - ca_key
-    #   - enroll_token
+    secrets:
+      - ca_cert
+      - ca_key
+      - enroll_token
     depends_on:
       postgres:
         condition: service_healthy
@@ -69,7 +73,8 @@ services:
     ports:
       - "18090:8080"   # control-plane REST API — used by ravnd and the portal
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/healthz || exit 1"]
+      # The runtime image has bash but no wget/curl.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -88,12 +93,11 @@ services:
 volumes:
   pgdata:
 
-# --- Uncomment to supply enrollment secrets via Docker Swarm secrets or
-#     individual files on disk.
-# secrets:
-#   ca_cert:
-#     file: ./secrets/ca.crt
-#   ca_key:
-#     file: ./secrets/ca.key
-#   enroll_token:
-#     file: ./secrets/enroll-token.txt
+# Enrollment secrets, generated in docs/host-quickstart.md Step 1.
+secrets:
+  ca_cert:
+    file: ./secrets/ca.crt
+  ca_key:
+    file: ./secrets/ca.key
+  enroll_token:
+    file: ./secrets/enroll-token.txt

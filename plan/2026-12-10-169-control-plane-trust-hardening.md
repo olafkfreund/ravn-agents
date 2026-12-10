@@ -498,6 +498,9 @@ fault will produce a new proposal.
 - 5: real server with RAVN_ADMIN_TOKEN + RAVN_VIEWER_TOKEN: `curl -H "Authorization: Bearer <viewer>" /agents/<id>/commands` → 403; admin → 403; viewer `/command-keys` → 200; no token → 401 with WARN "agent request denied" (no token in log)
 - 5: `cargo clippy -p ravn-server --all-targets -- -D warnings` → clean
 - 5 red: same server probe on pre-step code (ad01b26): viewer `GET /agents/<id>/commands` → 200, admin → 200
+- 6: `cargo test -p ravn-agent` → 7 + 64 passed (token file 0600, old-server response → no token file, cert without token re-enrolls once, X-Ravn-Agent-Token on re-enroll, bearer selection, one retry on 401 across the three routes)
+- 6: `cargo clippy -p ravn-agent --all-targets -- -D warnings` → clean
+- 6 red: `cargo test -p ravn-agent enrollment` with the token write removed from `ensure_enrolled` → panicked in `complete_cert_without_token_reenrolls_once_when_bootstrap_configured` and `reenroll_with_existing_token_sends_header_and_rotates`
 - 3 red: `cargo test -p ravn-server policy::` → `guarded_never_auto_executes` FAILED (left: Auto, right: Approve)
 - 3: `cargo test -p ravn-server policy::` → 12 passed; 0 failed
 

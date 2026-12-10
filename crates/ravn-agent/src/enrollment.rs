@@ -16,39 +16,60 @@ use uuid::Uuid;
 
 use crate::config::Config;
 
-/// On-disk locations of the agent's mTLS credentials.
+/// On-disk locations of the agent's mTLS and control-plane credentials.
 #[derive(Debug, Clone)]
 pub struct Identity {
     pub key_path: PathBuf,
     pub cert_path: PathBuf,
     pub ca_path: PathBuf,
+    pub token_path: PathBuf,
 }
 
 impl Identity {
-    fn in_dir(dir: &Path) -> Self {
+    pub fn in_dir(dir: &Path) -> Self {
         Self {
             key_path: dir.join("agent.key"),
             cert_path: dir.join("agent.crt"),
             ca_path: dir.join("ca.crt"),
+            token_path: dir.join("agent-token"),
         }
     }
 
-    /// All three credential files are present.
+    /// All three mTLS credential files are present.
     fn complete(&self) -> bool {
         self.key_path.exists() && self.cert_path.exists() && self.ca_path.exists()
     }
+
+    /// Read the persisted per-agent bearer token, trimmed.
+    pub fn agent_token(&self) -> Option<String> {
+        std::fs::read_to_string(&self.token_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
 }
 
-/// Ensure the agent holds an mTLS identity, enrolling if necessary.
+/// Ensure the agent holds an mTLS identity (and per-agent token when issued),
+/// enrolling if necessary.
 ///
 /// Returns `Some` when an identity is available (reused or freshly issued) and
 /// `None` when enrollment isn't configured.
 pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
     let id = Identity::in_dir(&config.cred_dir);
+    let existing_token = id.agent_token();
 
     if id.complete() {
-        tracing::info!(dir = %config.cred_dir.display(), "agent credentials present; reusing");
-        return Ok(Some(id));
+        if existing_token.is_some()
+            || config.enroll_endpoint.is_none()
+            || config.bootstrap_token.is_none()
+        {
+            tracing::info!(dir = %config.cred_dir.display(), "agent credentials present; reusing");
+            return Ok(Some(id));
+        }
+        tracing::info!(
+            dir = %config.cred_dir.display(),
+            "agent credentials present without agent token; re-enrolling"
+        );
     }
 
     let (Some(endpoint), Some(token)) =
@@ -71,7 +92,11 @@ pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .context("building enrollment HTTP client")?;
-    let resp = http.post(&url).json(&request).send().await.with_context(|| format!("POST {url}"))?;
+    let mut req = http.post(&url).json(&request);
+    if let Some(ref current_token) = existing_token {
+        req = req.header("X-Ravn-Agent-Token", current_token);
+    }
+    let resp = req.send().await.with_context(|| format!("POST {url}"))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
@@ -86,6 +111,14 @@ pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
         .with_context(|| format!("writing {}", id.cert_path.display()))?;
     std::fs::write(&id.ca_path, &enrolled.ca_certificate_pem)
         .with_context(|| format!("writing {}", id.ca_path.display()))?;
+    let has_agent_token = if let Some(agent_token) =
+        enrolled.agent_token.as_deref().map(str::trim).filter(|t| !t.is_empty())
+    {
+        write_private(&id.token_path, agent_token)?;
+        true
+    } else {
+        false
+    };
     // Pin the control plane's command-signing public key (#114): the agent
     // rejects any remediation command that does not verify against it. Kept for
     // backward compatibility / as the rotation fallback.
@@ -105,6 +138,7 @@ pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
         agent_id = %config.agent_id,
         not_after = %enrolled.not_after,
         dir = %config.cred_dir.display(),
+        has_agent_token,
         "enrolled; stored mTLS credentials"
     );
     Ok(Some(id))
@@ -131,7 +165,7 @@ fn generate_csr(agent_id: Uuid) -> Result<(String, String)> {
 /// Write a file with owner-only (0600) permissions.
 fn write_private(path: &Path, contents: &str) -> Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -139,6 +173,8 @@ fn write_private(path: &Path, contents: &str) -> Result<()> {
         .mode(0o600)
         .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("setting permissions on {}", path.display()))?;
     f.write_all(contents.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
@@ -146,6 +182,138 @@ fn write_private(path: &Path, contents: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ravn-enroll-{name}-{}-{}",
+            std::process::id(),
+            Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_config(
+        cred_dir: PathBuf,
+        enroll_endpoint: Option<String>,
+        bootstrap_token: Option<String>,
+    ) -> Config {
+        Config {
+            server_url: "nats://127.0.0.1:14222".into(),
+            agent_id: Uuid::now_v7(),
+            host: "test-host".into(),
+            log: "info".into(),
+            journald_enable: false,
+            journald_min_priority: 4,
+            journald_skip_kernel: false,
+            auth_enable: false,
+            config_drift_paths: vec![],
+            failed_units_enable: false,
+            failed_units_grace_secs: 15,
+            systemd_user_bus: false,
+            updates_enable: false,
+            nix_profile: PathBuf::from("/nix/var/nix/profiles/system"),
+            update_poll_secs: 30,
+            inference_enable: false,
+            inference_endpoint: "http://127.0.0.1:18181".into(),
+            inference_model: "test".into(),
+            inference_timeout_secs: 15,
+            digest_enable: false,
+            digest_interval_secs: 3600,
+            digest_max_events: 100,
+            digest_min_severity: ravn_core::Severity::Info,
+            heartbeat_interval_secs: 15,
+            buffer_path: "outbox.db".into(),
+            buffer_max: 100,
+            enroll_endpoint,
+            bootstrap_token,
+            cred_dir,
+            remediation_enable: false,
+            actuator_socket: PathBuf::from("/run/ravn/actuator.sock"),
+            command_poll_secs: 10,
+            api_token: None,
+        }
+    }
+
+    async fn read_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> (String, HashMap<String, String>, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF before headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut lines = header_str.split("\r\n");
+        let req_line = lines.next().unwrap_or_default().to_string();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let content_len: usize =
+            headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        (req_line, headers, buf[header_end..].to_vec())
+    }
+
+    async fn spawn_enroll_server(
+        responses: Vec<(u16, serde_json::Value)>,
+    ) -> (String, Arc<Mutex<Vec<HashMap<String, String>>>>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = seen.clone();
+        let handle = tokio::spawn(async move {
+            for (status, body_val) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (_line, headers, _body) = read_request(&mut stream).await;
+                seen_bg.lock().await.push(headers);
+                let body = body_val.to_string();
+                let reason = if status == 200 { "OK" } else { "ERR" };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), seen, handle)
+    }
+
+    fn enroll_response_json(agent_id: Uuid, agent_token: Option<&str>) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "agent_id": agent_id.to_string(),
+            "certificate_pem": "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n",
+            "ca_certificate_pem": "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n",
+            "command_signing_pubkey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "command_keyring": "",
+            "not_after": "2027-01-01T00:00:00Z"
+        });
+        if let Some(tok) = agent_token {
+            v["agent_token"] = serde_json::Value::String(tok.to_string());
+        }
+        v
+    }
 
     #[test]
     fn generated_csr_is_valid_pem_and_parses() {
@@ -160,9 +328,7 @@ mod tests {
 
     #[test]
     fn complete_requires_all_three_files() {
-        let dir = std::env::temp_dir().join(format!("ravn-enroll-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = test_dir("complete");
         let id = Identity::in_dir(&dir);
         assert!(!id.complete());
         std::fs::write(&id.key_path, "k").unwrap();
@@ -170,6 +336,131 @@ mod tests {
         assert!(!id.complete(), "missing ca.crt should not count as complete");
         std::fs::write(&id.ca_path, "a").unwrap();
         assert!(id.complete());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn enroll_writes_agent_token_mode_0600() {
+        let dir = test_dir("token-0600");
+        let mut cfg = test_config(dir.clone(), None, Some("boot-tok".into()));
+        let (endpoint, seen, handle) =
+            spawn_enroll_server(vec![(200, enroll_response_json(cfg.agent_id, Some("agent-tok-1")))])
+                .await;
+        cfg.enroll_endpoint = Some(endpoint);
+
+        let id = ensure_enrolled(&cfg).await.unwrap().expect("enrolled");
+        handle.await.unwrap();
+
+        assert!(id.token_path.exists(), "agent-token file must be written");
+        let mode = std::fs::metadata(&id.token_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "agent-token must be mode 0600");
+        assert_eq!(id.agent_token().as_deref(), Some("agent-tok-1"));
+        assert!(id.complete());
+        let headers = seen.lock().await;
+        assert_eq!(headers.len(), 1);
+        assert!(!headers[0].contains_key("x-ravn-agent-token"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn enroll_without_agent_token_writes_no_token_file() {
+        let dir = test_dir("old-server");
+        let mut cfg = test_config(dir.clone(), None, Some("boot-tok".into()));
+        let (endpoint, _seen, handle) =
+            spawn_enroll_server(vec![(200, enroll_response_json(cfg.agent_id, None))]).await;
+        cfg.enroll_endpoint = Some(endpoint);
+
+        let id = ensure_enrolled(&cfg).await.unwrap().expect("enrolled");
+        handle.await.unwrap();
+
+        assert!(id.complete());
+        assert!(!id.token_path.exists(), "old server response must not create agent-token");
+        assert_eq!(id.agent_token(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn complete_cert_without_token_reenrolls_once_when_bootstrap_configured() {
+        let dir = test_dir("cert-no-token");
+        let existing = Identity::in_dir(&dir);
+        std::fs::write(&existing.key_path, "k").unwrap();
+        std::fs::write(&existing.cert_path, "c").unwrap();
+        std::fs::write(&existing.ca_path, "a").unwrap();
+        assert!(existing.complete());
+        assert_eq!(existing.agent_token(), None);
+
+        let mut cfg = test_config(dir.clone(), None, Some("boot-tok".into()));
+        let (endpoint, seen, handle) = spawn_enroll_server(vec![(
+            200,
+            enroll_response_json(cfg.agent_id, Some("upgraded-tok")),
+        )])
+        .await;
+        cfg.enroll_endpoint = Some(endpoint);
+
+        let id = ensure_enrolled(&cfg).await.unwrap().expect("re-enrolled");
+        handle.await.unwrap();
+        assert_eq!(id.agent_token().as_deref(), Some("upgraded-tok"));
+        let mode = std::fs::metadata(&id.token_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(seen.lock().await.len(), 1);
+        assert!(!seen.lock().await[0].contains_key("x-ravn-agent-token"));
+
+        // Second call has both complete cert and agent token — must reuse without HTTP.
+        let id2 = ensure_enrolled(&cfg).await.unwrap().expect("reused");
+        assert_eq!(id2.agent_token().as_deref(), Some("upgraded-tok"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn complete_cert_without_token_reuses_when_bootstrap_unconfigured() {
+        let dir = test_dir("cert-no-bootstrap");
+        let existing = Identity::in_dir(&dir);
+        std::fs::write(&existing.key_path, "k").unwrap();
+        std::fs::write(&existing.cert_path, "c").unwrap();
+        std::fs::write(&existing.ca_path, "a").unwrap();
+
+        let cfg = test_config(dir.clone(), Some("http://127.0.0.1:1".into()), None);
+        let id = ensure_enrolled(&cfg).await.unwrap().expect("reused");
+        assert!(id.complete());
+        assert_eq!(id.agent_token(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unconfigured_enrollment_without_creds_returns_none() {
+        let dir = test_dir("unconfigured");
+        let cfg = test_config(dir.clone(), None, None);
+        assert!(ensure_enrolled(&cfg).await.unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reenroll_with_existing_token_sends_header_and_rotates() {
+        let dir = test_dir("reenroll-header");
+        let existing = Identity::in_dir(&dir);
+        // Simulate missing cert (triggers re-enrollment) while token is already on disk.
+        write_private(&existing.token_path, "old-agent-tok\n").unwrap();
+
+        let mut cfg = test_config(dir.clone(), None, Some("boot-tok".into()));
+        let (endpoint, seen, handle) = spawn_enroll_server(vec![(
+            200,
+            enroll_response_json(cfg.agent_id, Some("rotated-agent-tok")),
+        )])
+        .await;
+        cfg.enroll_endpoint = Some(endpoint);
+
+        let id = ensure_enrolled(&cfg).await.unwrap().expect("re-enrolled");
+        handle.await.unwrap();
+
+        let headers = seen.lock().await;
+        assert_eq!(headers.len(), 1);
+        assert_eq!(
+            headers[0].get("x-ravn-agent-token").map(String::as_str),
+            Some("old-agent-tok")
+        );
+        assert_eq!(id.agent_token().as_deref(), Some("rotated-agent-tok"));
+        let mode = std::fs::metadata(&id.token_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

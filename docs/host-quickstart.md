@@ -43,8 +43,8 @@ curl -fsSL \
 # Or clone the repo and use the file directly:
 # git clone https://github.com/olafkfreund/ravn-agents && cd ravn-agents
 
-# The API requires a token on a public address (#169). Keep this value: the
-# portal login and the CLI use it.
+# The API requires a token on a public address (#169). Keep this value: API
+# clients (curl, ravn-mcp) send it as `Authorization: Bearer <token>`.
 export RAVN_ADMIN_TOKEN="$(openssl rand -hex 32)"
 echo "admin token: $RAVN_ADMIN_TOKEN"
 

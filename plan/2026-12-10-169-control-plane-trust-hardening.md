@@ -481,6 +481,11 @@ fault will produce a new proposal.
   `nixos/modules/agent.nix` `remediation.apiToken` description updated
   (text only). Found: an openssl EC (SEC1) CA key fails to load ("Could not
   parse key pair"), pre-existing; the docs use RSA.
+- PR B review follow-up: fixed the quickstart's pre-existing problems (#170):
+  `/healthz` → `/health` in the docs and the compose healthcheck (which also
+  used `wget`, absent from the runtime image; now bash `/dev/tcp`), NATS 4222
+  published with a firewall warning (#175 tracks NATS auth), and step 1 clones
+  the repository because the compose file builds from source.
 
 ## Evidence
 
@@ -514,6 +519,7 @@ fault will produce a new proposal.
 - 11 (PR B): `RAVN_ADMIN_TOKEN=x docker compose -f dist/docker-compose/docker-compose.quickstart.yml config` → ok; `nix eval` of all four nixosConfigurations → ok
 - 11 (PR B): `grep -n "RAVN_INSECURE_NO_AUTH\|RAVN_LEGACY_AGENT_AUTH" docs/upgrading.md` → present
 - O2: steps 4-6 evidence above; real-server probes in 5 and 11 (PR B)
+- 11 (PR B): compose healthcheck command `bash -c "exec 3<>/dev/tcp/127.0.0.1/<port> && printf 'GET /health ...' >&3 && head -1 <&3 | grep -q ' 200 '"` against the real ravn-server → healthy; against a stopped port → unhealthy
 - 3 red: `cargo test -p ravn-server policy::` → `guarded_never_auto_executes` FAILED (left: Auto, right: Approve)
 - 3: `cargo test -p ravn-server policy::` → 12 passed; 0 failed
 
@@ -540,3 +546,8 @@ fault will produce a new proposal.
 - claude-diff r1 F5 NixOS loopback regex disagrees with Rust is_loopback (rejects 127.0.0.2, accepts localhost) => fixed (nixos/modules/control-plane.nix)
 - claude-diff r1 F6 LoadCredential comment deleted rather than updated => fixed (nixos/modules/control-plane.nix)
 - claude-diff r1 F7 quickstart probes /healthz, the server serves /health and /ready (pre-existing) => deferred: #170
+- claude-diff r2: 4 findings (PR B diff review, Claude opus; verdict READY)
+- claude-diff r2 F1 docs/upgrading.md "Limit" understates the bootstrap-token claim window: any existing agent ID without a token hash (heartbeat-only, mid-upgrade, deleted for recovery) can be claimed => fixed (docs/upgrading.md)
+- claude-diff r2 F2 token committed before the agent saves it; lost response, failed write or a pre-#169 ravnd enrolling against the new server leaves the agent locked out => fixed (docs/upgrading.md lost-in-transit note)
+- claude-diff r2 F3 failed bearer causes an unthrottled DB lookup and WARN on /agents/<uuid> => deferred: #174
+- claude-diff r2 F4 quickstart pre-existing: /healthz probe, NATS 4222 not published, tarball download but compose builds from source => fixed (docs/host-quickstart.md, dist/docker-compose/docker-compose.quickstart.yml); NATS has no auth, deferred: #175

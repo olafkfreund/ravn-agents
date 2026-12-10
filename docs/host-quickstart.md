@@ -35,13 +35,9 @@ or on separate servers (production topology).
 On the **control-plane host**, fetch the compose file and start the stack:
 
 ```bash
-# Download just the quickstart compose file
-curl -fsSL \
-  https://github.com/olafkfreund/ravn-agents/releases/latest/download/ravn-systemd-units.tar.gz \
-  | tar -xz
-
-# Or clone the repo and use the file directly:
-# git clone https://github.com/olafkfreund/ravn-agents && cd ravn-agents
+# The compose file builds the server and portal images from source, so it
+# needs a checkout of the repository.
+git clone https://github.com/olafkfreund/ravn-agents && cd ravn-agents
 
 # The API requires a token on a public address (#169). Keep this value: API
 # clients (curl, ravn-mcp) send it as `Authorization: Bearer <token>`.
@@ -66,7 +62,7 @@ docker compose \
   up -d
 
 # Verify the control plane is healthy (may take ~30 s on first run):
-curl -sf http://localhost:18090/healthz && echo "control plane OK"
+curl -sf http://localhost:18090/health && echo "control plane OK"
 ```
 
 The stack exposes:
@@ -75,8 +71,13 @@ The stack exposes:
 |------|---------|
 | `18090` | ravn-server REST API (agents + portal API) |
 | `18088` | Ravn portal UI |
+| `4222` | NATS (agents publish events here) |
 | `18222` | NATS monitoring (optional) |
 
+> **NATS has no authentication in this compose file.** Anyone who can reach
+> port 4222 can publish events. Allow it only from your agent hosts (firewall),
+> or bind it to a private interface.
+>
 > **Tip:** in production, put nginx/Caddy with TLS in front of port 18090 and
 > block direct access. The `RAVN_BIND` variable in the compose file controls
 > what address ravn-server listens on.

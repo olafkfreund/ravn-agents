@@ -56,9 +56,19 @@ token. The admin and viewer tokens and portal users get 403 there.
 - **Lost token.** Delete the agent (`DELETE /api/agents/{id}` with the admin
   token). That clears its token; the agent then enrolls again
   with the bootstrap token.
-- **Limit.** Anyone with the bootstrap token can still enroll a *new* agent ID
-  and pull that ID's commands (there are none until a fault on that agent is
-  approved). Keep the bootstrap token secret and rotate it after rollout.
+- **Limit.** The bootstrap token alone enrolls any agent ID that has no token
+  yet: a new ID, an agent known only from its events, every agent before it
+  first enrolls on the new server, and an agent deleted to recover a lost
+  token. Agent IDs are visible to viewers. Whoever enrolls such an ID first
+  gets its commands, and the real agent is then refused (401) until an admin
+  deletes the agent. Keep the bootstrap token secret, enroll the fleet
+  promptly after the upgrade, and rotate the bootstrap token once it has
+  enrolled.
+- **A token can be lost in transit.** The server stores the new token before
+  the agent has saved it. If the response is lost, the token file cannot be
+  written, or an agent older than this release enrolls against the new server
+  (it ignores the token), that agent's later re-enrolls get 401. Recover as
+  for a lost token, and upgrade agents before they re-enroll.
 
 **Upgrade order** for a fleet whose agents use `RAVN_API_TOKEN`:
 

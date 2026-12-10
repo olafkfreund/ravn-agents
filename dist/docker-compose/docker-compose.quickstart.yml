@@ -33,8 +33,11 @@ services:
     image: nats:2-alpine
     restart: unless-stopped
     command: ["--jetstream", "--http_port", "8222"]
-    # NATS monitoring port — remove if you don't need it.
     ports:
+      # Agents publish events here. No NATS auth in this file: firewall it to
+      # your agent hosts.
+      - "4222:4222"
+      # NATS monitoring port — remove if you don't need it.
       - "18222:8222"
 
   ravn-server:
@@ -70,7 +73,8 @@ services:
     ports:
       - "18090:8080"   # control-plane REST API — used by ravnd and the portal
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/healthz || exit 1"]
+      # The runtime image has bash but no wget/curl.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
       interval: 10s
       timeout: 5s
       retries: 12

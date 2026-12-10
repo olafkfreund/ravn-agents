@@ -472,6 +472,15 @@ fault will produce a new proposal.
   stacked on the PR A branch (`fix/169-pr-b-agent-tokens`, base
   `fix/169-control-plane-trust-hardening`) and is retargeted to `main` after
   PR A merges. Step content and order are unchanged.
+- PR B: after step 5 the quickstart's agents (no enrollment, `RAVN_API_TOKEN`
+  = admin token) would get 403 on the command routes. The quickstart now
+  enables enrollment: `dist/docker-compose/docker-compose.quickstart.yml`
+  turns on the CA and bootstrap-token secrets, and `docs/host-quickstart.md`
+  generates them (RSA CA, as in the air-gapped guide) and gives ravnd the
+  bootstrap token as a systemd credential instead of the admin token.
+  `nixos/modules/agent.nix` `remediation.apiToken` description updated
+  (text only). Found: an openssl EC (SEC1) CA key fails to load ("Could not
+  parse key pair"), pre-existing; the docs use RSA.
 
 ## Evidence
 
@@ -501,6 +510,10 @@ fault will produce a new proposal.
 - 6: `cargo test -p ravn-agent` → 7 + 64 passed (token file 0600, old-server response → no token file, cert without token re-enrolls once, X-Ravn-Agent-Token on re-enroll, bearer selection, one retry on 401 across the three routes)
 - 6: `cargo clippy -p ravn-agent --all-targets -- -D warnings` → clean
 - 6 red: `cargo test -p ravn-agent enrollment` with the token write removed from `ensure_enrolled` → panicked in `complete_cert_without_token_reenrolls_once_when_bootstrap_configured` and `reenroll_with_existing_token_sends_header_and_rotates`
+- 11 (PR B): real server with enrollment and an openssl RSA CA: `curl POST /enroll` → 200 with a 64-char token (not in the server log); own commands 200, other agent 403, `/api/events` 403, `/command-keys` 200; re-enroll without token 401, with token 200; old token after rotation 401
+- 11 (PR B): `RAVN_ADMIN_TOKEN=x docker compose -f dist/docker-compose/docker-compose.quickstart.yml config` → ok; `nix eval` of all four nixosConfigurations → ok
+- 11 (PR B): `grep -n "RAVN_INSECURE_NO_AUTH\|RAVN_LEGACY_AGENT_AUTH" docs/upgrading.md` → present
+- O2: steps 4-6 evidence above; real-server probes in 5 and 11 (PR B)
 - 3 red: `cargo test -p ravn-server policy::` → `guarded_never_auto_executes` FAILED (left: Auto, right: Approve)
 - 3: `cargo test -p ravn-server policy::` → 12 passed; 0 failed
 

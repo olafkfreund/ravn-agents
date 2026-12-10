@@ -51,16 +51,17 @@ services:
       DATABASE_URL: "postgres://ravn:ravn@postgres:5432/ravn"
       NATS_URL: "nats://nats:4222"
       RUST_LOG: "info"
-      # --- Enrollment (optional but recommended) ---
-      # Generate a CA and token before first boot; see docs/host-quickstart.md.
-      # RAVN_CA_CERT: /run/secrets/ca_cert
-      # RAVN_CA_KEY:  /run/secrets/ca_key
-      # RAVN_ENROLL_TOKEN_FILE: /run/secrets/enroll_token
+      # --- Enrollment: agents exchange the bootstrap token for a certificate
+      # and their own API token (#169). Generate ./secrets/ before first boot;
+      # see docs/host-quickstart.md, Step 1.
+      RAVN_CA_CERT: /run/secrets/ca_cert
+      RAVN_CA_KEY: /run/secrets/ca_key
+      RAVN_ENROLL_TOKEN_FILE: /run/secrets/enroll_token
       # RAVN_CERT_TTL_DAYS: "90"
-    # secrets:
-    #   - ca_cert
-    #   - ca_key
-    #   - enroll_token
+    secrets:
+      - ca_cert
+      - ca_key
+      - enroll_token
     depends_on:
       postgres:
         condition: service_healthy
@@ -88,12 +89,11 @@ services:
 volumes:
   pgdata:
 
-# --- Uncomment to supply enrollment secrets via Docker Swarm secrets or
-#     individual files on disk.
-# secrets:
-#   ca_cert:
-#     file: ./secrets/ca.crt
-#   ca_key:
-#     file: ./secrets/ca.key
-#   enroll_token:
-#     file: ./secrets/enroll-token.txt
+# Enrollment secrets, generated in docs/host-quickstart.md Step 1.
+secrets:
+  ca_cert:
+    file: ./secrets/ca.crt
+  ca_key:
+    file: ./secrets/ca.key
+  enroll_token:
+    file: ./secrets/enroll-token.txt

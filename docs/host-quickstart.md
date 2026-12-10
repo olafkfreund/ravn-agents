@@ -48,6 +48,19 @@ curl -fsSL \
 export RAVN_ADMIN_TOKEN="$(openssl rand -hex 32)"
 echo "admin token: $RAVN_ADMIN_TOKEN"
 
+# Enrollment secrets: an internal CA that signs agent certificates, and the
+# bootstrap token agents present once to enroll. Enrolled agents get their own
+# API token; they never need the admin token.
+mkdir -p dist/docker-compose/secrets
+(
+  cd dist/docker-compose/secrets
+  umask 077
+  openssl genrsa -out ca.key 4096
+  openssl req -x509 -new -nodes -key ca.key -sha256 -days 3650 \
+    -subj "/CN=Ravn Internal CA" -out ca.crt
+  openssl rand -base64 32 | tr -d '\n' > enroll-token.txt
+)
+
 docker compose \
   -f dist/docker-compose/docker-compose.quickstart.yml \
   up -d
@@ -133,10 +146,22 @@ endpoint = "${CONTROL_PLANE}"
 EOF
 ```
 
-> For a production install you will also set a `bootstrap_token_file` pointing
-> to a token file and configure mTLS enrollment — see the enrollment section
-> of the architecture docs.  For this quickstart, enrollment is unauthenticated
-> (no token required).
+Give the agent the bootstrap token from Step 1 as a systemd credential. Copy
+`dist/docker-compose/secrets/enroll-token.txt` from the control-plane host
+first; this example assumes it is in the current directory:
+
+```bash
+sudo install -m 0400 -o root enroll-token.txt /etc/ravn/bootstrap-token
+sudo mkdir -p /etc/systemd/system/ravnd.service.d
+sudo tee /etc/systemd/system/ravnd.service.d/enroll.conf >/dev/null <<'EOF'
+[Service]
+LoadCredential=bootstrap-token:/etc/ravn/bootstrap-token
+EOF
+```
+
+On first start `ravnd` enrolls: it receives its certificate and its own API
+token, stored under `/var/lib/ravn-agent/credentials/` (mode 0600). After
+that the bootstrap token is only needed to enroll new agents.
 
 ---
 
@@ -197,17 +222,13 @@ sudo tee /etc/systemd/system/ravn-actuator.service.d/env.conf >/dev/null <<'EOF'
 EnvironmentFile=/etc/ravn/actuator.env
 EOF
 
-# ravnd pulls commands from the API, which needs the admin token from Step 1
-# (until per-agent tokens land, #169). Keep it in a root-only file.
-echo "RAVN_API_TOKEN=${RAVN_ADMIN_TOKEN:?set RAVN_ADMIN_TOKEN to the token from Step 1}" \
-  | sudo tee /etc/ravn/ravnd.env >/dev/null
-sudo chmod 600 /etc/ravn/ravnd.env
+# ravnd pulls commands with the per-agent token it received at enrollment
+# (Step 3); it needs no admin token.
 
 # Enable ravnd to reach the actuator socket via the ravn group
 sudo mkdir -p /etc/systemd/system/ravnd.service.d
 sudo tee /etc/systemd/system/ravnd.service.d/remediation.conf >/dev/null <<'EOF'
 [Service]
-EnvironmentFile=/etc/ravn/ravnd.env
 Environment=RAVN_REMEDIATION=1
 Environment=RAVN_ACTUATOR_SOCKET=/run/ravn/actuator.sock
 Environment=RAVN_COMMAND_POLL_SECS=10

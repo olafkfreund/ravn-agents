@@ -95,6 +95,12 @@ in the actuator, keyring rotation across the privilege boundary, a truly
 append-only audit with the real approver, a runtime kill switch, and wiring the
 Kubernetes executor's transport. Items S1–S10 and R1–R3 in the review.
 
+Progress ([#169](https://github.com/olafkfreund/ravn-agents/issues/169)), in
+review: the API refuses a public bind without auth, settings secrets are
+redacted, only `safe` templates auto-execute (PR #172); agents get their own
+API token at enrollment and the command routes accept only the matching agent
+(PR B). See [Upgrading](upgrading.md).
+
 ## M7 — Alert ingest, routing, incidents, silences
 
 **What.** Production polish.

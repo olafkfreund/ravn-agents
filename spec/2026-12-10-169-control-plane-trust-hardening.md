@@ -1,10 +1,74 @@
 ---
-status: approved
+status: draft
 issue: 169
 intent: intent/2026-12-10-169-control-plane-trust-hardening.md
 ---
 
 # Spec: Control-plane trust-chain hardening
+
+## Amendments after plan review (round 1)
+
+The Codex plan review (recorded in the plan's Review triage) found design gaps.
+These amendments **supersede** the matching parts of the Design below.
+
+- **A1 — O2 token lookup is authoritative in Postgres** (supersedes "in-memory
+  cache … invalidated on enroll/delete"). `auth_mw` looks the token hash up in
+  `agents` on each agent request (unique index), so a rotation or deletion on
+  one replica takes effect on all replicas immediately.
+- **A2 — O2 re-enrollment cannot hijack an enrolled agent.** When an agent ID
+  already has a token hash, `/enroll` for that ID also requires its current
+  agent token. An agent with no hash yet (first enrollment, or upgrading)
+  needs only the bootstrap token. A lost token is recovered by an admin
+  deleting the agent, which clears the hash. Remaining limit, stated in the
+  docs: a bootstrap-token holder can still enroll *new* agent IDs (S7).
+- **A3 — O2 ownership in PR B comes from `remediation_records`**
+  (`agent_id`, `command_id`), not the in-memory queue, which drains on read.
+- **A4 — O2 agent fallback.** An agent whose token gets a 401 retries that call
+  once with `RAVN_API_TOKEN` and logs a warning, so a server rollback does not
+  strand it.
+- **A5 — O4 dedup moves into Postgres** (supersedes "evict from RETURNING").
+  New table `pending_faults (dedup_key text PK, proposal_id uuid,
+  proposal_created_at timestamptz)`. The proposal insert claims the key in the
+  same transaction (`ON CONFLICT DO NOTHING` → duplicate); approve, reject and
+  the auto path release it in their transaction. The in-memory `pending_keys`
+  set is removed. This also closes the multi-replica duplicate-proposal race.
+- **A6 — O3 retries and conflicts.** `remediation_commands` has a unique index
+  on `proposal_id`. The auto path inserts the command only if its record insert
+  affected a row. Approve: 404 only when the proposal does not exist, 409 when it
+  exists but is not pending, 500 on a DB error.
+- **A7 — O3 signer changes.** At startup the server completes, as
+  `unverifiable`, every outstanding command whose `kid` is not in the current
+  keyring, and appends a transition. Restart tests use a persisted
+  `RAVN_COMMAND_KEY`.
+- **A8 — O7 is one versioned row** (supersedes the key/value
+  `control_settings`). `control_state (id int PK CHECK (id = 1),
+  auto_remediation bool, freeze bool, version bigint, updated_at, updated_by)`.
+  PUT updates it with `version = version + 1` and writes the audit row (old and
+  new snapshot) in one transaction. A replica applies a snapshot to its
+  in-process copy only if its version is newer, so a stale refresh can never
+  undo a newer change. Freeze is enforced in SQL at the boundary: the approve
+  transaction reads `control_state` `FOR SHARE`, and the delivery query filters
+  on it. The in-process copy only steers `prepare`'s auto decision.
+- **A9 — PR C is a stop-the-world upgrade.** All server replicas stop before
+  migration 0007 runs, so no old writer can skip transitions after the
+  backfill. Transitions and commands carry `proposal_created_at` as well as
+  `proposal_id`. The migration aborts if any `proposal_id` is duplicated in
+  `remediation_records`. The append-only trigger also fires on `TRUNCATE`.
+- **A10 — O5 writes atomically.** The settings file is written to a temp file
+  with mode 0600 in the same directory and renamed into place, under a process
+  lock, so a legacy 0644 file is replaced and overlapping saves cannot restore
+  an old secret.
+- **A11 — O1 needs a NixOS token option.** The NixOS module gains
+  `adminTokenFile`/`viewerTokenFile` (via `LoadCredential`), and the server
+  reads `RAVN_ADMIN_TOKEN_FILE`/`RAVN_VIEWER_TOKEN_FILE`. The module asserts
+  that a non-loopback bind has one of those, OIDC, or `insecureNoAuth`. Every
+  shipped public-bind config is updated: the demo container in `flake.nix` sets
+  `insecureNoAuth`; the reference control plane in `flake.nix` and
+  `nixos/configurations/airgapped.nix` set `adminTokenFile`; the quickstart
+  compose requires `RAVN_ADMIN_TOKEN` from the environment.
+- **A12 — rollback keeps migrations.** A revert removes code, never migration
+  files, because the server refuses to start when an applied migration is
+  missing. Before reverting PR C: freeze, wait out the command TTL, then revert.
 
 ## Decisions on the intent's open questions
 

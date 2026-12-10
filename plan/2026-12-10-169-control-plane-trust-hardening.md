@@ -441,11 +441,20 @@ fault will produce a new proposal.
 
 ## Deviations
 
-None yet.
+- Tests section: `cargo fmt --check` is not a usable gate. The workspace was
+  never rustfmt-clean (e.g. `policy.rs` at `2949053` already has 20 rustfmt
+  diffs) and CI does not run it (`.github/workflows/ci.yml`, `flake.nix:182`).
+  Replaced by: no reformatting of untouched code, and `cargo clippy` + tests as
+  the gates. Found while executing step 3.
+- `cargo clippy -p ravn-server --all-targets -- -D warnings` fails at
+  `2949053` with two pre-existing `result_large_err` errors in
+  `get_settings`/`put_settings` (`api.rs:793,825`); step 2 rewrites those
+  handlers and must leave clippy clean.
 
 ## Evidence
 
-None yet.
+- 3 red: `cargo test -p ravn-server policy::` → `guarded_never_auto_executes` FAILED (left: Auto, right: Approve)
+- 3: `cargo test -p ravn-server policy::` → 12 passed; 0 failed
 
 ## Review triage
 

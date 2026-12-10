@@ -17,8 +17,8 @@
 //!
 //! 1. **Kill switch** (`RAVN_REMEDIATION_AUTO`, default off): forces every
 //!    decision to `approve`, fleet-wide.
-//! 2. **`dangerous` never auto-executes** — a policy that says otherwise is
-//!    downgraded to `approve` (defence in depth; the design forbids it outright).
+//! 2. **Only `safe` auto-executes** — an `auto` rule for `guarded` or
+//!    `dangerous` is downgraded to `approve` and warned about at load (#169).
 //! 3. **Circuit breaker / rate limit**: a per-`(host, template)` cap on
 //!    auto-executions within a sliding window. Once exceeded, further `auto`
 //!    decisions for that pair are downgraded to `approve` (escalated to a human)
@@ -91,6 +91,15 @@ impl Policy {
             Ok(text) => {
                 let policy: Policy = toml::from_str(&text)
                     .map_err(|e| anyhow::anyhow!("parsing policy {}: {e}", path.display()))?;
+                for rule in &policy.rules {
+                    if rule.decision == PolicyDecision::Auto && rule.tier != RiskTier::Safe {
+                        tracing::warn!(
+                            tier = ?rule.tier,
+                            host = rule.host.as_deref().unwrap_or("*"),
+                            "policy rule auto-approves a non-safe tier; it has no effect (only `safe` auto-executes)"
+                        );
+                    }
+                }
                 tracing::info!(
                     count = policy.rules.len(),
                     path = %path.display(),
@@ -173,9 +182,10 @@ impl PolicyEngine {
 
         let mut decision = self.policy.decide(host, tier);
 
-        // `dangerous` never auto-executes, regardless of the rule.
-        if decision == PolicyDecision::Auto && tier == RiskTier::Dangerous {
-            tracing::warn!(host, template = template_id, "policy auto for dangerous tier downgraded to approve");
+        // Only `safe` auto-executes (#169): `guarded` and `dangerous` always
+        // wait for a human, regardless of the rule.
+        if decision == PolicyDecision::Auto && tier != RiskTier::Safe {
+            tracing::warn!(host, template = template_id, ?tier, "policy auto for non-safe tier downgraded to approve");
             decision = PolicyDecision::Approve;
         }
 
@@ -386,6 +396,24 @@ mod tests {
             decide(&eng, "host-1", RiskTier::Dangerous, "t", Utc::now()),
             PolicyDecision::Approve
         );
+    }
+
+    #[test]
+    fn guarded_never_auto_executes() {
+        let eng = engine(
+            r#"[[rule]]
+               tier = "guarded"
+               decision = "auto"
+               [[rule]]
+               tier = "safe"
+               decision = "auto""#,
+            true,
+            5,
+        );
+        let now = Utc::now();
+        // Only `safe` may auto-execute (#169 O6); guarded waits for a human.
+        assert_eq!(decide(&eng, "host-1", RiskTier::Guarded, "t", now), PolicyDecision::Approve);
+        assert_eq!(decide(&eng, "host-1", RiskTier::Safe, "t", now), PolicyDecision::Auto);
     }
 
     #[test]

@@ -1,4 +1,5 @@
-# Dev policy: auto-execute safe remediations on any host
+# Dev policy: auto-execute safe remediations on any host.
+# Only `safe` can auto-execute; guarded/dangerous always wait for a human.
 [[rule]]
 host = "*"
 tier = "safe"

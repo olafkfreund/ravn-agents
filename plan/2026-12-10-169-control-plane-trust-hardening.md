@@ -449,7 +449,11 @@ fault will produce a new proposal.
 - `cargo clippy -p ravn-server --all-targets -- -D warnings` fails at
   `2949053` with two pre-existing `result_large_err` errors in
   `get_settings`/`put_settings` (`api.rs:793,825`); step 2 rewrites those
-  handlers and must leave clippy clean.
+  handlers and must leave clippy clean. (It does: see step 2 evidence.)
+- `cargo clippy --workspace --all-targets -- -D warnings` also fails at
+  `2949053` in `ravn-eval` (`backend.rs:42`, `#[must_use]` from
+  `#[async_trait]`), a crate this plan does not touch. Gate used instead:
+  clippy on `ravn-server ravn-core ravn-crypto ravn-agent` with `-D warnings`.
 
 ## Evidence
 
@@ -459,6 +463,12 @@ fault will produce a new proposal.
 - 1: demo-control-plane with `insecureNoAuth = lib.mkForce false` → "Failed assertions: A public services.ravn.controlPlane.bind requires adminTokenFile, viewerTokenFile, user OIDC, or insecureNoAuth."
 - 1: `docker compose -f dist/docker-compose/docker-compose.quickstart.yml config` → fails without RAVN_ADMIN_TOKEN, passes with it
 - O1: same commands as step 1
+- 2 red: `cargo test -p ravn-server settings_redact` before the change → 0 passed; 3 failed (path default, secret not redacted, mode 0644) (reported by agy run 4347232c; not re-run by the manager)
+- 2: `cargo test -p ravn-server settings_redact` → 4 passed; 0 failed
+- 2: `cargo test --workspace` → all suites ok, 0 failed
+- 2: `cargo clippy -p ravn-server -p ravn-core -p ravn-crypto -p ravn-agent --all-targets -- -D warnings` → Finished, no errors
+- O5: `cargo test -p ravn-server settings_redact` → 4 passed
+- O6: `cargo test -p ravn-server policy::` → 12 passed
 - 3 red: `cargo test -p ravn-server policy::` → `guarded_never_auto_executes` FAILED (left: Auto, right: Approve)
 - 3: `cargo test -p ravn-server policy::` → 12 passed; 0 failed
 

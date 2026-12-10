@@ -247,6 +247,7 @@ async fn main() -> anyhow::Result<()> {
         ingest_rate_limiter: std::sync::Arc::new(std::sync::Mutex::new(
             state::TokenBucket::new(config.rate_limit_capacity, config.rate_limit_refill_rate)
         )),
+        settings_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     };
 
     // Spawn the ingestion loops (events + heartbeats).

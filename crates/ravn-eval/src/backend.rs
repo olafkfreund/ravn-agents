@@ -39,6 +39,9 @@ pub struct Completion {
 
 /// A source of explanations for the harness to score. Object-safe so the runner
 /// can hold `&dyn ModelBackend`.
+// `#[async_trait]` marks its boxed futures `#[must_use]`, which newer clippy
+// flags as double_must_use; the expansion is not ours to change.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait ModelBackend: Send + Sync {
     /// Stable model label for the report (e.g. `qwen3-1.7b`).

@@ -296,7 +296,6 @@ pub async fn set_agent_token_hash<'e>(
     Ok(())
 }
 
-#[allow(dead_code)] // Used by agent-route authentication in step 5.
 pub async fn agent_for_token_hash(pool: &PgPool, hash: &[u8]) -> anyhow::Result<Option<String>> {
     Ok(sqlx::query_scalar("SELECT agent_id::text FROM agents WHERE agent_token_hash = $1")
         .bind(hash)
@@ -761,6 +760,7 @@ pub async fn reject_remediation(
 /// update the knowledge base. `None` if no matching record is found.
 pub async fn record_remediation_result(
     pool: &PgPool,
+    agent_id: Uuid,
     result: &ActionResult,
 ) -> anyhow::Result<Option<(RemediationRecord, String)>> {
     // Single round-trip: UPDATE … RETURNING gives us the full row.
@@ -769,7 +769,7 @@ pub async fn record_remediation_result(
         UPDATE remediation_records
         SET    result_json = $2,
                updated_at  = now()
-        WHERE  command_id = $1
+        WHERE  command_id = $1 AND agent_id = $3
         RETURNING
             proposal_id, proposal_created_at, proposal,
             decision_state, decision_json,
@@ -779,6 +779,7 @@ pub async fn record_remediation_result(
     )
     .bind(result.command_id)
     .bind(sqlx::types::Json(result))
+    .bind(agent_id)
     .fetch_optional(pool)
     .await
     .context("recording remediation result")?;

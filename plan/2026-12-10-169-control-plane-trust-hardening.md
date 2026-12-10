@@ -493,6 +493,11 @@ fault will produce a new proposal.
 - 4: `cargo test -p ravn-server -- --ignored agent_tokens_enroll` (throwaway Postgres 17) → 1 passed: issue, 401 without token, concurrent rotation one 200 + one 401, old hash gone, delete clears hash
 - 4: `cargo clippy -p ravn-server -p ravn-core -p ravn-crypto --all-targets -- -D warnings` → clean; `cargo tree -i sha2` → single sha2 v0.10.9
 - 4 red: `cargo test -p ravn-crypto agent_tokens` on pre-step code → error[E0425]: cannot find function `new_agent_token`
+- 5: `cargo test -p ravn-server` → 85 passed (3 ignored), incl. `agent_routes_permissions` (viewer/admin 403, other agent 403, own agent 200, admin+legacy 200 with one WARN, mismatched command_id 403, insecure 200)
+- 5: `cargo test -p ravn-server -- --ignored` (throwaway Postgres 17) → 3 passed: `agent_tokens_enroll`, `agent_tokens_routes_and_replica_rotation`, durable remediation round-trip
+- 5: real server with RAVN_ADMIN_TOKEN + RAVN_VIEWER_TOKEN: `curl -H "Authorization: Bearer <viewer>" /agents/<id>/commands` → 403; admin → 403; viewer `/command-keys` → 200; no token → 401 with WARN "agent request denied" (no token in log)
+- 5: `cargo clippy -p ravn-server --all-targets -- -D warnings` → clean
+- 5 red: same server probe on pre-step code (ad01b26): viewer `GET /agents/<id>/commands` → 200, admin → 200
 - 3 red: `cargo test -p ravn-server policy::` → `guarded_never_auto_executes` FAILED (left: Auto, right: Approve)
 - 3: `cargo test -p ravn-server policy::` → 12 passed; 0 failed
 

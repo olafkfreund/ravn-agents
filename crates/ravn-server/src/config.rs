@@ -21,6 +21,8 @@ pub struct Config {
     pub viewer_token: Option<String>,
     /// Explicit opt-in to allow public binds without API authentication.
     pub insecure_no_auth: bool,
+    /// Allow the static admin token on agent command routes during a rolling upgrade.
+    pub legacy_agent_auth: bool,
     /// Agent enrollment config (#19). `Some` only when the bootstrap token and
     /// CA cert/key are all provided.
     pub enroll: Option<EnrollConfig>,
@@ -291,6 +293,7 @@ impl Config {
             admin_token,
             viewer_token,
             insecure_no_auth,
+            legacy_agent_auth: token("RAVN_LEGACY_AGENT_AUTH").as_deref() == Some("1"),
             enroll,
             ingest_auth,
             ingest_token_review,

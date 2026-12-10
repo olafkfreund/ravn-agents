@@ -11,7 +11,7 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::{routing::get, Json, Router};
+use axum::{routing::get, Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -402,7 +402,10 @@ async fn enroll_agent(
 /// exposed — but serving it under auth keeps an unauthenticated party from
 /// learning the fleet's trust set. The response is signed-key material the agent
 /// only ever uses to *verify*, never to sign.
-async fn get_command_keys(State(state): State<AppState>) -> Response {
+async fn get_command_keys(
+    State(state): State<AppState>,
+    Extension(_principal): Extension<Principal>,
+) -> Response {
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         state.command_signer.keyring_json().to_string(),
@@ -414,60 +417,63 @@ async fn get_command_keys(State(state): State<AppState>) -> Response {
 /// this over its outbound connection, verifies each signed [`CommandEnvelope`]
 /// against the pinned control-plane key, and executes via the actuator.
 ///
-/// Auth: behind the API's bearer middleware in P1. Per-agent authentication of
-/// the puller (so an agent can only read *its own* commands) is the remaining
-/// transport-auth work (#26); signing already prevents any forged command from
-/// being executed regardless of who pulls.
 async fn get_commands(
     State(state): State<AppState>,
     Path(agent_id): Path<Uuid>,
-) -> Json<Vec<ravn_core::CommandEnvelope>> {
-    Json(state.command_queue.take_for(agent_id))
+    Extension(principal): Extension<Principal>,
+) -> Result<Json<Vec<ravn_core::CommandEnvelope>>, StatusCode> {
+    principal.require_agent(&state, agent_id)?;
+    Ok(Json(state.command_queue.take_for(agent_id)))
 }
 
 /// Report the outcome of a command (#114): the agent POSTs an [`ActionResult`]
 /// after the actuator runs (or rejects) it.
 async fn post_command_result(
     State(state): State<AppState>,
-    Path((_agent_id, _command_id)): Path<(Uuid, Uuid)>,
+    Extension(principal): Extension<Principal>,
+    Path((agent_id, command_id)): Path<(Uuid, Uuid)>,
     Json(result): Json<ravn_core::ActionResult>,
-) -> StatusCode {
+) -> Response {
+    if principal.require_agent(&state, agent_id).is_err() || result.command_id != command_id {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (record, signature) = match state.remediations.record_result(agent_id, &result).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return StatusCode::FORBIDDEN.into_response(),
+        Err(error) => return ApiError(error).into_response(),
+    };
     tracing::info!(command_id = %result.command_id, status = ?result.status, "command result reported");
-    // #149: record the outcome metric before anything else so even a partial
-    // result is counted. The status is the wire string (e.g. "succeeded").
+    // Count only results accepted for this agent.
     let status_str = serde_json::to_value(result.status)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "unknown".to_string());
     state.metrics.record_remediation_outcome(&status_str);
 
-    // Close the matching remediation record (#115), persist to Postgres (#143).
-    if let Some((record, signature)) = state.remediations.record_result(result.clone()).await {
-        // Reflect the outcome into the knowledge base (#118): create or update
-        // the per-fault entry so future occurrences recall this resolution.
-        if state.knowledge.is_enabled() && !signature.is_empty() {
-            let approver = match &record.decision {
-                ravn_core::Decision::Approved { by } => match by {
-                    ravn_core::ApprovalRef::Human { user, .. } => user.clone(),
-                    ravn_core::ApprovalRef::PolicyAuto => "policy:auto".to_string(),
-                },
-                _ => "unknown".to_string(),
-            };
-            let ttr_s = record
-                .result
-                .as_ref()
-                .map(|r| (r.finished_at - record.proposal.created_at).num_seconds());
-            state.knowledge.record_outcome(
-                &signature,
-                &record.proposal,
-                result.status,
-                ttr_s,
-                &approver,
-            );
-        }
+    // Reflect the outcome into the knowledge base (#118): create or update
+    // the per-fault entry so future occurrences recall this resolution.
+    if state.knowledge.is_enabled() && !signature.is_empty() {
+        let approver = match &record.decision {
+            ravn_core::Decision::Approved { by } => match by {
+                ravn_core::ApprovalRef::Human { user, .. } => user.clone(),
+                ravn_core::ApprovalRef::PolicyAuto => "policy:auto".to_string(),
+            },
+            _ => "unknown".to_string(),
+        };
+        let ttr_s = record
+            .result
+            .as_ref()
+            .map(|r| (r.finished_at - record.proposal.created_at).num_seconds());
+        state.knowledge.record_outcome(
+            &signature,
+            &record.proposal,
+            result.status,
+            ttr_s,
+            &approver,
+        );
     }
     state.command_queue.record_result(result);
-    StatusCode::ACCEPTED
+    StatusCode::ACCEPTED.into_response()
 }
 
 /// List remediation records — pending proposals plus decided/executed history
@@ -482,7 +488,7 @@ async fn list_remediations(State(state): State<AppState>) -> Json<Vec<ravn_core:
 async fn approve_remediation(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    role: Option<axum::Extension<Role>>,
+    Extension(principal): Extension<Principal>,
 ) -> Response {
     let Some(proposal) = state.remediations.pending_proposal(id).await else {
         return (StatusCode::NOT_FOUND, "no pending remediation with that id").into_response();
@@ -490,11 +496,8 @@ async fn approve_remediation(
     let Some(template) = state.templates.get(&proposal.template_id) else {
         return (StatusCode::CONFLICT, "template for this proposal is no longer loaded").into_response();
     };
-    let user = match role.map(|axum::Extension(r)| r).unwrap_or(Role::Admin) {
-        Role::Admin => "admin",
-        Role::Viewer => "viewer",
-    };
-    let approval = ravn_core::ApprovalRef::Human { user: user.to_string(), approved_at: chrono::Utc::now() };
+    let user = principal.actor();
+    let approval = ravn_core::ApprovalRef::Human { user: user.clone(), approved_at: chrono::Utc::now() };
     let envelope = match crate::remediation::build_command(
         &proposal,
         template,
@@ -512,7 +515,7 @@ async fn approve_remediation(
         .remediations
         .approve(
             id,
-            ravn_core::ApprovalRef::Human { user: user.to_string(), approved_at: chrono::Utc::now() },
+            ravn_core::ApprovalRef::Human { user, approved_at: chrono::Utc::now() },
             command_id,
             signature,
         )
@@ -526,13 +529,10 @@ async fn approve_remediation(
 async fn reject_remediation(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    role: Option<axum::Extension<Role>>,
+    Extension(principal): Extension<Principal>,
 ) -> Response {
-    let user = match role.map(|axum::Extension(r)| r).unwrap_or(Role::Admin) {
-        Role::Admin => "admin",
-        Role::Viewer => "viewer",
-    };
-    if state.remediations.reject(id, user.to_string(), None).await {
+    let user = principal.actor();
+    if state.remediations.reject(id, user, None).await {
         Json(serde_json::json!({ "rejected": true })).into_response()
     } else {
         (StatusCode::NOT_FOUND, "no remediation with that id").into_response()
@@ -596,10 +596,10 @@ async fn ingest(
 
 /// Look up a key in a URL query string. Values are returned as-is — JWT bearer
 /// tokens contain only URL-safe characters, so no decoding is needed (#101).
-fn query_param(query: Option<&str>, key: &str) -> Option<String> {
+fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
     query?.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
-        (k == key).then(|| v.to_string())
+        (k == key).then_some(v)
     })
 }
 
@@ -619,13 +619,12 @@ fn is_public(path: &str) -> bool {
     )
 }
 
-/// The caller's resolved role (#26), for role-aware portal UI. Behind auth, so
-/// a missing role extension means auth is disabled → full (admin) access.
-async fn me(role: Option<axum::Extension<Role>>) -> Response {
-    let role = role.map(|axum::Extension(r)| r).unwrap_or(Role::Admin);
-    let role = match role {
-        Role::Admin => "admin",
-        Role::Viewer => "viewer",
+/// The caller's resolved role for the portal UI.
+async fn me(Extension(principal): Extension<Principal>) -> Response {
+    let role = match principal.role() {
+        Some(Role::Admin) => "admin",
+        Some(Role::Viewer) => "viewer",
+        None => return StatusCode::FORBIDDEN.into_response(),
     };
     Json(serde_json::json!({ "role": role })).into_response()
 }
@@ -648,6 +647,51 @@ async fn auth_config(State(state): State<AppState>) -> Response {
 
 use crate::auth::Role;
 
+#[derive(Clone)]
+enum Principal {
+    User { subject: String, role: Role },
+    Token { name: &'static str, role: Role },
+    Agent { id: Uuid },
+    Insecure,
+}
+
+impl Principal {
+    fn role(&self) -> Option<Role> {
+        match self {
+            Self::Token { role, .. } | Self::User { role, .. } => Some(*role),
+            Self::Insecure => Some(Role::Admin),
+            Self::Agent { .. } => None,
+        }
+    }
+
+    fn actor(&self) -> String {
+        match self {
+            Self::User { subject, .. } => format!("user:{subject}"),
+            Self::Token { name, .. } => format!("token:{name}"),
+            Self::Agent { id } => format!("agent:{id}"),
+            Self::Insecure => "insecure".into(),
+        }
+    }
+
+    fn require_agent(&self, state: &AppState, agent_id: Uuid) -> Result<(), StatusCode> {
+        match self {
+            Self::Insecure => Ok(()),
+            Self::Agent { id } if *id == agent_id => Ok(()),
+            Self::Token { role: Role::Admin, .. } if state.legacy_agent_auth => {
+                let mut warnings = state.legacy_warnings.lock().expect("legacy warning lock poisoned");
+                let hour = std::time::Duration::from_secs(3600);
+                if warnings.get(&agent_id).is_none_or(|last| last.elapsed() >= hour) {
+                    warnings.retain(|_, last| last.elapsed() < hour);
+                    warnings.insert(agent_id, std::time::Instant::now());
+                    tracing::warn!(%agent_id, "legacy admin token used for agent request");
+                }
+                Ok(())
+            }
+            _ => Err(StatusCode::FORBIDDEN),
+        }
+    }
+}
+
 /// Resolve a static bearer token to a role (dev/bootstrap path).
 fn role_for(token: &str, admin: Option<&str>, viewer: Option<&str>) -> Option<Role> {
     if admin == Some(token) {
@@ -665,61 +709,66 @@ fn authorized(method: &axum::http::Method, role: Role) -> bool {
     method.is_safe() || role == Role::Admin
 }
 
-/// Bearer-token auth + RBAC. No-op when no auth is configured. Accepts a static
-/// admin/viewer token (dev/bootstrap) or a portal user OIDC token (#26), whose
-/// role is derived from the user's groups.
-async fn auth_mw(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let auth_enabled =
-        state.admin_token.is_some() || state.viewer_token.is_some() || state.user_auth.is_some();
-    if !auth_enabled {
-        return next.run(req).await; // auth disabled
-    }
+async fn auth_mw(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     if is_public(req.uri().path()) {
-        return next.run(req).await; // probes + metrics + auth-config are public
+        return next.run(req).await;
     }
+    let agent_id = req.uri().path().strip_prefix("/agents/")
+        .and_then(|path| path.split_once('/')).and_then(|(id, _)| id.parse::<Uuid>().ok());
+    let response = match authenticate(&state, req.headers(), req.uri()).await {
+        Ok(principal) => {
+            let allowed = match principal.role() {
+                Some(role) => authorized(req.method(), role),
+                None => matches!(req.extensions().get::<axum::extract::MatchedPath>().map(|p| p.as_str()),
+                    Some("/agents/{id}/commands" | "/agents/{id}/commands/{cmd}/result" | "/command-keys")),
+            };
+            if allowed {
+                req.extensions_mut().insert(principal);
+                next.run(req).await
+            } else {
+                StatusCode::FORBIDDEN.into_response()
+            }
+        }
+        Err(status) => status.into_response(),
+    };
+    if let Some(agent_id) = agent_id {
+        if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            tracing::warn!(%agent_id, status = %response.status(), "agent request denied");
+        }
+    }
+    response
+}
 
+async fn authenticate(state: &AppState, headers: &axum::http::HeaderMap, uri: &axum::http::Uri) -> Result<Principal, StatusCode> {
+    if state.admin_token.is_none() && state.viewer_token.is_none() && state.user_auth.is_none() {
+        return Ok(Principal::Insecure);
+    }
     // Prefer the Authorization header; fall back to the `access_token` query
     // param. Browsers cannot set headers on a WebSocket upgrade, so the live
     // feed (/ws/events) presents its bearer in the query (#101).
-    let header_token = req
-        .headers()
+    let header_token = headers
         .get(AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .map(str::to_string);
-    let token = header_token.or_else(|| query_param(req.uri().query(), "access_token"));
-    let Some(token) = token else {
-        return (StatusCode::UNAUTHORIZED, "missing bearer token").into_response();
-    };
-    let token = token.as_str();
-
-    // Static token first (cheap, no crypto); then a user OIDC token.
-    let mut role = role_for(token, state.admin_token.as_deref(), state.viewer_token.as_deref());
-    if role.is_none() {
-        if let Some(user_auth) = state.user_auth.as_ref() {
-            match user_auth.authorize(token) {
-                Ok(Some(r)) => role = Some(r),
-                Ok(None) => {
-                    return (StatusCode::FORBIDDEN, "authenticated but not in an allowed group")
-                        .into_response()
-                }
-                Err(error) => tracing::debug!(%error, "user OIDC token rejected"),
-            }
+        .and_then(|h| h.strip_prefix("Bearer "));
+    let token = header_token.or_else(|| query_param(uri.query(), "access_token"))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if let Some(role) = role_for(token, state.admin_token.as_deref(), state.viewer_token.as_deref()) {
+        let name = match role { Role::Admin => "admin-token", Role::Viewer => "viewer-token" };
+        return Ok(Principal::Token { name, role });
+    }
+    if let Some(auth) = &state.user_auth {
+        match auth.authorize(token) {
+            Ok(Some((role, subject))) => return Ok(Principal::User { role, subject }),
+            Ok(None) => return Err(StatusCode::FORBIDDEN),
+            Err(_) => {}
         }
     }
-
-    let Some(role) = role else {
-        return (StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response();
-    };
-
-    if authorized(req.method(), role) {
-        // Surface the resolved role to handlers (e.g. /api/me).
-        let mut req = req;
-        req.extensions_mut().insert(role);
-        next.run(req).await
-    } else {
-        (StatusCode::FORBIDDEN, "admin role required").into_response()
-    }
+    let id = (state.agent_lookup)(&state.pool, ravn_crypto::agent_token_hash(token)).await
+        .map_err(|error| {
+            tracing::error!(%error, "agent credential lookup failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?.ok_or(StatusCode::UNAUTHORIZED)?;
+    Ok(Principal::Agent { id })
 }
 
 /// Stateless system routes (liveness + the OpenAPI document).
@@ -760,7 +809,9 @@ pub fn router(state: AppState) -> Router {
         .merge(stateful)
         // Permissive CORS for the M0 dev portal (tighten before production).
         .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(|req: &Request| {
+            tracing::debug_span!("request", method = %req.method(), path = req.uri().path())
+        }))
 }
 
 const REDACTED_SECRET: &str = "__redacted__";
@@ -1010,34 +1061,184 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt; // for `oneshot`
 
-    #[tokio::test]
-    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
-    async fn agent_tokens_enroll() {
-        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
-
-        async fn issued_token(response: Response) -> String {
-            assert_eq!(response.status(), StatusCode::OK);
-            let body = response.into_body().collect().await.unwrap().to_bytes();
-            serde_json::from_slice::<ravn_core::EnrollResponse>(&body).unwrap().agent_token.unwrap()
+    async fn test_state(pool: sqlx::PgPool) -> AppState {
+        use std::sync::Arc;
+        AppState {
+            remediations: Arc::new(crate::remediation::RemediationStore::empty(pool.clone())),
+            agent_lookup: crate::state::lookup_agent,
+            legacy_agent_auth: false,
+            legacy_warnings: Default::default(),
+            pool,
+            nats: async_nats::ConnectOptions::new().retry_on_initial_connect()
+                .connect("127.0.0.1:0").await.unwrap(),
+            events_tx: tokio::sync::broadcast::channel(1).0,
+            admin_token: Some("test-admin".into()),
+            viewer_token: Some("test-viewer".into()),
+            metrics: Arc::new(crate::metrics::Metrics::new()),
+            ca: None, enroll_token: None, ingest_auth: None, ingest_token_review: None,
+            inference: None, user_auth: None, oidc_public: None,
+            command_signer: Arc::new(crate::command::CommandSigner::load_or_generate(None).unwrap()),
+            command_queue: Default::default(), templates: Default::default(),
+            knowledge: Arc::new(crate::knowledge::KnowledgeBase::open(None).unwrap()),
+            policy: Arc::new(crate::policy::PolicyEngine::new(Default::default(), false, 0, Default::default())),
+            command_ttl_secs: 60,
+            ingest_rate_limiter: Arc::new(std::sync::Mutex::new(crate::state::TokenBucket::new(1., 1.))),
+            settings_lock: Default::default(),
         }
+    }
 
+    async fn call(app: &Router, uri: &str, token: &str, body: Option<serde_json::Value>) -> StatusCode {
+        let request = Request::builder().uri(uri).header(AUTHORIZATION, format!("Bearer {token}"));
+        let request = match body {
+            Some(json) => request.method("POST").header("content-type", "application/json")
+                .body(Body::from(json.to_string())),
+            None => request.body(Body::empty()),
+        }.unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn agent_routes_permissions() {
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/test").unwrap();
+        let mut state = test_state(pool).await;
+        let id = Uuid::nil();
+        state.agent_lookup = |_, hash| Box::pin(async move {
+            Ok((hash == ravn_crypto::agent_token_hash("test-agent")).then_some(Uuid::nil()))
+        });
+        let uri = format!("/agents/{id}/commands");
+        let app = router(state.clone());
+        for bearer in ["test-viewer", "test-admin"] {
+            assert_eq!(call(&app, &uri, bearer, None).await, StatusCode::FORBIDDEN);
+            assert_eq!(call(&app, "/command-keys", bearer, None).await, StatusCode::OK);
+        }
+        let other = Uuid::now_v7();
+        assert_eq!(call(&app, &format!("/agents/{other}/commands"), "test-agent", None).await, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, &uri, "test-agent", None).await, StatusCode::OK);
+        assert_eq!(call(&app, "/api/me", "test-agent", None).await, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "/command-keys", "test-agent", None).await, StatusCode::OK);
+        assert_eq!(call(&app, &uri, "unknown", None).await, StatusCode::UNAUTHORIZED);
+        let result_uri = format!("{uri}/{other}/result");
+        assert_eq!(call(&app, &result_uri, "test-agent", Some(result_body(id))).await, StatusCode::FORBIDDEN);
+
+        state.legacy_agent_auth = true;
+        let legacy = router(state.clone());
+        for _ in 0..2 {
+            assert_eq!(call(&legacy, &uri, "test-admin", None).await, StatusCode::OK);
+        }
+        assert_eq!(state.legacy_warnings.lock().unwrap().len(), 1);
+        assert_eq!(call(&legacy, &uri, "test-viewer", None).await, StatusCode::FORBIDDEN);
+        state.admin_token = None;
+        state.viewer_token = None;
+        let insecure = router(state);
+        assert_eq!(call(&insecure, &uri, "", None).await, StatusCode::OK);
+        assert_eq!(call(&insecure, "/api/me", "", None).await, StatusCode::OK);
+    }
+
+    fn result_body(command_id: Uuid) -> serde_json::Value {
+        serde_json::json!({
+            "command_id": command_id, "status": "succeeded", "finished_at": chrono::Utc::now()
+        })
+    }
+
+    async fn live_pool() -> sqlx::PgPool {
         let pool = db::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL required"))
             .await.unwrap();
         db::migrate(&pool).await.unwrap();
+        pool
+    }
+
+    async fn issued_token(response: Response) -> String {
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice::<ravn_core::EnrollResponse>(&body).unwrap().agent_token.unwrap()
+    }
+
+    fn test_ca() -> crate::ca::Ca {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let cert = params.self_signed(&key).unwrap();
-        let ca = crate::ca::Ca::load(&cert.pem(), &key.serialize_pem(), 1).unwrap();
-        let signer = crate::command::CommandSigner::load_or_generate(None).unwrap();
-        let id = Uuid::now_v7();
-        let req = ravn_core::EnrollRequest {
-            agent_id: ravn_core::AgentId(id),
+        crate::ca::Ca::load(&cert.pem(), &key.serialize_pem(), 1).unwrap()
+    }
+
+    fn enroll_request() -> ravn_core::EnrollRequest {
+        use rcgen::{CertificateParams, KeyPair};
+        ravn_core::EnrollRequest {
+            agent_id: ravn_core::AgentId(Uuid::now_v7()),
             host: "agent-token-test".into(),
             bootstrap_token: "test".into(),
             csr_pem: CertificateParams::default().serialize_request(&KeyPair::generate().unwrap())
                 .unwrap().pem().unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn agent_tokens_routes_and_replica_rotation() {
+        let pool = live_pool().await;
+        let mut issuer = test_state(pool.clone()).await;
+        issuer.ca = Some(test_ca().into());
+        issuer.enroll_token = Some("test".into());
+        let issuer = router(issuer);
+        let handler = test_state(pool.clone()).await;
+        let req = enroll_request();
+        let enroll = |req: &ravn_core::EnrollRequest, current: Option<&str>| {
+            let mut request = Request::post("/enroll").header("content-type", "application/json");
+            if let Some(token) = current {
+                request = request.header("X-Ravn-Agent-Token", token);
+            }
+            issuer.clone().oneshot(request.body(Body::from(serde_json::to_vec(req).unwrap())).unwrap())
         };
+        let old = issued_token(enroll(&req, None).await.unwrap()).await;
+        let other = enroll_request();
+        let other_token = issued_token(enroll(&other, None).await.unwrap()).await;
+        let proposal = ravn_core::RemediationProposal {
+            id: Uuid::now_v7(), event_id: Uuid::now_v7(), agent_id: req.agent_id,
+            host: req.host.clone(), template_id: "failed-unit-restart".into(), template_version: 1,
+            risk_tier: ravn_core::RiskTier::Safe, params: [("unit".into(), "test.service".into())].into(),
+            rationale: "agent ownership test".into(), created_at: chrono::Utc::now(),
+        };
+        let registry = crate::remediation::TemplateRegistry::load_dir(std::path::Path::new(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates")
+        )).unwrap();
+        let approval = ravn_core::ApprovalRef::PolicyAuto;
+        let env = crate::remediation::build_command(&proposal, registry.get(&proposal.template_id).unwrap(),
+            &handler.command_signer, approval.clone(), 60).unwrap();
+        let cmd = env.command_id;
+        db::insert_auto_approved_remediation(&pool, &proposal, &ravn_core::Decision::Approved { by: approval },
+            cmd, env.sig.as_deref(), "").await.unwrap();
+        handler.command_queue.enqueue(env);
+        let handler = router(handler);
+        let uri = format!("/agents/{}/commands", req.agent_id.0);
+        let pulled = handler.clone().oneshot(Request::get(&uri)
+            .header(AUTHORIZATION, format!("Bearer {old}")).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(pulled.status(), StatusCode::OK);
+        let bytes = pulled.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(serde_json::from_slice::<Vec<ravn_core::CommandEnvelope>>(&bytes).unwrap()[0].command_id, cmd);
+
+        let result = format!("{uri}/{cmd}/result");
+        // The other agent presents its own valid path and token but a foreign command ID.
+        let foreign = format!("/agents/{}/commands/{cmd}/result", other.agent_id.0);
+        assert_eq!(call(&handler, &foreign, &other_token, Some(result_body(cmd))).await, StatusCode::FORBIDDEN);
+        assert_eq!(call(&handler, &result, &other_token, Some(result_body(cmd))).await, StatusCode::FORBIDDEN);
+        assert_eq!(call(&handler, &result, &old, Some(result_body(cmd))).await, StatusCode::ACCEPTED);
+        let new = issued_token(enroll(&req, Some(&old)).await.unwrap()).await;
+        assert_eq!(call(&handler, &uri, &old, None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&handler, &uri, &new, None).await, StatusCode::OK);
+        for id in [req.agent_id, other.agent_id] {
+            assert!(db::delete_agent(&pool, id.0).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn agent_tokens_enroll() {
+        let pool = live_pool().await;
+        let ca = test_ca();
+        let signer = crate::command::CommandSigner::load_or_generate(None).unwrap();
+        let req = enroll_request();
+        let id = req.agent_id.0;
         let enroll = |headers| enroll_agent(&pool, &ca, &signer, headers, req.clone());
         let empty = axum::http::HeaderMap::new();
         let old = issued_token(enroll(&empty).await.into_response()).await;
@@ -1065,8 +1266,8 @@ mod tests {
     // live integration test (see tests below) that needs real services.
     #[test]
     fn query_param_extracts_access_token() {
-        assert_eq!(query_param(Some("a=1&access_token=abc.def.ghi&b=2"), "access_token").as_deref(), Some("abc.def.ghi"));
-        assert_eq!(query_param(Some("access_token=xyz"), "access_token").as_deref(), Some("xyz"));
+        assert_eq!(query_param(Some("a=1&access_token=abc.def.ghi&b=2"), "access_token"), Some("abc.def.ghi"));
+        assert_eq!(query_param(Some("access_token=xyz"), "access_token"), Some("xyz"));
         assert_eq!(query_param(Some("foo=bar"), "access_token"), None);
         assert_eq!(query_param(None, "access_token"), None);
     }

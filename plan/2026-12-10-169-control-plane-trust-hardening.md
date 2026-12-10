@@ -462,6 +462,16 @@ fault will produce a new proposal.
   `RAVN_BIND` unset the server defaults to `0.0.0.0:8080`, which step 1 makes
   refuse to start without auth, so `cargo run -p ravn-server` in the dev shell
   broke.
+- PR A CI: the TechDocs drift check failed because `docs-techdocs/` was not
+  re-synced after the doc changes. Ran `scripts/techdocs-sync.sh` and
+  committed the copies (`419325d`); `docs-techdocs/**` is outside `files:`.
+  Every later PR that touches `docs/` or `CONTRIBUTING.md` re-runs the sync.
+- The pre-existing `ravn-eval` clippy failure is fixed separately in #173
+  (one-line `#[allow(clippy::double_must_use)]`), outside this plan.
+- Delivery: the owner asked to continue before PR A merged, so PR B is
+  stacked on the PR A branch (`fix/169-pr-b-agent-tokens`, base
+  `fix/169-control-plane-trust-hardening`) and is retargeted to `main` after
+  PR A merges. Step content and order are unchanged.
 
 ## Evidence
 

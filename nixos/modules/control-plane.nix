@@ -24,6 +24,20 @@ in
       '';
     };
 
+    adminTokenFile = mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      description = "Runtime file containing the admin API token, delivered as a systemd credential.";
+    };
+
+    viewerTokenFile = mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      description = "Runtime file containing the read-only API token, delivered as a systemd credential.";
+    };
+
+    insecureNoAuth = mkEnableOption "allowing public API access without authentication for development";
+
     logLevel = mkOption {
       type = types.enum [ "error" "warn" "info" "debug" "trace" ];
       default = "info";
@@ -107,6 +121,12 @@ in
   config = mkIf cfg.enable {
     assertions = [
       {
+        assertion = builtins.match "(127[.][0-9]+[.][0-9]+[.][0-9]+|[[]::1[]]):[0-9]+" cfg.bind != null
+          || cfg.adminTokenFile != null || cfg.viewerTokenFile != null
+          || (cfg.oidc.issuer != null && cfg.oidc.issuer != "") || cfg.insecureNoAuth;
+        message = "A public services.ravn.controlPlane.bind requires adminTokenFile, viewerTokenFile, user OIDC, or insecureNoAuth.";
+      }
+      {
         assertion = cfg.database.createLocally || cfg.database.url != null;
         message = "services.ravn.controlPlane.database.url must be set when createLocally = false.";
       }
@@ -155,6 +175,12 @@ in
         DATABASE_URL = databaseUrl;
         NATS_URL = cfg.nats.url;
         RAVN_LOG = cfg.logLevel;
+      } // optionalAttrs (cfg.adminTokenFile != null) {
+        RAVN_ADMIN_TOKEN_FILE = "%d/admin-token";
+      } // optionalAttrs (cfg.viewerTokenFile != null) {
+        RAVN_VIEWER_TOKEN_FILE = "%d/viewer-token";
+      } // optionalAttrs cfg.insecureNoAuth {
+        RAVN_INSECURE_NO_AUTH = "1";
       } // optionalAttrs (cfg.oidc.issuer != null) {
         RAVN_OIDC_ISSUER = cfg.oidc.issuer;
       } // optionalAttrs (cfg.oidc.clientId != null) {
@@ -173,11 +199,13 @@ in
         Restart = "on-failure";
         RestartSec = 5;
 
-        # Secrets for enrollment (#19), delivered as credentials.
+        # Secrets delivered as systemd credentials: enrollment (#19) and
+        # API tokens (#169).
         LoadCredential = optionals cfg.enrollment.enable [
           "ca-key:${cfg.enrollment.caKeyFile}"
           "enroll-token:${cfg.enrollment.bootstrapTokenFile}"
-        ];
+        ] ++ optional (cfg.adminTokenFile != null) "admin-token:${toString cfg.adminTokenFile}"
+          ++ optional (cfg.viewerTokenFile != null) "viewer-token:${toString cfg.viewerTokenFile}";
 
         # Fixed user so PostgreSQL peer auth maps to the `ravn` role.
         User = "ravn";

@@ -47,6 +47,7 @@ services:
     restart: unless-stopped
     environment:
       RAVN_BIND: "0.0.0.0:8080"
+      RAVN_ADMIN_TOKEN: ${RAVN_ADMIN_TOKEN:?set RAVN_ADMIN_TOKEN}
       DATABASE_URL: "postgres://ravn:ravn@postgres:5432/ravn"
       NATS_URL: "nats://nats:4222"
       RUST_LOG: "info"

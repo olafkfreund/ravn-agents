@@ -29,11 +29,28 @@ ravn-agents/
 
 ## Dev setup
 
-A Nix flake provides the full toolchain:
+[devenv](https://devenv.sh) provides the full toolchain and the local services:
 
 ```bash
-nix develop          # Rust, NATS, Postgres, node/pnpm, llama.cpp
+direnv allow         # or: devenv shell — Rust, Node/pnpm, NATS, Postgres, k3d, llama.cpp
+devenv up            # Postgres (unix socket) + NATS on 127.0.0.1:14222
+ravn-server-dev      # control plane on 127.0.0.1:8080 (cargo run -p ravn-server)
+VITE_API_PROXY=http://127.0.0.1:8080 pnpm -C portal dev   # portal against it
 ```
+
+The shell sets `DATABASE_URL`, `NATS_URL`, `RAVN_BIND=127.0.0.1:8080` and a
+persistent `RAVN_COMMAND_KEY` under `.devenv/state`. `nix develop` also gives
+the Rust toolchain if you prefer the plain flake shell.
+
+**API auth.** On loopback the server runs without authentication. On any other
+address it refuses to start unless you set `RAVN_ADMIN_TOKEN` /
+`RAVN_VIEWER_TOKEN` (or their `_FILE` variants), configure OIDC, or set
+`RAVN_INSECURE_NO_AUTH=1` for a throwaway dev stack. See
+[docs/upgrading.md](docs/upgrading.md).
+
+**Tests.** `cargo test --workspace` runs without services. Tests that need a
+real Postgres are `#[ignore]`d; run them with `test-live` after `devenv up`.
+`db-seed` loads mock events and remediations.
 
 Without Nix:
 
@@ -48,7 +65,9 @@ agent emits an event → NATS → server persists → portal lists it.
 ## Pull requests
 
 - Branch from `main`, keep PRs focused, reference the issue (`Closes #123`).
-- Run `cargo fmt`, `cargo clippy`, and `pnpm lint` before pushing.
+- Run `cargo clippy` and `cargo test` for the crates you touch, and
+  `pnpm -C portal build` (type-check + build) for portal changes. Format the
+  code you change; don't reformat untouched files in the same PR.
 - Conventional-commit style messages (`feat:`, `fix:`, `docs:` …) are appreciated.
 - New behaviour should come with a test or a fixture.
 

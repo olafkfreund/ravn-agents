@@ -76,6 +76,9 @@ pub struct AppState {
     pub command_ttl_secs: i64,
     /// Token bucket rate-limiter for HTTP ingest.
     pub ingest_rate_limiter: Arc<std::sync::Mutex<TokenBucket>>,
+    /// Serialises reads and atomic writes of `settings.json` so concurrent
+    /// saves cannot overwrite a secret with a stale copy (#169).
+    pub settings_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// A thread-safe token bucket rate-limiter.

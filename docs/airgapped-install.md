@@ -195,6 +195,8 @@ out-of-band mechanism (USB, hardware HSM, etc.):
 mkdir -p /run/secrets
 install -m 0400 -o root ca.key    /run/secrets/ravn-ca-key
 install -m 0400 -o root bootstrap-token /run/secrets/ravn-bootstrap-token
+# API admin token: required because the control plane binds a public address.
+openssl rand -hex 32 | install -m 0400 -o root /dev/stdin /run/secrets/ravn-admin-token
 install -m 0444 -o root ca.crt    /etc/ravn/ca.crt
 ```
 
@@ -205,10 +207,15 @@ With systemd credentials (recommended — secrets never land on disk):
 [Service]
 LoadCredential=ca-key:/run/secrets/ravn-ca-key
 LoadCredential=enroll-token:/run/secrets/ravn-bootstrap-token
+LoadCredential=admin-token:/run/secrets/ravn-admin-token
+Environment=RAVN_ADMIN_TOKEN_FILE=%d/admin-token
 ```
 
 The NixOS control-plane module already wires `LoadCredential` when
-`enrollment.caKeyFile` and `enrollment.bootstrapTokenFile` are set.
+`enrollment.caKeyFile`, `enrollment.bootstrapTokenFile` and `adminTokenFile`
+are set. The reference configuration sets
+`adminTokenFile = "/run/secrets/ravn-admin-token"`; without that file systemd
+will not start `ravn-server`.
 
 ### Agent hosts
 

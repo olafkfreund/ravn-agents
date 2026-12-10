@@ -6,7 +6,8 @@
 # Guardrails always apply on top of these rules:
 #   - the global kill switch (RAVN_REMEDIATION_AUTO, default off) forces every
 #     decision to `approve` until explicitly enabled;
-#   - the `dangerous` tier never auto-executes, even with an `auto` rule;
+#   - only the `safe` tier auto-executes: an `auto` rule for `guarded` or
+#     `dangerous` is downgraded to `approve` (and warned about at load);
 #   - a per-(host, template) circuit breaker downgrades `auto` to `approve` once
 #     RAVN_REMEDIATION_AUTO_MAX auto-executions fire within
 #     RAVN_REMEDIATION_AUTO_WINDOW_SECS (kills restart storms / flapping).

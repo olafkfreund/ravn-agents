@@ -255,6 +255,7 @@
             services.ravn.controlPlane = {
               enable = true;
               bind = "0.0.0.0:8080";
+              insecureNoAuth = true;
             };
           })
         ];
@@ -283,6 +284,8 @@
               enable = true;
               # Bind to all interfaces; put a reverse proxy with mTLS in front.
               bind = "0.0.0.0:8080";
+              # Provision this admin token on the host before starting ravn-server.
+              adminTokenFile = "/run/secrets/ravn-admin-token";
               database.createLocally = true;
               nats.createLocally = true;
               enrollment = {

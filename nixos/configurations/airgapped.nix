@@ -75,6 +75,8 @@ in
           # Bind to all interfaces so agents on the internal network can reach it.
           # Place nginx with mTLS termination in front for production.
           bind = "0.0.0.0:8080";
+          # Provision this admin token on the host before starting ravn-server.
+          adminTokenFile = "/run/secrets/ravn-admin-token";
 
           database.createLocally = true;
           nats.createLocally = true;

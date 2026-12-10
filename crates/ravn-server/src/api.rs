@@ -740,6 +740,8 @@ pub fn router(state: AppState) -> Router {
         .layer(TraceLayer::new_for_http())
 }
 
+const REDACTED_SECRET: &str = "__redacted__";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnowledgeSettings {
     #[serde(default)]
@@ -769,10 +771,6 @@ pub struct KnowledgeSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemSettings {
     #[serde(default)]
-    pub auto_remediation: bool,
-    #[serde(default = "default_risk_tier")]
-    pub risk_tier: String,
-    #[serde(default)]
     pub inference_enabled: bool,
     #[serde(default = "default_inference_endpoint")]
     pub inference_endpoint: String,
@@ -782,54 +780,203 @@ pub struct SystemSettings {
     pub knowledge: Option<KnowledgeSettings>,
 }
 
-fn default_risk_tier() -> String { "safe".to_string() }
-fn default_inference_endpoint() -> String { "http://127.0.0.1:15000".to_string() }
-fn default_inference_model() -> String { "default".to_string() }
+fn default_inference_endpoint() -> String {
+    "http://127.0.0.1:15000".to_string()
+}
+fn default_inference_model() -> String {
+    "default".to_string()
+}
+
+fn default_system_settings() -> SystemSettings {
+    SystemSettings {
+        inference_enabled: true,
+        inference_endpoint: default_inference_endpoint(),
+        inference_model: default_inference_model(),
+        knowledge: Some(KnowledgeSettings {
+            local_runbooks_dir: String::new(),
+            github_wiki_dir: String::new(),
+            backstage_enabled: false,
+            backstage_url: String::new(),
+            backstage_token: String::new(),
+            confluence_enabled: false,
+            confluence_url: String::new(),
+            confluence_user: String::new(),
+            confluence_token: String::new(),
+            notion_enabled: false,
+            notion_api_key: String::new(),
+        }),
+    }
+}
+
+fn redact_secret(value: &mut String) {
+    if !value.is_empty() {
+        *value = REDACTED_SECRET.to_string();
+    }
+}
+
+fn redact_settings(settings: &mut SystemSettings) {
+    if let Some(knowledge) = settings.knowledge.as_mut() {
+        redact_secret(&mut knowledge.backstage_token);
+        redact_secret(&mut knowledge.confluence_token);
+        redact_secret(&mut knowledge.notion_api_key);
+    }
+}
+
+fn merge_secret(incoming: &mut String, existing: Option<&str>) {
+    if incoming == REDACTED_SECRET {
+        *incoming = existing.unwrap_or_default().to_string();
+    }
+}
+
+fn merge_redacted_secrets(incoming: &mut SystemSettings, existing: Option<&SystemSettings>) {
+    let existing_knowledge = existing.and_then(|s| s.knowledge.as_ref());
+    if let Some(knowledge) = incoming.knowledge.as_mut() {
+        merge_secret(
+            &mut knowledge.backstage_token,
+            existing_knowledge.map(|k| k.backstage_token.as_str()),
+        );
+        merge_secret(
+            &mut knowledge.confluence_token,
+            existing_knowledge.map(|k| k.confluence_token.as_str()),
+        );
+        merge_secret(
+            &mut knowledge.notion_api_key,
+            existing_knowledge.map(|k| k.notion_api_key.as_str()),
+        );
+    }
+}
 
 fn get_settings_file_path() -> std::path::PathBuf {
     std::path::PathBuf::from("settings.json")
 }
 
-async fn get_settings() -> Result<Json<SystemSettings>, Response> {
-    let path = get_settings_file_path();
-    if !path.exists() {
-        return Ok(Json(SystemSettings {
-            auto_remediation: false,
-            risk_tier: default_risk_tier(),
-            inference_enabled: true,
-            inference_endpoint: default_inference_endpoint(),
-            inference_model: default_inference_model(),
-            knowledge: Some(KnowledgeSettings {
-                local_runbooks_dir: "/home/olafkfreund/Source/GitHub/ravn-agents/runbooks".to_string(),
-                github_wiki_dir: "/home/olafkfreund/Source/GitHub/ravn-agents/wiki".to_string(),
-                backstage_enabled: false,
-                backstage_url: "".to_string(),
-                backstage_token: "".to_string(),
-                confluence_enabled: false,
-                confluence_url: "".to_string(),
-                confluence_user: "".to_string(),
-                confluence_token: "".to_string(),
-                notion_enabled: false,
-                notion_api_key: "".to_string(),
-            }),
-        }));
+async fn read_settings_file(
+    path: &std::path::Path,
+) -> Result<Option<SystemSettings>, (StatusCode, String)> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(data) => {
+            let settings: SystemSettings = serde_json::from_str(&data).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to parse settings: {e}"),
+                )
+            })?;
+            Ok(Some(settings))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to read settings file: {e}"),
+        )),
     }
-    let data = tokio::fs::read_to_string(&path)
+}
+
+async fn write_settings_atomic(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> Result<(), (StatusCode, String)> {
+    use tokio::io::AsyncWriteExt;
+
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("settings.json");
+    let tmp_path = dir.join(format!(".{file_name}.{}.tmp", Uuid::now_v7()));
+
+    let mut std_opts = std::fs::OpenOptions::new();
+    std_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std_opts.mode(0o600);
+    }
+
+    let mut file = tokio::fs::OpenOptions::from(std_opts)
+        .open(&tmp_path)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to read settings file: {e}")).into_response())?;
-    let settings: SystemSettings = serde_json::from_str(&data)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to parse settings: {e}")).into_response())?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to create temp settings file: {e}"),
+            )
+        })?;
+
+    let write_res = async {
+        file.write_all(bytes).await?;
+        file.sync_all().await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await;
+
+    drop(file);
+
+    if let Err(e) = write_res {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to write settings file: {e}"),
+        ));
+    }
+
+    if let Err(e) = tokio::fs::rename(&tmp_path, path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to replace settings file: {e}"),
+        ));
+    }
+
+    Ok(())
+}
+
+async fn get_settings_at(
+    path: &std::path::Path,
+    lock: &tokio::sync::Mutex<()>,
+) -> Result<Json<SystemSettings>, (StatusCode, String)> {
+    let _guard = lock.lock().await;
+    let mut settings = read_settings_file(path)
+        .await?
+        .unwrap_or_else(default_system_settings);
+    redact_settings(&mut settings);
     Ok(Json(settings))
 }
 
-async fn put_settings(Json(settings): Json<SystemSettings>) -> Result<StatusCode, Response> {
-    let path = get_settings_file_path();
-    let data = serde_json::to_string_pretty(&settings)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to serialize settings: {e}")).into_response())?;
-    tokio::fs::write(&path, data)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to write settings file: {e}")).into_response())?;
+async fn put_settings_at(
+    path: &std::path::Path,
+    lock: &tokio::sync::Mutex<()>,
+    mut settings: SystemSettings,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let _guard = lock.lock().await;
+
+    let existing = read_settings_file(path).await?;
+    merge_redacted_secrets(&mut settings, existing.as_ref());
+
+    let data = serde_json::to_string_pretty(&settings).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to serialize settings: {e}"),
+        )
+    })?;
+
+    write_settings_atomic(path, data.as_bytes()).await?;
     Ok(StatusCode::OK)
+}
+
+async fn get_settings(
+    State(state): State<AppState>,
+) -> Result<Json<SystemSettings>, (StatusCode, String)> {
+    get_settings_at(&get_settings_file_path(), &state.settings_lock).await
+}
+
+async fn put_settings(
+    State(state): State<AppState>,
+    Json(settings): Json<SystemSettings>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    put_settings_at(&get_settings_file_path(), &state.settings_lock, settings).await
 }
 
 #[cfg(test)]
@@ -898,5 +1045,174 @@ mod tests {
         assert!(authorized(&Method::GET, Role::Admin));
         assert!(authorized(&Method::PUT, Role::Admin));
         assert!(authorized(&Method::DELETE, Role::Admin));
+    }
+
+    fn write_legacy_settings_0644(path: &std::path::Path) {
+        let legacy = serde_json::json!({
+            "auto_remediation": true,
+            "risk_tier": "guarded",
+            "inference_enabled": true,
+            "inference_endpoint": "http://127.0.0.1:15000",
+            "inference_model": "default",
+            "knowledge": {
+                "local_runbooks_dir": "/srv/runbooks",
+                "github_wiki_dir": "/srv/wiki",
+                "backstage_enabled": true,
+                "backstage_url": "https://backstage.example",
+                "backstage_token": "bs-secret-1",
+                "confluence_enabled": true,
+                "confluence_url": "https://confluence.example",
+                "confluence_user": "bot@example",
+                "confluence_token": "cf-secret-2",
+                "notion_enabled": true,
+                "notion_api_key": "nt-secret-3"
+            }
+        });
+        std::fs::write(path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn settings_redact_get_redacts_secrets_and_omits_legacy_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        write_legacy_settings_0644(&path);
+        let lock = tokio::sync::Mutex::new(());
+
+        let Json(got) = get_settings_at(&path, &lock).await.unwrap();
+        let knowledge = got.knowledge.as_ref().unwrap();
+        assert_eq!(knowledge.backstage_token, "__redacted__");
+        assert_eq!(knowledge.confluence_token, "__redacted__");
+        assert_eq!(knowledge.notion_api_key, "__redacted__");
+
+        let serialized = serde_json::to_value(&got).unwrap();
+        assert!(serialized.get("auto_remediation").is_none());
+        assert!(serialized.get("risk_tier").is_none());
+    }
+
+    #[tokio::test]
+    async fn settings_redact_put_keeps_sentinels_replaces_new_and_sets_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        write_legacy_settings_0644(&path);
+        let lock = tokio::sync::Mutex::new(());
+
+        // Legacy payload (with unknown auto_remediation/risk_tier) sent back
+        // with sentinels for all three secrets must preserve every secret and
+        // tighten file permissions from 0644 to 0600.
+        let put_keep: SystemSettings = serde_json::from_value(serde_json::json!({
+            "auto_remediation": true,
+            "risk_tier": "safe",
+            "inference_enabled": false,
+            "inference_endpoint": "http://127.0.0.1:15000",
+            "inference_model": "default",
+            "knowledge": {
+                "local_runbooks_dir": "/srv/runbooks",
+                "github_wiki_dir": "/srv/wiki",
+                "backstage_enabled": true,
+                "backstage_url": "https://backstage.example",
+                "backstage_token": "__redacted__",
+                "confluence_enabled": true,
+                "confluence_url": "https://confluence.example",
+                "confluence_user": "bot@example",
+                "confluence_token": "__redacted__",
+                "notion_enabled": true,
+                "notion_api_key": "__redacted__"
+            }
+        }))
+        .unwrap();
+
+        let status = put_settings_at(&path, &lock, put_keep).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let on_disk: SystemSettings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let k = on_disk.knowledge.as_ref().unwrap();
+        assert_eq!(k.backstage_token, "bs-secret-1");
+        assert_eq!(k.confluence_token, "cf-secret-2");
+        assert_eq!(k.notion_api_key, "nt-secret-3");
+
+        // Replacing one secret while keeping sentinels for the other two.
+        let mut put_replace = on_disk.clone();
+        let k_mut = put_replace.knowledge.as_mut().unwrap();
+        k_mut.backstage_token = "__redacted__".to_string();
+        k_mut.confluence_token = "cf-secret-updated".to_string();
+        k_mut.notion_api_key = "__redacted__".to_string();
+
+        let status = put_settings_at(&path, &lock, put_replace).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let on_disk2: SystemSettings =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let k2 = on_disk2.knowledge.as_ref().unwrap();
+        assert_eq!(k2.backstage_token, "bs-secret-1");
+        assert_eq!(k2.confluence_token, "cf-secret-updated");
+        assert_eq!(k2.notion_api_key, "nt-secret-3");
+
+        // Ensure no leftover temp files remain in the settings directory.
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["settings.json"]);
+    }
+
+    #[tokio::test]
+    async fn settings_redact_empty_secret_stays_empty_and_can_be_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        write_legacy_settings_0644(&path);
+        let lock = tokio::sync::Mutex::new(());
+
+        // Clear backstage_token while preserving the other two via sentinels.
+        let mut settings = default_system_settings();
+        let k = settings.knowledge.as_mut().unwrap();
+        k.backstage_token = String::new();
+        k.confluence_token = "__redacted__".to_string();
+        k.notion_api_key = "__redacted__".to_string();
+
+        assert_eq!(
+            put_settings_at(&path, &lock, settings).await.unwrap(),
+            StatusCode::OK
+        );
+
+        let Json(got) = get_settings_at(&path, &lock).await.unwrap();
+        let gk = got.knowledge.as_ref().unwrap();
+        assert_eq!(gk.backstage_token, "");
+        assert_eq!(gk.confluence_token, "__redacted__");
+        assert_eq!(gk.notion_api_key, "__redacted__");
+    }
+
+    #[tokio::test]
+    async fn settings_redact_defaults_have_empty_paths_and_empty_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing-settings.json");
+        let lock = tokio::sync::Mutex::new(());
+
+        let Json(got) = get_settings_at(&path, &lock).await.unwrap();
+        let k = got.knowledge.as_ref().unwrap();
+        assert_eq!(k.local_runbooks_dir, "");
+        assert_eq!(k.github_wiki_dir, "");
+        assert_eq!(k.backstage_token, "");
+        assert_eq!(k.confluence_token, "");
+        assert_eq!(k.notion_api_key, "");
     }
 }

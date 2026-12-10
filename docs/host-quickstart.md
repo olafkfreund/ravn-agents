@@ -43,6 +43,11 @@ curl -fsSL \
 # Or clone the repo and use the file directly:
 # git clone https://github.com/olafkfreund/ravn-agents && cd ravn-agents
 
+# The API requires a token on a public address (#169). Keep this value: the
+# portal login and the CLI use it.
+export RAVN_ADMIN_TOKEN="$(openssl rand -hex 32)"
+echo "admin token: $RAVN_ADMIN_TOKEN"
+
 docker compose \
   -f dist/docker-compose/docker-compose.quickstart.yml \
   up -d

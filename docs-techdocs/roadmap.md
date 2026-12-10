@@ -17,7 +17,8 @@ milestone maps to one or more [epics](https://github.com/olafkfreund/ravn-agents
 | M4 | Packaging (NixOS, OCI) + auth hardening | ✅ Shipped |
 | M5 | Kubernetes plane (controller + node-agent) | ✅ Shipped |
 | M6 | Supervised self-healing (PARR) | ✅ Shipped (P1–P4, hosts); ◑ K8s executor landed, k3d verification pending |
-| M7 | Alert routing + dashboards | 🚧 Next |
+| M6.5 | Trust-chain hardening (review P0) | 🚧 Next |
+| M7 | Alert ingest, routing, incidents, silences | Planned |
 
 ## ✅ M0–M3 — Skeleton, detection, portal, topology
 
@@ -84,14 +85,25 @@ The host loop runs on one machine via the [demo](https://github.com/olafkfreund/
 a NixOS host, a k3d cluster (detection-only), **GPU-accelerated** local explanations
 (AMD ROCm / NVIDIA / CPU), and a live `kill → propose → approve → heal` loop on the host.
 
-## 🚧 M7 — Alert routing + dashboards
+## 🚧 M6.5 — Trust-chain hardening
+
+The [December 2026 feature-gap review](feature-gap-review.md) found holes in the
+claims Ravn makes about itself. These come before new features: auth-required by
+default, agent-scoped command queues, approve + durable command in one
+transaction, redacted settings secrets, recipient-checked at-most-once execution
+in the actuator, keyring rotation across the privilege boundary, a truly
+append-only audit with the real approver, a runtime kill switch, and wiring the
+Kubernetes executor's transport. Items S1–S10 and R1–R3 in the review.
+
+## M7 — Alert ingest, routing, incidents, silences
 
 **What.** Production polish.
 
-**How.** External alert sinks (ntfy, webhook, email, Slack) with routing rules by
+**How.** Alertmanager / webhook ingest in; external alert sinks (ntfy, webhook, email, Slack) with routing rules by
 severity/category — **not yet wired**: there is no alert-routing backend endpoint
 today, and the portal does not yet expose routing configuration. Plus richer portal
-dashboards. Beyond this: more detection taps, more remediation templates, more models.
+dashboards, incident grouping, silences and maintenance windows, and ChatOps
+approvals (review items F1–F8). Beyond this: more detection taps, more remediation templates, more models.
 
 The model-eval harness (`ravn-eval`) is a separate track and now produces a
 reproducible **scored comparison table** across several small models from a

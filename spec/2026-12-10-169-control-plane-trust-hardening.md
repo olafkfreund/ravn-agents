@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 169
 intent: intent/2026-12-10-169-control-plane-trust-hardening.md
 ---

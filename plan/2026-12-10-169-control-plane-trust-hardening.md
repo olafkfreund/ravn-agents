@@ -487,3 +487,11 @@ fault will produce a new proposal.
 - codex r1 F10 mode(0o600) does not change an existing 0644 file; overlapping saves => fixed (atomic rename under a lock, spec A10)
 - codex r1 F11 missing actor test, control metadata, 401 warning, authenticated portal check, narrowed build matrix => fixed (steps 5, 8, 9, 10; Tests)
 - codex r1 F12 step 4 not self-contained (no random/SHA-256 crate declared) and PR A→B dependency implicit => fixed (ravn-crypto helpers + sha2 in dependencies, Deps 1-3)
+- claude-diff r1: 7 findings (PR A diff review, Claude opus, run 7eaa6c8b)
+- claude-diff r1 F1 [blocker] docs/airgapped-install.md does not provision /run/secrets/ravn-admin-token, which the reference configs now load => fixed (docs/airgapped-install.md)
+- claude-diff r1 F2 [blocker] quickstart 5a/5c break under the token requirement: ravnd has no RAVN_API_TOKEN, and the portal cannot send a static token => fixed (docs/host-quickstart.md, docs/upgrading.md); portal token sign-in deferred: #171
+- claude-diff r1 F3 a legacy 0644 settings.json keeps its mode until the next save => fixed (docs/upgrading.md chmod note)
+- claude-diff r1 F4 policy.rs evaluate doc comment still says dangerous-never-auto => fixed (crates/ravn-server/src/policy.rs)
+- claude-diff r1 F5 NixOS loopback regex disagrees with Rust is_loopback (rejects 127.0.0.2, accepts localhost) => fixed (nixos/modules/control-plane.nix)
+- claude-diff r1 F6 LoadCredential comment deleted rather than updated => fixed (nixos/modules/control-plane.nix)
+- claude-diff r1 F7 quickstart probes /healthz, the server serves /health and /ready (pre-existing) => deferred: #170

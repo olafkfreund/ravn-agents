@@ -26,6 +26,12 @@ Fix it with one of:
   (NixOS: `insecureNoAuth = true`). The server logs a warning at startup and
   every 10 minutes while it is set.
 
+Clients must then send the token as `Authorization: Bearer <token>`:
+`ravnd` (set `RAVN_API_TOKEN` until per-agent tokens land), `ravn-mcp`, and
+scripts. The portal signs in only through OIDC today, so a token-only
+deployment needs OIDC configured for the portal, or API access with the
+token until portal token sign-in lands.
+
 The NixOS module asserts the same rule at evaluation time. The quickstart
 compose file now requires `RAVN_ADMIN_TOKEN` in the environment; the dev and
 air-gapped demo compose files set `RAVN_INSECURE_NO_AUTH=1`.
@@ -44,4 +50,5 @@ This matches the documented behaviour; a policy that relied on auto-approving
 Confluence and Notion tokens; sending `__redacted__` back on `PUT` keeps the
 stored value. `settings.json` is rewritten atomically with mode `0600`. The
 unused `auto_remediation` and `risk_tier` settings fields were removed; old
-files still load.
+files still load. An existing `settings.json` keeps its old mode until the next save:
+run `chmod 600 settings.json` (or save the settings once) after upgrading.

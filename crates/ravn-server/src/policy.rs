@@ -159,7 +159,7 @@ impl PolicyEngine {
     }
 
     /// Decide what to do with a matched remediation, applying every guardrail:
-    /// kill switch → `dangerous`-never-auto → policy rule → circuit breaker.
+    /// kill switch → safe-only auto → policy rule → circuit breaker.
     ///
     /// The returned [`EvaluateResult`] is final. `breaker_tripped` is `true`
     /// when the circuit breaker downgraded `auto` → `approve` on this call so

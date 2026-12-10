@@ -121,7 +121,7 @@ in
   config = mkIf cfg.enable {
     assertions = [
       {
-        assertion = builtins.match "(127[.]0[.]0[.]1|localhost|[[]::1[]]):[0-9]+" cfg.bind != null
+        assertion = builtins.match "(127[.][0-9]+[.][0-9]+[.][0-9]+|[[]::1[]]):[0-9]+" cfg.bind != null
           || cfg.adminTokenFile != null || cfg.viewerTokenFile != null
           || (cfg.oidc.issuer != null && cfg.oidc.issuer != "") || cfg.insecureNoAuth;
         message = "A public services.ravn.controlPlane.bind requires adminTokenFile, viewerTokenFile, user OIDC, or insecureNoAuth.";
@@ -199,6 +199,8 @@ in
         Restart = "on-failure";
         RestartSec = 5;
 
+        # Secrets delivered as systemd credentials: enrollment (#19) and
+        # API tokens (#169).
         LoadCredential = optionals cfg.enrollment.enable [
           "ca-key:${cfg.enrollment.caKeyFile}"
           "enroll-token:${cfg.enrollment.bootstrapTokenFile}"

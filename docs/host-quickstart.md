@@ -197,10 +197,17 @@ sudo tee /etc/systemd/system/ravn-actuator.service.d/env.conf >/dev/null <<'EOF'
 EnvironmentFile=/etc/ravn/actuator.env
 EOF
 
+# ravnd pulls commands from the API, which needs the admin token from Step 1
+# (until per-agent tokens land, #169). Keep it in a root-only file.
+echo "RAVN_API_TOKEN=${RAVN_ADMIN_TOKEN:?set RAVN_ADMIN_TOKEN to the token from Step 1}" \
+  | sudo tee /etc/ravn/ravnd.env >/dev/null
+sudo chmod 600 /etc/ravn/ravnd.env
+
 # Enable ravnd to reach the actuator socket via the ravn group
 sudo mkdir -p /etc/systemd/system/ravnd.service.d
 sudo tee /etc/systemd/system/ravnd.service.d/remediation.conf >/dev/null <<'EOF'
 [Service]
+EnvironmentFile=/etc/ravn/ravnd.env
 Environment=RAVN_REMEDIATION=1
 Environment=RAVN_ACTUATOR_SOCKET=/run/ravn/actuator.sock
 Environment=RAVN_COMMAND_POLL_SECS=10
@@ -236,6 +243,19 @@ Open `http://CONTROL_PLANE_IP:18088` in your browser.  Within a few seconds:
 1. The agent detects `ravn-crasher.service` entering the **failed** state.
 2. The event appears in the **Events** view with an AI-generated explanation.
 3. If remediation is enabled and the control plane approves a `systemctl reset-failed ravn-crasher` command, the unit's failed state is cleared — visible in the **Remediations** tab.
+
+> **Portal and the static token.** The portal signs in only through OIDC today;
+> it cannot send the static `RAVN_ADMIN_TOKEN`. With the quickstart's token-only
+> setup, use the API directly until portal token sign-in lands:
+>
+> ```bash
+> curl -s -H "Authorization: Bearer $RAVN_ADMIN_TOKEN" \
+>   http://CONTROL_PLANE_IP:18090/api/remediations
+> curl -s -X POST -H "Authorization: Bearer $RAVN_ADMIN_TOKEN" \
+>   http://CONTROL_PLANE_IP:18090/api/remediations/REMEDIATION_ID/approve
+> ```
+>
+> Or configure portal OIDC (`RAVN_OIDC_ISSUER` and a JWKS source).
 
 ---
 

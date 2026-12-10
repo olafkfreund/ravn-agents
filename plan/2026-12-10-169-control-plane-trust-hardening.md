@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 169
 spec: spec/2026-12-10-169-control-plane-trust-hardening.md
 coders:

@@ -454,6 +454,14 @@ fault will produce a new proposal.
   `2949053` in `ravn-eval` (`backend.rs:42`, `#[must_use]` from
   `#[async_trait]`), a crate this plan does not touch. Gate used instead:
   clippy on `ravn-server ravn-core ravn-crypto ravn-agent` with `-D warnings`.
+- Owner request after PR A (2026-12-10): update the devenv shell and docs for
+  the new auth behaviour. Adds files outside `files:`: `devenv.nix`
+  (`RAVN_BIND=127.0.0.1:8080`, persistent `RAVN_COMMAND_KEY`, scripts
+  `ravn-server-dev` and `test-live`), `CONTRIBUTING.md` (devenv workflow, API
+  auth, tests), `portal/vite.config.ts` (comment only). Reason: with
+  `RAVN_BIND` unset the server defaults to `0.0.0.0:8080`, which step 1 makes
+  refuse to start without auth, so `cargo run -p ravn-server` in the dev shell
+  broke.
 
 ## Evidence
 
@@ -469,6 +477,8 @@ fault will produce a new proposal.
 - 2: `cargo clippy -p ravn-server -p ravn-core -p ravn-crypto -p ravn-agent --all-targets -- -D warnings` → Finished, no errors
 - O5: `cargo test -p ravn-server settings_redact` → 4 passed
 - O6: `cargo test -p ravn-server policy::` → 12 passed
+- 11: `devenv shell -- …` → `RAVN_BIND=127.0.0.1:8080`, `RAVN_COMMAND_KEY=.devenv/state/ravn/command.key`, scripts `ravn-server-dev` and `test-live` on PATH
+- 11: in the devenv shell, `ravn-server` on loopback passes config and stops at the DB connect (services not up); with `RAVN_BIND=0.0.0.0:8080` → "Error: non-loopback RAVN_BIND 0.0.0.0:8080 requires RAVN_ADMIN_TOKEN …"
 - 3 red: `cargo test -p ravn-server policy::` → `guarded_never_auto_executes` FAILED (left: Auto, right: Approve)
 - 3: `cargo test -p ravn-server policy::` → 12 passed; 0 failed
 

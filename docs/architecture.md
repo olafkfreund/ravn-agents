@@ -76,6 +76,9 @@ boilerplate) and plain HTTPS+WebSocket (simplest, used as the M0 fallback).
 - API: REST + WebSocket/SSE for the live feed; OpenAPI spec.
 - Auth: agents via NATS credentials (nkey/JWT) or mTLS, enrolled with bootstrap
   tokens; cluster ingest via OIDC/TokenReview; users via OIDC (Authelia/Keycloak)
+  or static admin/viewer bearer tokens. The API refuses to start on a
+  non-loopback address with no authentication configured, unless
+  `RAVN_INSECURE_NO_AUTH=1` is set for development (#169).
   with viewer/admin roles.
 
 ## Supervised self-healing (PARR)

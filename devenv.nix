@@ -75,7 +75,29 @@
     # Project-local kubeconfig so the k3d cluster never clobbers the user's
     # ~/.kube/config (they likely run other clusters).
     KUBECONFIG = "${config.env.DEVENV_STATE}/kubeconfig";
+    # ravn-server on loopback: a public bind refuses to start without API auth
+    # (#169), and the portal dev proxy can target it with
+    # VITE_API_PROXY=http://127.0.0.1:8080.
+    RAVN_BIND = "127.0.0.1:8080";
+    # Persist the command-signing key across server restarts so queued signed
+    # commands stay verifiable (generated 0600 on first start).
+    RAVN_COMMAND_KEY = "${config.env.DEVENV_STATE}/ravn/command.key";
   };
+
+  # Run the control plane against the devenv Postgres + NATS (`devenv up` first).
+  scripts.ravn-server-dev.exec = ''
+    set -euo pipefail
+    exec cargo run -p ravn-server -- "$@"
+  '';
+  # Live Postgres tests (#[ignore]d in CI): run against the devenv database.
+  scripts.test-live.exec = ''
+    set -euo pipefail
+    if ! pg_isready -h "$PGHOST" -p "$PGPORT" >/dev/null 2>&1; then
+      echo "PostgreSQL is not running; start it with 'devenv up' first." >&2
+      exit 1
+    fi
+    exec cargo test -p ravn-server -- --ignored "$@"
+  '';
 
   # k3d cluster lifecycle (#53). The cluster API binds an uncommon host port
   # (16443) to avoid colliding with anything on the default 6443.
@@ -119,6 +141,8 @@
     echo "Ravn dev shell — rustc $(rustc --version | cut -d' ' -f2), node $(node --version)"
     echo "  devenv up      → start Postgres (socket) + NATS (:14222)"
     echo "  cargo build    → build the workspace"
+    echo "  ravn-server-dev → run the control plane on 127.0.0.1:8080 (no auth on loopback)"
+    echo "  test-live      → live Postgres tests (cargo test -p ravn-server -- --ignored)"
     echo "  k3d-up         → create the k3d test cluster + 2 pods (API :16443)"
     echo "  db-seed        → seed Postgres with mock events & remediations for testing"
     echo "  k3d-status     → nodes + test pods   |   k3d-down → delete cluster"

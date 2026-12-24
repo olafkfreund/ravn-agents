@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 193
 author: olafkfreund
 spec: spec/2026-12-24-193-bounded-growth.md

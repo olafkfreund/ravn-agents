@@ -103,6 +103,10 @@ pkgs.testers.runNixOSTest {
     };
     environment.etc."ravn/command.key".text = testPrivKey;
 
+    # dbus-daemon, the Debian and Ubuntu default, refuses transient users (#201).
+    # remediation-e2e keeps the NixOS default, dbus-broker.
+    services.dbus.implementation = "dbus";
+
     # ── agent ──────────────────────────────────────────────────────────────
     services.ravn.agent = {
       enable = true;
@@ -225,5 +229,7 @@ pkgs.testers.runNixOSTest {
 
     # Ravnd must not be root; the actuator must be the privileged one.
     machine.succeed("test \"$(systemctl show -p User --value ravnd.service)\" != root")
+    # And it runs as the module's static user, not a transient uid (#201).
+    machine.succeed("test \"$(systemctl show -p UID --value ravnd.service)\" -lt 1000")
   '';
 }

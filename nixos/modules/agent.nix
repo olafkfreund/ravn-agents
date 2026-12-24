@@ -431,6 +431,17 @@ in
     # (the actuator runs as root but with this group, so the socket is group-owned).
     users.groups.ravn = mkIf cfg.remediation.enable { };
 
+    # A static system user for ravnd, the same as dist/systemd/ravnd.service:
+    # dbus-daemon can refuse transient users (always on Debian and Ubuntu, often
+    # on NixOS with services.dbus.implementation = "dbus"), and the failed-unit
+    # tap needs the system bus (#201).
+    users.users.ravnd = {
+      isSystemUser = true;
+      group = "ravnd";
+      description = "Ravn detection agent";
+    };
+    users.groups.ravnd = { };
+
     # Translate the typed options into the agent's config file.
     services.ravn.agent.settings = {
       server.url = mkDefault cfg.server.url;
@@ -576,6 +587,9 @@ in
 
         # Identity & state.
         DynamicUser = true;
+        # User= names the static user above, so no transient uid is allocated;
+        # DynamicUser= keeps its sandbox and private state directory.
+        User = "ravnd";
         # Read the journal for the journald and auth/SSH taps (#9, #12); join the
         # `ravn` group to reach the actuator socket when remediation is on (#120).
         SupplementaryGroups = [ "systemd-journal" ] ++ optional cfg.remediation.enable "ravn";

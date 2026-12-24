@@ -5,6 +5,7 @@
 # offer the same security posture.
 #
 # Installation:
+#   sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin ravnd
 #   sudo install -m 644 ravnd.service /etc/systemd/system/
 #   sudo install -m 644 /path/to/ravn-agent.toml /etc/ravn/ravn-agent.toml
 #   sudo systemctl daemon-reload
@@ -23,12 +24,14 @@ Restart=on-failure
 RestartSec=5
 
 # ---- Identity & state ----
-# DynamicUser allocates a transient uid/gid and sets up the state dir securely.
-# On distros whose systemd predates DynamicUser (< 232) replace with:
-#   User=ravn
-#   Group=ravn
-# and create the user manually: useradd -r -s /sbin/nologin ravn
+# DynamicUser= keeps its sandbox and private state directory. User= names a
+# static system user so that no transient uid is allocated: dbus-daemon (Debian,
+# Ubuntu) refuses transient users, and the failed-unit tap needs the system bus
+# (#201). Create the user before the first start with the useradd line under
+# "Installation" at the top of this file. Without it systemd falls back to a
+# transient user and ravnd logs "failed-unit tap stopped; retrying".
 DynamicUser=yes
+User=ravnd
 
 # Read the journal for the journald and auth/SSH taps.
 # Add "ravn" here once ravn-actuator is enabled (see ravn-actuator.service).
@@ -65,9 +68,10 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
-# Equivalent to @system-service minus @privileged and @resources.
+# Equivalent to @system-service minus @privileged and @resources. One "~"
+# negates the whole list; a second one is not a known group and is ignored.
 SystemCallFilter=@system-service
-SystemCallFilter=~@privileged ~@resources
+SystemCallFilter=~@privileged @resources
 UMask=0077
 
 [Install]

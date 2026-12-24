@@ -257,9 +257,40 @@ row from `_sqlx_migrations`) when reverting.
 
 ## Deviations
 
-None yet.
+From the diff review (claude-diff r1):
+
+- F1: the paging stop condition is `nextBefore` in `portal/src/lib/api.ts`, with
+  a test. `portal/src/lib/api.test.ts` (new) and `portal/package.json` (test
+  script) are outside `files:`.
+- F3: the breaker-full and skipped-explanation lines are `debug!`, not `warn!`
+  (steps 1 and 2); the two metrics carry the signal.
+- F6: `confirm_pending` also stops after 20 pages (step 5).
+- F7: `GET /api/remediations` answers 500 on a database error instead of `[]`.
 
 ## Evidence
+
+- 1 red: `cargo test -p ravn-server breaker_` (before the change, `breaker_full` assertions stripped; unstripped it fails with E0609 no field `breaker_full`) → `left: Auto right: Approve`, `test result: FAILED. 2 passed; 2 failed`
+- 1: `cargo test -p ravn-server breaker_` → `test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 129 filtered out`
+- 2 red: `cargo test -p ravn-server prepare_waits_for_a_free_slot` (both tests added, before the change) → `error: could not compile ravn-server (bin "ravn-server" test) due to 14 previous errors` (no field `prepare_slots`/`explain_slots`, `()` is not a future, `maybe_explain` is private)
+- 2: `cargo test -p ravn-server prepare_waits_for_a_free_slot` → `test result: ok. 1 passed; 0 failed`; `cargo test -p ravn-server explain_is_skipped_when_saturated` → `test result: ok. 1 passed; 0 failed`
+- 3 red: `cargo test -p ravn-server -- --ignored --test-threads=1 remediation_list_pages` (PostgreSQL 17.12) → `?limit=2` returned three ids; `test result: FAILED. 0 passed; 1 failed`
+- 3: `cargo test -p ravn-server -- --ignored --test-threads=1 remediation_list_pages` → `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 132 filtered out`
+- 4: `cd portal && corepack pnpm install --frozen-lockfile && corepack pnpm build && corepack pnpm test` → `✓ built in 2.45s`; `pass 5`, `fail 0`
+- 5: `cargo test -p ravn-mcp` → `test result: ok. 34 passed; 0 failed` (unit), `5 passed`, `6 passed`
+- 6: `grep -l '#193' docs/upgrading.md docs-techdocs/upgrading.md` → both listed; a second `./scripts/techdocs-sync.sh && git status --short docs-techdocs` → nothing new
+- all: `cargo clippy --workspace --all-targets -- -D warnings` → `Finished dev profile`, no warnings
+- all: `cargo test --workspace` → exit 0, no failures
+- all: `cargo test -p ravn-server -- --ignored --test-threads=1` → `test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 110 filtered out`
+- O1: `cargo test -p ravn-server -- --ignored --test-threads=1 remediation_list_pages` → `1 passed` (page size, `before` across a tied timestamp, unknown `before`; the 500 upper clamp is not exercised by a test)
+- O2: `remediation_list_pages` (`pending=true`) → `1 passed`; `cargo test -p ravn-mcp` → `34 passed`; portal `pnpm build` → `✓ built in 2.45s`
+- O3: `cargo test -p ravn-server breaker_` → `4 passed; 0 failed`
+- O4: `cargo test -p ravn-server prepare_waits_for_a_free_slot` and `explain_is_skipped_when_saturated` → `1 passed` each
+- review fixes: `cargo clippy --workspace --all-targets -- -D warnings` → `Finished dev profile`, no warnings
+- review fixes: `cargo test --workspace` → exit 0; ravn-server `112 passed; 0 failed; 23 ignored`, ravn-mcp `35 passed`
+- review fixes: `cargo test -p ravn-server -- --ignored --test-threads=1` (PostgreSQL 17.12) → `test result: ok. 23 passed; 0 failed` (now covers `pending=true` with `before`, and the 500 clamp)
+- review fixes: `cd portal && corepack pnpm build && corepack pnpm test` → `✓ built in 2.24s`; `pass 6`, `fail 0`
+- all: `nix flake check` on a copy including the untracked migration → `all checks passed!` (x86_64-linux only)
+- all: `nix build .#remediation-e2e .#airgapped-e2e` on the same copy → exit 0, both `test script finished`
 
 ## Review triage
 
@@ -269,3 +300,11 @@ None yet.
 - agy-plan r1 F3 "Load older" can be hidden by the empty-history branch; refetch re-reads every loaded page => fixed (plan step 4, spec O1/O2 and Risks; refetch kept and recorded as a shortcut)
 - agy-plan r1 F4 `confirm_pending` stop conditions and `limit`/`before` validation underspecified => fixed (plan step 5, spec O1/O2)
 - agy-plan r1 F5 `ingest.rs` comment above `prepare` goes stale => fixed (plan step 2; the `remediation.rs` doc range widened too)
+- claude-diff r1: 7 findings
+- claude-diff r1 F1 portal keeps paging against a server that ignores `limit` => fixed (portal/src/lib/api.ts, portal/src/pages/Remediations.tsx)
+- claude-diff r1 F2 upgrade note omits upgrading the portal and MCP => fixed (docs/upgrading.md)
+- claude-diff r1 F3 one `warn!` per event on both saturation paths => fixed (crates/ravn-server/src/remediation.rs, crates/ravn-server/src/ingest.rs)
+- claude-diff r1 F4 `pending`+`before`, 500 clamp and overflow metric untested => fixed (crates/ravn-server/src/api.rs)
+- claude-diff r1 F5 no `nix flake check` evidence => fixed (Evidence)
+- claude-diff r1 F6 `confirm_pending` loop has no page cap => fixed (crates/ravn-mcp/src/tools.rs)
+- claude-diff r1 F7 `list` turns a database error into `[]` => fixed (crates/ravn-server/src/remediation.rs, crates/ravn-server/src/api.rs)

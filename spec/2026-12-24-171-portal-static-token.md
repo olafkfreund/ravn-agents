@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 171
 intent: intent/2026-12-24-171-portal-static-token.md
 author: olafkfreund

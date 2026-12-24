@@ -243,9 +243,37 @@ Revert the PR. There is no schema or config change. An old server ignores
 
 ## Deviations
 
-None yet.
+From the diff review (claude r1):
+
+- `crates/ravn-agent/src/remediation.rs` (not in `files:`): `Bearer::send` also
+  falls back to `RAVN_API_TOKEN` on 429, not only 401. The same file gets the
+  fix for a start-up race in `send_to_actuator_round_trips_over_socket`.
+- `warn_denied` takes a `has_bearer` flag: requests without a bearer may fill
+  only 128 of the 256 table slots.
+- `docs/upgrading.md` says the failed-auth limit is shared behind a proxy.
 
 ## Evidence
+
+- 1: `cargo test -p ravn-server throttle` → test result: ok. 6 passed; 0 failed (at step 1; 7 passed after step 5)
+- 1 red: `cargo test -p ravn-server throttle` (`take` and `warn_denied` stubbed to true) → test result: FAILED. 1 passed; 5 failed
+- 2: `cargo test -p ravn-agent enrollment` → test result: ok. 10 passed; 0 failed
+- 2 red: `cargo test -p ravn-agent lost_response` (new tests on the old production code) → FAILED. 0 passed; 2 failed: "pending agent-token.next must trigger re-enrollment (left: 0, right: 1)", "failed enrollment must leave agent-token.next on disk"
+- 3: `cargo test -p ravn-server agent_tokens -- --ignored` (throwaway Postgres 17) → test result: ok. 3 passed; 0 failed
+- 3 red: same command before the fix → `agent_tokens_retry_after_lost_response` FAILED, the server returned its own token instead of the next one; test result: FAILED. 2 passed; 1 failed
+- 4: `cargo test -p ravn-server` → test result: ok. 92 passed; 0 failed; 18 ignored
+- 4 red: `cargo test -p ravn-server query_token_only_on_event_stream` before the fix → FAILED, left: 200, right: 401
+- 5: `cargo test -p ravn-server throttle` → test result: ok. 7 passed; 0 failed
+- 5 red: same command before the wiring → `failed_auth_is_throttled` FAILED, left: 401, right: 429
+- 6: `grep -nE "agent-token.next|429|/ws/events" docs/upgrading.md` → matches in the two new bullets
+- O1: `cargo test -p ravn-server -- --ignored` → test result: ok. 18 passed; 0 failed; `cargo test -p ravn-agent lost_response` → ok. 2 passed; 0 failed
+- O2: `cargo test -p ravn-server -- --ignored` (includes `agent_tokens_retry_after_lost_response`, `agent_tokens_enroll`) → test result: ok. 18 passed; 0 failed
+- O3: `cargo test -p ravn-server throttle` → test result: ok. 7 passed; 0 failed
+- O4: `cargo test -p ravn-server throttle` → test result: ok. 7 passed; 0 failed
+- O5: `cargo test -p ravn-server` → test result: ok. 93 passed; 0 failed; 18 ignored (diff review still to do)
+- O6: `cargo test -p ravn-server query_token_only_on_event_stream` → test result: ok. 1 passed; 0 failed
+- final: `cargo clippy --workspace --all-targets -- -D warnings` → Finished, no warnings; `cargo test --workspace` → every suite ok, 0 failed
+- r1 fixes: `cargo clippy --workspace --all-targets -- -D warnings` → Finished, no warnings; `cargo test --workspace` → every suite ok, 0 failed (ravn-server 95 passed, 18 ignored); `cargo test -p ravn-server -- --ignored` (throwaway Postgres 17) → 18 passed; 0 failed
+- r1 red: refund line removed → `matched_agent_lookups_are_refunded` FAILED, left: 429, right: 403; 429 fallback removed → `bearer_429_with_agent_token_retries_with_api_token` hangs waiting for the retry
 
 ## Review triage
 
@@ -255,3 +283,11 @@ None yet.
 - agy-plan r1 F3 stale agent-token.next after a response without a token => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/181/plan/2026-12-24-181-enrollment-recovery.md)
 - agy-plan r1 F4 non-ASCII next header and validation before the transaction => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/181/plan/2026-12-24-181-enrollment-recovery.md)
 - agy-plan r1 F5 throttle test must check warn_denied with a 401, not a 429 => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/181/plan/2026-12-24-181-enrollment-recovery.md)
+- claude-diff r1: 7 findings
+- claude-diff r1 F1 one throttle bucket for all clients behind a reverse proxy => fixed (docs/upgrading.md; the shared limit itself is the risk the spec accepts)
+- claude-diff r1 F2 [blocker] no test fails if the refund is removed => fixed (crates/ravn-server/src/api.rs)
+- claude-diff r1 F3 a 429 skips the agent's RAVN_API_TOKEN fallback => fixed (crates/ravn-agent/src/remediation.rs)
+- claude-diff r1 F4 requests without a bearer can keep the warning table full => fixed (crates/ravn-server/src/auth.rs, crates/ravn-server/src/api.rs)
+- claude-diff r1 F5 lookup error returns 500 without a refund => rejected: intended; refunding errors would let one client make unlimited lookups and error log lines during a database outage, and agents back off on 429 as on 500
+- claude-diff r1 F6 the 60 s warning expiry is untested => fixed (crates/ravn-server/src/auth.rs)
+- claude-diff r1 F7 send_to_actuator_round_trips_over_socket relies on a 50 ms sleep => fixed (crates/ravn-agent/src/remediation.rs)

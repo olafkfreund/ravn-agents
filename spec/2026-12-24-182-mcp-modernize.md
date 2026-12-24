@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 182
 intent: intent/2026-12-24-182-mcp-modernize.md
 ---

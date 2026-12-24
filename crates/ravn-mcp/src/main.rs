@@ -29,8 +29,8 @@ async fn main() -> ExitCode {
 
     if config.allow_mutations && config.token.is_none() {
         tracing::warn!(
-            "--allow-mutations set but no --token/RAVN_MCP_TOKEN supplied; the control plane will \
-             reject mutating calls unless its own auth is disabled"
+            "--allow-mutations set but no --token-file/RAVN_MCP_TOKEN supplied; the control plane \
+             will reject mutating calls unless its own auth is disabled"
         );
     }
     tracing::info!(

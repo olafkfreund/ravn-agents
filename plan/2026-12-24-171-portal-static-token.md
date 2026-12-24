@@ -228,9 +228,37 @@ an old server sees no `tokenRequired` and behaves as before.
 
 ## Deviations
 
-None yet.
+From the diff review:
+
+- Step 3 also adds `error_log /dev/null;` to `location /ws/`. The spec accepted
+  that nginx's error log names the URL when the upstream is down; this removes
+  that exposure. nginx no longer reports upstream errors for `/ws/` (it still
+  does for `/api/`).
+- Step 4's "tokens must not contain `& # %` or spaces" was incomplete; the doc
+  now lists the characters that may be used.
+- Step 2 also changes `portal/src/lib/api.ts` so `node` can import it (the
+  `./auth.ts` specifier, no parameter property in `RemediationError`), and
+  adds two tests to `auth.test.ts`.
 
 ## Evidence
+
+- 1 red: `cargo test -p ravn-server auth_config` → `left: {"enabled": false}`, `right: {"enabled": false, "tokenRequired": true}`; `test result: FAILED. 0 passed; 1 failed`
+- 1: `cargo test -p ravn-server auth_config` → `test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 102 filtered out`; `cargo clippy -p ravn-server --all-targets -- -D warnings` → `Finished` (no warnings)
+- 2 red: `corepack pnpm test` → `SyntaxError: The requested module './auth.ts' does not provide an export named 'authRequired'`; `fail 1`
+- 2: `corepack pnpm install --frozen-lockfile && corepack pnpm test && corepack pnpm build` → `pass 3`, `fail 0`, `✓ built`; `grep -rn 'fetch("/api' portal/src/pages` → no output (exit 1)
+- 3 red: `./scripts/e2e-smoke.sh` (demo stack, old nginx) → `FAIL: http://localhost:8088/auth/config did not return the auth configuration`; `docker compose -p ravn171 logs portal | grep -c marker171` → `1`; quickstart portal (old compose) → `host not found in upstream "control-plane"`
+- 3: demo `up -d --build`, `./scripts/e2e-smoke.sh` → `==> PASS`; marker count → `0`; `down -v`. Quickstart `curl .../auth/config | grep -F '"tokenRequired":true'` → `{"enabled":false,"tokenRequired":true}`; `down -v`, throwaway secrets removed
+- 4: `! grep -rnE "only through OIDC|token sign-in lands" docs docs-techdocs` → exit 0; `git status --short` → the four doc files are the only additions for this step
+- Final: `cargo clippy --workspace --all-targets -- -D warnings` → exit 0; `cargo test --workspace` → 309 passed, 0 failed, 17 ignored
+- O2: `cargo test -p ravn-server auth_config` → `1 passed; 0 failed`
+- O3: `corepack pnpm test` (`src/lib/auth.test.ts`) → `pass 3`, `fail 0`
+- O4: demo `./scripts/e2e-smoke.sh` → `==> PASS`; quickstart portal `/auth/config` → `{"enabled":false,"tokenRequired":true}`
+- O5: `curl '.../ws/events?access_token=marker171'` then `grep -c marker171` on portal logs → `0`
+- O6: `grep -rnE "only through OIDC|token sign-in lands" docs docs-techdocs` → no matches
+- review fix F1, dead upstream: `/ws/events?access_token=markerERR171` marker count in portal logs `1` (red) → `0`; an `/api/` request still logs `connect() failed`
+- review fix F3 red: `corepack pnpm test` → `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX` on `api.ts`, `pass 3`, `fail 1`; after → `pass 5`, `fail 0`, `corepack pnpm build` → `✓ built`; removing the `TokenRejected` throw or either 401 → `clearToken` line gives `fail 1`
+- review rerun: demo stack `./scripts/e2e-smoke.sh` → `==> PASS`; marker count `0` with the control plane up and `0` with it stopped; `down -v`
+- review rerun: `cargo clippy --workspace --all-targets -- -D warnings` → exit 0; `cargo test --workspace` → 309 passed, 0 failed, 17 ignored
 
 ## Review triage
 
@@ -240,3 +268,9 @@ None yet.
 - agy-plan r1 F3 `grep -c` exits 1 when the marker is absent => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/171/plan/2026-12-24-171-portal-static-token.md)
 - agy-plan r1 F4 step 3 cited line 33 of a 31-line script => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/171/plan/2026-12-24-171-portal-static-token.md)
 - agy-plan r1 F5 no viewer-only case in the `auth_config` test => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/171/plan/2026-12-24-171-portal-static-token.md)
+- claude-diff r1: 5 findings
+- claude-diff r1 F1 nginx error log names the token URL when the upstream is down => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/171/docker/nginx.conf)
+- claude-diff r1 F2 forbidden-character list in the docs incomplete => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/171/docs/host-quickstart.md)
+- claude-diff r1 F3 no automated check on the token rejection paths => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/171/portal/src/lib/auth.test.ts); `dropToken()` in `AuthContext.tsx` stays untested (TSX, no React test dependency), covered by post-merge step 1
+- claude-diff r1 F4 a 401 with no stored token never returns to sign-in => rejected: the fail-open `/auth/config` fetch predates this task and the spec accepts it; the server still refuses every call, and reloading on a tokenless 401 would loop behind a proxy that does not forward `/auth/config`
+- claude-diff r1 F5 browser may offer to save the password field => rejected: not reproduced; the field type comes from the spec and saving is the user's explicit choice

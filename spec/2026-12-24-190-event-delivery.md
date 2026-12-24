@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 190
 intent: intent/2026-12-24-190-event-delivery.md
 ---

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 177
 author: olafkfreund
 intent: intent/2026-12-24-177-command-trust.md

@@ -189,6 +189,11 @@ that the bootstrap token is only needed to enroll new agents.
 ## Step 4 — Install and start the systemd unit
 
 ```bash
+# Create a fixed system user for the agent; dbus-daemon (the system bus on
+# Debian and Ubuntu) refuses the transient user systemd would otherwise
+# allocate, and failed-unit detection needs the bus.
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin ravnd
+
 # Install the unit file
 sudo curl -fsSL \
   "https://github.com/olafkfreund/ravn-agents/releases/latest/download/ravn-systemd-units.tar.gz" \
@@ -205,8 +210,9 @@ sudo systemctl status ravnd.service
 journalctl -u ravnd.service -n 30 --no-pager
 ```
 
-If the service is active and you see log lines like
-`detected 0 failed units` or `agent enrolled`, you're done.
+If the service is active and the log shows `failed-unit tap polling`, you're done.
+`failed-unit tap stopped; retrying` means the agent cannot reach systemd over
+D-Bus; see [Troubleshooting](#troubleshooting).
 
 ---
 
@@ -299,6 +305,9 @@ Open `http://CONTROL_PLANE_IP:18088` in your browser.  Within a few seconds:
 
 ## Upgrading
 
+Read the [upgrade notes](./upgrading.md) first: a release may need more than a
+new binary, such as the `ravnd` user of Step 4.
+
 To upgrade the agent binary in place:
 
 ```bash
@@ -321,6 +330,7 @@ sudo rm -rf /etc/systemd/system/ravnd.service.d \
             /etc/systemd/system/ravn-actuator.service.d
 sudo rm -f /usr/local/bin/ravnd /usr/local/bin/ravn-actuator
 sudo rm -rf /etc/ravn
+sudo userdel ravnd
 sudo systemctl daemon-reload
 ```
 
@@ -334,7 +344,7 @@ sudo systemctl daemon-reload
 | Agent not visible in portal | Verify `server.url` is the final URL (no redirects) and port 18090 is reachable; check `journalctl -u ravnd` for enrollment or HTTP errors |
 | `ProtectSystem=strict` blocks a write | Add a `ReadWritePaths=` drop-in for the specific path |
 | Actuator not healing | Confirm `RAVN_COMMAND_PUBKEY` matches the key on the control plane; check `journalctl -u ravn-actuator` |
-| `DynamicUser` not supported | Your systemd is older than 232; see the comment in `ravnd.service` |
+| The log shows `failed-unit tap stopped; retrying ... connecting to D-Bus: I/O error: failed to read from socket` or the portal shows `failed-unit detection is down` | Usually the `ravnd` user is missing (`grep '^ravnd:' /etc/passwd` prints nothing): stop `ravnd`, run the `useradd` line of Step 4, and start `ravnd`. Otherwise the system bus is unreachable; the error in `journalctl -u ravnd` names the cause |
 
 ---
 

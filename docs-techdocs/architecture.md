@@ -30,11 +30,14 @@ degrades the *wording*, never the *alerting* — a safe failure mode.
 - **Local inference:** an OpenAI-compatible endpoint (llama.cpp's `llama-server`
   or Ollama). Default model Qwen3 1.7B (~1.4 GB) — comfortable on CPU, and the
   demo runs it on a GPU (AMD ROCm / NVIDIA) for near-instant explanations. Two
-  modes: *reactive* (explain a flagged event inline, before publish) and
+  modes: *reactive* (queue the bare alert first, then explain asynchronously and
+  re-publish the same message with the explanation attached) and
   *periodic digest* (batched summary; hides latency, batches compute).
 - **Remediation client:** when enabled, pulls **signed** commands from the control
   plane and relays them to a privileged actuator (see *Supervised self-healing*).
-- **Buffering:** local SQLite queue for offline operation, dedupe and rate-limiting.
+- **Buffering:** outbox-first local SQLite queue for offline operation, dedupe and
+  rate-limiting; oldest entries are dropped past `RAVN_BUFFER_MAX` (10000) with a
+  warning.
 - **Resource control:** `llama-server` runs in its own systemd slice with
   `CPUQuota`, `MemoryMax`, `Nice`/`IOSchedulingPriority`. Idle cost is near-zero;
   spikes are short and bounded.
@@ -61,6 +64,11 @@ Agents connect **outbound only** (firewall-friendly) and publish to subjects lik
 `ravn.<host>.events`. NATS request/reply leaves a clean path for later push-commands
 (re-run digest, mute). Alternatives considered: gRPC streaming (no broker, more
 boilerplate) and plain HTTPS+WebSocket (simplest, used as the M0 fallback).
+
+- **HTTP:** acknowledged after storage and retried from the outbox on failure.
+- **`nats://` and `ws://`:** at-most-once — the flush, or the socket write, is
+  the only signal, and a failed insert drops the event.
+- **`ravn-k8s` publishers:** do not retry.
 
 ## Control plane — `ravn-server` (Rust + Axum)
 

@@ -1921,6 +1921,61 @@ mod tests {
         assert_eq!(get(Uuid::now_v7()).await.unwrap().status(), StatusCode::NOT_FOUND);
     }
 
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn retried_event_is_acted_on_once() {
+        let mut state = test_state(live_pool().await).await;
+        state.templates = std::sync::Arc::new(
+            crate::remediation::TemplateRegistry::load_dir(std::path::Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../templates"
+            )))
+            .unwrap(),
+        );
+        state.events_tx = tokio::sync::broadcast::channel(16).0;
+        let mut rx = state.events_tx.subscribe();
+
+        let owner = Uuid::now_v7();
+        let bare = crate::ingest::tests::message(owner, "retry-test");
+        let explained = |agent: Uuid, text: &str| {
+            let mut m = bare.clone();
+            m.event.agent_id = ravn_core::AgentId(agent);
+            m.explanation = Some(ravn_core::Explanation {
+                text: text.into(),
+                suggested_check: None,
+                model: "test".into(),
+                generated_at: chrono::Utc::now(),
+            });
+            m
+        };
+        for msg in [
+            bare.clone(),
+            bare.clone(),
+            explained(Uuid::now_v7(), "intruder"),
+            explained(owner, "owner"),
+            explained(owner, "owner again"),
+        ] {
+            assert!(crate::ingest::persist_message(&state, &msg).await);
+        }
+
+        let mut broadcasts = 0;
+        while rx.try_recv().is_ok() {
+            broadcasts += 1;
+        }
+        assert_eq!(broadcasts, 2, "the new event and its first explanation");
+        let text: String =
+            sqlx::query_scalar("SELECT explanation->>'text' FROM events WHERE id = $1")
+                .bind(bare.event.id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(text, "owner");
+        assert_eq!(state.metrics.events_ingested.with_label_values(&["error"]).get(), 1);
+        // `prepare` is spawned; the metric counts every call, deduped rows would not.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(state.metrics.remediation_proposed.with_label_values(&["approve"]).get(), 1);
+    }
+
     async fn live_pool() -> sqlx::PgPool {
         let pool = db::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL required"))
             .await.unwrap();

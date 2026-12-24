@@ -231,15 +231,16 @@ export function Settings() {
     setMcpServers(mcpServers.filter((s) => s.id !== id));
   };
 
-  // Get project root path for MCP config display
+  // Client configuration from docs/mcp-server.md
   const mcpConfigCode = JSON.stringify(
     {
       mcpServers: {
-        "ravn-mcp": {
-          command: "python3",
-          args: ["/home/olafkfreund/Source/GitHub/ravn-agents/scripts/ravn_mcp_server.py"],
+        ravn: {
+          command: "ravn-mcp",
+          args: [],
           env: {
-            RAVN_API_URL: "http://127.0.0.1:18080"
+            RAVN_MCP_URL: "https://ravn.internal.example.com",
+            RAVN_MCP_TOKEN: "<viewer-token>"
           }
         }
       }
@@ -405,7 +406,7 @@ export function Settings() {
                 value={localRunbooksDir}
                 onChange={(e) => setLocalRunbooksDir(e.target.value)}
                 className="w-full rounded-md border border-line bg-bg px-3 py-1.5 font-mono text-xs text-fg focus:border-accent focus-ring"
-                placeholder="/home/olafkfreund/Source/GitHub/ravn-agents/runbooks"
+                placeholder="/path/to/ravn-agents/runbooks"
               />
             </div>
             <div>
@@ -417,7 +418,7 @@ export function Settings() {
                 value={githubWikiDir}
                 onChange={(e) => setGithubWikiDir(e.target.value)}
                 className="w-full rounded-md border border-line bg-bg px-3 py-1.5 font-mono text-xs text-fg focus:border-accent focus-ring"
-                placeholder="/home/olafkfreund/Source/GitHub/ravn-agents/wiki"
+                placeholder="/path/to/ravn-agents/wiki"
               />
             </div>
           </div>
@@ -589,14 +590,13 @@ export function Settings() {
         <div className="space-y-1">
           <div className="flex items-center gap-2">
             <h3 className="font-display text-lg font-bold">Ravn Model Context Protocol (MCP) Server</h3>
-            <span className="rounded bg-accent/10 border border-accent/20 px-1.5 py-0.5 font-mono text-[9px] font-bold text-accent">Active</span>
           </div>
           <p className="text-xs text-fg-mute">Expose Ravn fleet telemetry, event logs, and remediations directly to external LLM clients (like Gemini Desktop or Claude CLI).</p>
         </div>
 
         <div className="space-y-3 font-sans text-xs leading-relaxed text-fg-dim">
           <p>
-            Ravn includes a built-in MCP server that works over stdin/stdout, allowing client applications to query agent status, lookup event details, and approve remediation actions directly from your chat prompt.
+            Ravn's MCP server is the ravn-mcp binary. It works over stdin/stdout and is read-only by default, letting client applications query agent status and look up event details from your chat prompt. Instead of RAVN_MCP_TOKEN it can read the token with --token-file PATH. Approving or rejecting remediations needs --allow-mutations and an admin token.
           </p>
           <p className="font-semibold text-fg">Client Configuration JSON:</p>
           <pre className="p-3 bg-bg border border-line rounded-lg font-mono text-[10px] text-fg-dim overflow-x-auto select-all">

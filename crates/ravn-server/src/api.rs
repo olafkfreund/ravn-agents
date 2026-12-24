@@ -600,15 +600,6 @@ async fn ingest(
     headers: axum::http::HeaderMap,
     Json(message): Json<ravn_core::Message>,
 ) -> Response {
-    let allowed = {
-        let mut limiter = state.ingest_rate_limiter.lock().unwrap();
-        limiter.consume(1.0)
-    };
-    if !allowed {
-        tracing::warn!("ingest rate limit exceeded");
-        return (StatusCode::TOO_MANY_REQUESTS, "too many requests").into_response();
-    }
-
     if state.ingest_auth.is_none() && state.ingest_token_review.is_none() {
         return (StatusCode::NOT_FOUND, "authenticated ingest is not enabled").into_response();
     }
@@ -625,6 +616,9 @@ async fn ingest(
     let mut identity = state.ingest_auth.as_ref().and_then(|a| a.validate(token).ok());
     if identity.is_none() {
         if let Some(tr) = state.ingest_token_review.as_ref() {
+            if !state.token_review_limiter.lock().unwrap().consume(1.0) {
+                return rate_limited("token-review");
+            }
             match tr.validate(token).await {
                 Ok(claims) => identity = Some(claims),
                 Err(error) => tracing::debug!(%error, "TokenReview rejected token"),
@@ -634,8 +628,36 @@ async fn ingest(
 
     match identity {
         Some(claims) => {
-            tracing::debug!(sub = %claims.sub, event_id = %message.event.id, "authenticated ingest");
-            crate::ingest::persist_message(&state, &message).await;
+            let event = &message.event;
+            let (sub, agent_id, host) = (&claims.sub, event.agent_id.0, &event.host);
+            let listed = state.ingest_allow.get(sub)
+                .is_some_and(|hosts| hosts.contains("*") || hosts.contains(host));
+            // After the allowlist, so only configured identities get a bucket.
+            let sender = format!("sa:{sub}");
+            if listed && !state.ingest_rate_limiter.lock().unwrap().consume(&sender) {
+                return rate_limited(&sender);
+            }
+            // An enrolled agent publishes with its own token, never through here.
+            let enrolled = if listed && !agent_id.is_nil() {
+                crate::db::agent_token_hash_for(&state.pool, agent_id).await.map(|h| h.is_some())
+            } else {
+                Ok(true)
+            };
+            match enrolled {
+                Ok(false) => {}
+                Ok(true) => {
+                    tracing::warn!(%sub, %agent_id, %host, "ingest refused");
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                Err(error) => {
+                    tracing::error!(%error, %sub, %agent_id, %host, "ingest check failed");
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            }
+            tracing::debug!(%sub, event_id = %event.id, "authenticated ingest");
+            if !crate::ingest::persist_message(&state, &message).await {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             (StatusCode::ACCEPTED, "accepted").into_response()
         }
         None => {
@@ -643,6 +665,75 @@ async fn ingest(
             (StatusCode::UNAUTHORIZED, "invalid token").into_response()
         }
     }
+}
+
+/// Lets `ravnd` tell a 400/413/422 from this server, which it may drop, from a
+/// proxy's, which it must not (#178).
+async fn mark_publish(mut response: Response) -> Response {
+    let value = axum::http::HeaderValue::from_static("1");
+    response.headers_mut().insert("x-ravn-publish", value);
+    response
+}
+
+/// Guard, per-agent rate limit and body binding shared by the publish routes.
+fn check_publish(
+    state: &AppState,
+    principal: &Principal,
+    id: Uuid,
+    body_id: Uuid,
+    body_host: &str,
+) -> Result<(), StatusCode> {
+    let host = principal.publisher_host(id)?;
+    let sender = format!("agent:{id}");
+    if !state.ingest_rate_limiter.lock().unwrap().consume(&sender) {
+        tracing::warn!(%sender, "ingest rate limit exceeded");
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    if body_id != id || host.is_some_and(|host| host != body_host) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}
+
+/// A host agent publishes a detection with its own token (#178).
+async fn post_agent_event(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(message): Json<ravn_core::Message>,
+) -> StatusCode {
+    let (agent_id, host) = (message.event.agent_id.0, &message.event.host);
+    if let Err(refused) = check_publish(&state, &principal, id, agent_id, host) {
+        return refused;
+    }
+    if !crate::ingest::persist_message(&state, &message).await {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    StatusCode::ACCEPTED
+}
+
+/// A host agent's heartbeat, bound like its events (#178).
+async fn post_agent_heartbeat(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(heartbeat): Json<ravn_core::Heartbeat>,
+) -> StatusCode {
+    if let Err(refused) = check_publish(&state, &principal, id, heartbeat.agent_id.0, &heartbeat.host)
+    {
+        return refused;
+    }
+    state.metrics.heartbeats.inc();
+    if let Err(error) = crate::db::record_heartbeat(&state.pool, &heartbeat).await {
+        tracing::warn!(%error, agent_id = %id, "failed to record heartbeat");
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    StatusCode::ACCEPTED
+}
+
+fn rate_limited(sender: &str) -> Response {
+    tracing::warn!(%sender, "ingest rate limit exceeded");
+    (StatusCode::TOO_MANY_REQUESTS, "too many requests").into_response()
 }
 
 /// Look up a key in a URL query string. Values are returned as-is — JWT bearer
@@ -702,7 +793,7 @@ use crate::auth::Role;
 enum Principal {
     User { subject: String, role: Role },
     Token { name: &'static str, role: Role },
-    Agent { id: Uuid },
+    Agent { id: Uuid, host: String },
     Insecure,
 }
 
@@ -719,7 +810,7 @@ impl Principal {
         match self {
             Self::User { subject, .. } => format!("user:{subject}"),
             Self::Token { name, .. } => format!("token:{name}"),
-            Self::Agent { id } => format!("agent:{id}"),
+            Self::Agent { id, .. } => format!("agent:{id}"),
             Self::Insecure => "insecure".into(),
         }
     }
@@ -727,7 +818,7 @@ impl Principal {
     fn require_agent(&self, state: &AppState, agent_id: Uuid) -> Result<(), StatusCode> {
         match self {
             Self::Insecure => Ok(()),
-            Self::Agent { id } if *id == agent_id => Ok(()),
+            Self::Agent { id, .. } if *id == agent_id => Ok(()),
             Self::Token { role: Role::Admin, .. } if state.legacy_agent_auth => {
                 let mut warnings = state.legacy_warnings.lock().expect("legacy warning lock poisoned");
                 let hour = std::time::Duration::from_secs(3600);
@@ -738,6 +829,16 @@ impl Principal {
                 }
                 Ok(())
             }
+            _ => Err(StatusCode::FORBIDDEN),
+        }
+    }
+
+    /// Who may publish as `agent_id` (#178): that agent, bound to the returned
+    /// host, or anyone when no auth is configured. No legacy admin fallback.
+    fn publisher_host(&self, agent_id: Uuid) -> Result<Option<&str>, StatusCode> {
+        match self {
+            Self::Insecure => Ok(None),
+            Self::Agent { id, host } if *id == agent_id => Ok(Some(host)),
             _ => Err(StatusCode::FORBIDDEN),
         }
     }
@@ -771,7 +872,8 @@ async fn auth_mw(State(state): State<AppState>, mut req: Request, next: Next) ->
             let allowed = match principal.role() {
                 Some(role) => authorized(req.method(), role),
                 None => matches!(req.extensions().get::<axum::extract::MatchedPath>().map(|p| p.as_str()),
-                    Some("/agents/{id}/commands" | "/agents/{id}/commands/{cmd}/result" | "/command-keys")),
+                    Some("/agents/{id}/commands" | "/agents/{id}/commands/{cmd}/result" | "/command-keys"
+                        | "/agents/{id}/events" | "/agents/{id}/heartbeat")),
             };
             if allowed {
                 req.extensions_mut().insert(principal);
@@ -814,12 +916,12 @@ async fn authenticate(state: &AppState, headers: &axum::http::HeaderMap, uri: &a
             Err(_) => {}
         }
     }
-    let id = (state.agent_lookup)(&state.pool, ravn_crypto::agent_token_hash(token)).await
+    let (id, host) = (state.agent_lookup)(&state.pool, ravn_crypto::agent_token_hash(token)).await
         .map_err(|error| {
             tracing::error!(%error, "agent credential lookup failed");
             StatusCode::INTERNAL_SERVER_ERROR
         })?.ok_or(StatusCode::UNAUTHORIZED)?;
-    Ok(Principal::Agent { id })
+    Ok(Principal::Agent { id, host })
 }
 
 /// Stateless system routes (liveness + the OpenAPI document).
@@ -843,6 +945,14 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/enroll", axum::routing::post(enroll))
         .route("/ingest", axum::routing::post(ingest))
+        .route(
+            "/agents/{id}/events",
+            axum::routing::post(post_agent_event).layer(middleware::map_response(mark_publish)),
+        )
+        .route(
+            "/agents/{id}/heartbeat",
+            axum::routing::post(post_agent_heartbeat).layer(middleware::map_response(mark_publish)),
+        )
         .route("/agents/{id}/commands", get(get_commands))
         .route("/agents/{id}/commands/{cmd}/result", axum::routing::post(post_command_result))
         .route("/command-keys", get(get_command_keys))
@@ -1130,13 +1240,15 @@ mod tests {
             viewer_token: Some("test-viewer".into()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             ca: None, enroll_token: None, ingest_auth: None, ingest_token_review: None,
+            ingest_allow: Default::default(),
             inference: None, user_auth: None, oidc_public: None,
             command_signer: Arc::new(crate::command::CommandSigner::load_or_generate(None).unwrap()),
             templates: Default::default(),
             knowledge: Arc::new(crate::knowledge::KnowledgeBase::open(None).unwrap()),
             policy: Arc::new(crate::policy::PolicyEngine::new(Default::default(), false, 0, Default::default())),
             command_ttl_secs: 60,
-            ingest_rate_limiter: Arc::new(std::sync::Mutex::new(crate::state::TokenBucket::new(1., 1.))),
+            ingest_rate_limiter: Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(1., 1.))),
+            token_review_limiter: Arc::new(std::sync::Mutex::new(crate::state::TokenBucket::new(1., 1.))),
             settings_lock: Default::default(),
         }
     }
@@ -1243,7 +1355,7 @@ mod tests {
         // Transitions are for viewers, not agents; a rejected proposal stays so.
         let history = format!("/api/remediations/{}/transitions", waiting.id);
         assert_eq!(call(&app, &history, "test-viewer", None).await, StatusCode::OK);
-        state.agent_lookup = |_, _| Box::pin(async { Ok(Some(Uuid::nil())) });
+        state.agent_lookup = |_, _| Box::pin(async { Ok(Some((Uuid::nil(), "h".into()))) });
         assert_eq!(call(&router(state.clone()), &history, "an-agent", None).await, StatusCode::FORBIDDEN);
         let gone = rem::fault();
         let gone = ravn_core::RemediationProposal { params: [("unit".into(), "gone.service".into())].into(), ..gone };
@@ -1296,6 +1408,249 @@ mod tests {
         rem::drop_scratch_db(admin, pool, name).await;
     }
 
+    /// A pool with no database behind it: every query fails fast.
+    fn dead_pool() -> sqlx::PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy("postgres://127.0.0.1:1/test").unwrap()
+    }
+
+    /// A signed ServiceAccount token for `sub`.
+    fn sa_token(sub: &str) -> String {
+        use crate::auth::tests::{claims, sign};
+        let mut claims = claims("https://kube.test", "ravn", 600);
+        claims.sub = sub.into();
+        sign(&claims)
+    }
+
+    fn ingest_body(agent_id: Uuid, host: &str) -> Option<serde_json::Value> {
+        Some(serde_json::to_value(crate::ingest::tests::message(agent_id, host)).unwrap())
+    }
+
+    #[tokio::test]
+    async fn ingest_rate_limit_is_per_sender_and_after_auth() {
+        let mut state = test_state(dead_pool()).await;
+        state.ingest_auth = Some(std::sync::Arc::new(crate::auth::tests::auth()));
+        state.ingest_rate_limiter =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(1., 0.)));
+        state.token_review_limiter =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::state::TokenBucket::new(1., 0.)));
+        let allow = ["a", "b", "c"].map(|sub| (sub.to_string(), ["*".to_string()].into()));
+        state.ingest_allow = std::sync::Arc::new(allow.into());
+        let limited = StatusCode::TOO_MANY_REQUESTS;
+        let body = ingest_body(Uuid::now_v7(), "prod");
+        let [a, b, c] = ["a", "b", "c"].map(sa_token);
+
+        let app = router(state.clone());
+        assert_ne!(call(&app, "/ingest", &a, body.clone()).await, limited);
+        assert_eq!(call(&app, "/ingest", &a, body.clone()).await, limited);
+        assert_ne!(call(&app, "/ingest", &b, body.clone()).await, limited, "sub B has its own bucket");
+        let unlisted = sa_token("d");
+        for _ in 0..2 {
+            let got = call(&app, "/ingest", &unlisted, body.clone()).await;
+            assert_eq!(got, StatusCode::FORBIDDEN, "an unlisted sub gets no bucket");
+        }
+
+        state.ingest_token_review = Some(std::sync::Arc::new(crate::auth::TokenReviewValidator::new(
+            "http://127.0.0.1:1", "reviewer".into(), None, "ravn".into(),
+        ).unwrap()));
+        let app = router(state);
+        assert_eq!(call(&app, "/ingest", "garbage", body.clone()).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app, "/ingest", "garbage", body.clone()).await, limited);
+        assert_ne!(call(&app, "/ingest", &c, body).await, limited, "JWKS tokens bypass TokenReview");
+    }
+
+    /// Ingest auth on, `sa-prod` bound to host `prod`, `sa-any` to any host.
+    async fn ingest_state(pool: sqlx::PgPool) -> AppState {
+        let mut state = test_state(pool).await;
+        state.ingest_auth = Some(std::sync::Arc::new(crate::auth::tests::auth()));
+        state.ingest_rate_limiter =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(100., 0.)));
+        let allow = [("sa-prod", "prod"), ("sa-any", "*")]
+            .map(|(sub, host)| (sub.to_string(), [host.to_string()].into()));
+        state.ingest_allow = std::sync::Arc::new(allow.into());
+        state
+    }
+
+    #[tokio::test]
+    async fn ingest_allow_binds_the_serviceaccount_to_its_hosts() {
+        // No database: an allowed event ends in 503, a refused one in 403.
+        let app = router(ingest_state(dead_pool()).await);
+        let id = Uuid::now_v7();
+        for (sub, agent_id, host, want) in [
+            ("sa-prod", id, "other", StatusCode::FORBIDDEN),
+            ("sa-unknown", id, "prod", StatusCode::FORBIDDEN),
+            ("sa-prod", Uuid::nil(), "prod", StatusCode::FORBIDDEN),
+            ("sa-prod", id, "prod", StatusCode::SERVICE_UNAVAILABLE),
+            ("sa-any", id, "other", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let got = call(&app, "/ingest", &sa_token(sub), ingest_body(agent_id, host)).await;
+            assert_eq!(got, want, "{sub} {agent_id} {host}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn ingest_enrolled_agent_id_is_refused() {
+        let pool = live_pool().await;
+        let app = router(ingest_state(pool.clone()).await);
+        let enrolled = Uuid::now_v7();
+        db::touch_agent(&pool, enrolled, "prod").await.unwrap();
+        db::set_agent_token_hash(&pool, enrolled, &ravn_crypto::agent_token_hash(&enrolled.to_string()))
+            .await.unwrap();
+        let token = sa_token("sa-prod");
+        let post = |id| call(&app, "/ingest", &token, ingest_body(id, "prod"));
+        assert_eq!(post(enrolled).await, StatusCode::FORBIDDEN);
+        let fresh = Uuid::now_v7();
+        assert_eq!(post(fresh).await, StatusCode::ACCEPTED);
+        sqlx::query("DELETE FROM agents WHERE agent_id = ANY($1)")
+            .bind(vec![enrolled, fresh]).execute(&pool).await.unwrap();
+    }
+
+    fn publish_body(route: &str, agent_id: Uuid, host: &str) -> Option<serde_json::Value> {
+        match route {
+            "events" => ingest_body(agent_id, host),
+            _ => Some(serde_json::to_value(crate::ingest::tests::heartbeat(agent_id, host)).unwrap()),
+        }
+    }
+
+    /// Just enough of a NATS server: on each `SUB`, deliver that subject's frames.
+    async fn fake_nats(frames: Vec<(&'static str, Uuid, Vec<u8>)>) -> async_nats::Client {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(b"INFO {\"max_payload\":1048576}\r\n").await.unwrap();
+            let (read, mut write) = sock.into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line == "PING" {
+                    write.write_all(b"PONG\r\n").await.unwrap();
+                } else if let Some(rest) = line.strip_prefix("SUB ") {
+                    let (subject, sid) = rest.split_once(' ').unwrap();
+                    let prefix = subject.trim_end_matches('*');
+                    for (of, id, payload) in frames.iter().filter(|f| f.0 == prefix) {
+                        let head = format!("MSG {of}{id} {sid} {}\r\n", payload.len());
+                        write.write_all(head.as_bytes()).await.unwrap();
+                        write.write_all(payload).await.unwrap();
+                        write.write_all(b"\r\n").await.unwrap();
+                    }
+                }
+            }
+        });
+        async_nats::connect(addr).await.unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn nats_subject_is_enforced_by_both_loops() {
+        let pool = live_pool().await;
+        let [bad_msg, good_msg, bad_hb, good_hb] = [(); 4].map(|_| Uuid::now_v7());
+        let message = |id| serde_json::to_vec(&ingest_body(id, "prod")).unwrap();
+        let beat = |id| serde_json::to_vec(&publish_body("heartbeat", id, "prod")).unwrap();
+        // Each loop gets a payload on another id's subject first, then a good one.
+        let mut state = test_state(pool.clone()).await;
+        state.nats = fake_nats(vec![
+            ("ravn.messages.", Uuid::now_v7(), message(bad_msg)),
+            ("ravn.messages.", good_msg, message(good_msg)),
+            ("ravn.heartbeat.", Uuid::now_v7(), beat(bad_hb)),
+            ("ravn.heartbeat.", good_hb, beat(good_hb)),
+        ])
+        .await;
+        let loops = [
+            tokio::spawn(crate::ingest::run(state.clone())),
+            tokio::spawn(crate::ingest::run_heartbeats(state.clone())),
+        ];
+        let stored = || async {
+            sqlx::query_scalar::<_, Uuid>("SELECT agent_id FROM agents WHERE agent_id = ANY($1)")
+                .bind(vec![bad_msg, good_msg, bad_hb, good_hb])
+                .fetch_all(&pool).await.unwrap()
+        };
+        // Frames are handled in order: once the good ones are in, the bad ones are done.
+        for _ in 0..100 {
+            let got = stored().await;
+            if got.contains(&good_msg) && got.contains(&good_hb) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let got = stored().await;
+        loops.iter().for_each(|task| task.abort());
+        sqlx::query("DELETE FROM agents WHERE agent_id = ANY($1)")
+            .bind(vec![bad_msg, good_msg, bad_hb, good_hb]).execute(&pool).await.unwrap();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got.contains(&good_msg) && got.contains(&good_hb));
+    }
+
+    #[tokio::test]
+    async fn publish_rejections_are_marked_as_ravns() {
+        let app = router(test_state(dead_pool()).await);
+        for route in ["events", "heartbeat"] {
+            let request = Request::builder().method("POST")
+                .uri(format!("/agents/{}/{route}", Uuid::now_v7()))
+                .header(AUTHORIZATION, "Bearer test-admin")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert!(response.headers().contains_key("x-ravn-publish"), "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_publish_is_bound_to_the_token_and_host() {
+        // No database: a publish that passes the checks ends in 503.
+        let mut state = test_state(dead_pool()).await;
+        state.ingest_rate_limiter =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(100., 0.)));
+        state.agent_lookup = |_, hash| Box::pin(async move {
+            Ok((hash == ravn_crypto::agent_token_hash("test-agent")).then(|| (Uuid::nil(), "h".into())))
+        });
+        let (own, other) = (Uuid::nil(), Uuid::now_v7());
+        let (forbidden, stored) = (StatusCode::FORBIDDEN, StatusCode::SERVICE_UNAVAILABLE);
+        for legacy in [false, true] {
+            state.legacy_agent_auth = legacy;
+            let app = router(state.clone());
+            for route in ["events", "heartbeat"] {
+                for (path, token, body_id, host, want) in [
+                    (own, "test-agent", own, "h", stored),
+                    (other, "test-agent", other, "h", forbidden),
+                    (own, "test-agent", other, "h", forbidden),
+                    (own, "test-agent", own, "other", forbidden),
+                    (own, "test-admin", own, "h", forbidden),
+                    (own, "test-viewer", own, "h", forbidden),
+                    (own, "unknown", own, "h", StatusCode::UNAUTHORIZED),
+                ] {
+                    let uri = format!("/agents/{path}/{route}");
+                    let got = call(&app, &uri, token, publish_body(route, body_id, host)).await;
+                    assert_eq!(got, want, "{route} {token} {path} {body_id} {host} legacy={legacy}");
+                }
+            }
+        }
+
+        // One bucket per agent, shared by both routes.
+        state.ingest_rate_limiter =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(1., 0.)));
+        let app = router(state.clone());
+        for (route, want) in [("events", stored), ("heartbeat", StatusCode::TOO_MANY_REQUESTS)] {
+            let uri = format!("/agents/{own}/{route}");
+            assert_eq!(call(&app, &uri, "test-agent", publish_body(route, own, "h")).await, want);
+        }
+
+        // Development mode (no auth configured) is accepted.
+        state.admin_token = None;
+        state.viewer_token = None;
+        state.ingest_rate_limiter =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(100., 0.)));
+        let app = router(state);
+        for route in ["events", "heartbeat"] {
+            let uri = format!("/agents/{other}/{route}");
+            assert_eq!(call(&app, &uri, "", publish_body(route, other, "any")).await, stored);
+        }
+    }
+
     #[tokio::test]
     async fn agent_routes_permissions() {
         // No database behind this pool: a command pull that passes the guard ends in 500.
@@ -1305,7 +1660,7 @@ mod tests {
         let mut state = test_state(pool).await;
         let id = Uuid::nil();
         state.agent_lookup = |_, hash| Box::pin(async move {
-            Ok((hash == ravn_crypto::agent_token_hash("test-agent")).then_some(Uuid::nil()))
+            Ok((hash == ravn_crypto::agent_token_hash("test-agent")).then(|| (Uuid::nil(), "h".into())))
         });
         let uri = format!("/agents/{id}/commands");
         let app = router(state.clone());
@@ -1384,7 +1739,9 @@ mod tests {
         issuer.ca = Some(test_ca().into());
         issuer.enroll_token = Some("test".into());
         let issuer = router(issuer);
-        let handler = test_state(pool.clone()).await;
+        let mut handler = test_state(pool.clone()).await;
+        handler.ingest_rate_limiter =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(100., 0.)));
         let req = enroll_request();
         let enroll = |req: &ravn_core::EnrollRequest, current: Option<&str>| {
             let mut request = Request::post("/enroll").header("content-type", "application/json");
@@ -1427,6 +1784,12 @@ mod tests {
         let new = issued_token(enroll(&req, Some(&old)).await.unwrap()).await;
         assert_eq!(call(&handler, &uri, &old, None).await, StatusCode::UNAUTHORIZED);
         assert_eq!(call(&handler, &uri, &new, None).await, StatusCode::OK);
+        for route in ["events", "heartbeat"] {
+            let publish = format!("/agents/{}/{route}", req.agent_id.0);
+            let body = publish_body(route, req.agent_id.0, &req.host);
+            assert_eq!(call(&handler, &publish, &new, body.clone()).await, StatusCode::ACCEPTED, "{route}");
+            assert_eq!(call(&handler, &publish, &other_token, body).await, StatusCode::FORBIDDEN, "{route}");
+        }
         for id in [req.agent_id, other.agent_id] {
             assert!(db::delete_agent(&pool, id.0).await.unwrap());
         }
@@ -1457,7 +1820,10 @@ mod tests {
         assert!(old != new);
         assert!(db::agent_for_token_hash(&pool, &old_hash).await.unwrap().is_none());
         let new_hash = ravn_crypto::agent_token_hash(&new);
-        assert_eq!(db::agent_for_token_hash(&pool, &new_hash).await.unwrap(), Some(id.to_string()));
+        assert_eq!(
+            db::agent_for_token_hash(&pool, &new_hash).await.unwrap(),
+            Some((id.to_string(), req.host.clone()))
+        );
         assert!(db::delete_agent(&pool, id).await.unwrap());
         assert!(db::agent_for_token_hash(&pool, &new_hash).await.unwrap().is_none());
     }
@@ -1503,7 +1869,7 @@ mod tests {
     }
 
     async fn pull(state: &AppState, agent: Uuid) -> Vec<ravn_core::CommandEnvelope> {
-        get_commands(State(state.clone()), Path(agent), Extension(Principal::Agent { id: agent }))
+        get_commands(State(state.clone()), Path(agent), Extension(Principal::Agent { id: agent, host: String::new() }))
             .await
             .expect("pull commands")
             .0
@@ -1580,7 +1946,7 @@ mod tests {
         .unwrap();
         post_command_result(
             State(state.clone()),
-            Extension(Principal::Agent { id: agent }),
+            Extension(Principal::Agent { id: agent, host: String::new() }),
             Path((agent, command)),
             Json(result),
         )

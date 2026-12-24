@@ -47,11 +47,14 @@ sandbox:
 
 ## Known gaps (tracked)
 
-- **Transport/API auth (#26):** ingestion (NATS) and the read API are currently
-  unauthenticated. Agent credentials (NATS nkey/JWT or mTLS) and portal OIDC/RBAC
-  are pending. Do not expose the control plane to untrusted networks yet.
+- **Publisher identity limits (#178):** host agents publish over HTTP(S) with
+  per-agent tokens (recommend a TLS proxy, as plain `http://` exposes tokens on
+  the network); Kubernetes components use ServiceAccount tokens bound by
+  `RAVN_INGEST_ALLOW` (a compromised ServiceAccount can still invent
+  non-enrolled agent IDs for its allowed hosts, and all node-agent pods share
+  one rate-limit bucket); holders of the NATS password—or local processes on a
+  NixOS control plane with default loopback NATS—can still publish as anyone.
 - The dev portal uses a permissive CORS layer; tighten before production.
-- The K8s `ServiceAccount`-token auth design is specified (#57) but not built.
 
 ## CI
 

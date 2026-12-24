@@ -6,6 +6,56 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Event identity binding and authenticated publishing ([#178](https://github.com/olafkfreund/ravn-agents/issues/178))
+
+### Upgrade order
+
+Upgrade the **server first, then the agents**:
+
+- Old `ravnd` binaries reject `http://` and `https://` in `server.url`.
+- A server with `/ingest` auth (`RAVN_INGEST_OIDC_ISSUER` or
+  `RAVN_INGEST_TOKENREVIEW_URL`) refuses to start without `RAVN_INGEST_ALLOW`.
+
+### `RAVN_INGEST_ALLOW` for `/ingest`
+
+Set `RAVN_INGEST_ALLOW` whenever Kubernetes ingest auth is configured:
+
+```bash
+RAVN_INGEST_ALLOW="system:serviceaccount:ravn-system:ravn-controller=prod;system:serviceaccount:ravn-system:ravn-node-agent=*"
+```
+
+Entries are separated by `;`, and each entry is split at the first `=` into a
+ServiceAccount `sub` and a comma-separated list of allowed hosts (`*` allows any
+host). Events for an unlisted `sub` or host, a nil `agent_id`, or an
+already-enrolled `agent_id` are refused with `403`.
+
+### NATS password
+
+`ravn-server` and `ravn-k8s` now read `NATS_USER` together with `NATS_PASSWORD`
+or `NATS_PASSWORD_FILE` (both or neither; one without the other is a startup
+error). `ravnd` has no NATS password option.
+
+- The quickstart compose file no longer publishes ports `4222` or `18222` and
+  requires `NATS_PASSWORD` in the environment.
+- Host agents using the quickstart must switch `server.url` from `nats://` to
+  `http://` or `https://` (the final URL, without redirects).
+
+### One-time agent re-enrollment and hostname changes
+
+`ravnd` now persists its enrolled UUID in `<cred_dir>/agent-id` and uses it when
+`RAVN_AGENT_ID` is unset.
+
+- **One-time re-enrollment:** agents enrolled before this release have no
+  `agent-id` file, so they re-enroll once on upgrade. Keep the bootstrap token
+  configured during the upgrade. An agent without `RAVN_AGENT_ID` enrolls under
+  a new ID and leaves a stale entry in the agent registry; delete it
+  (`DELETE /api/agents/{id}` with the admin token). If the bootstrap token was
+  already removed, the agent cannot re-enroll and HTTP publishing gets `403`
+  (events stay buffered).
+- **Hostname change:** HTTP publishing checks that the event `host` matches
+  the enrolled agent's registered host. If a host agent changes hostname, it
+  receives `403` until you remove `<cred_dir>/agent-id` so it can re-enroll.
+
 ## Trust-chain hardening ([#169](https://github.com/olafkfreund/ravn-agents/issues/169))
 
 ### Stop-the-world upgrade: durable commands and audit history

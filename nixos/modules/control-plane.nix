@@ -72,6 +72,21 @@ in
         default = "nats://127.0.0.1:4222";
         description = "NATS URL the control plane ingests from.";
       };
+      user = mkOption {
+        type = types.str;
+        default = "ravn";
+        description = "NATS user, used when `nats.passwordFile` is set.";
+      };
+      passwordFile = mkOption {
+        type = types.nullOr types.path;
+        default = null;
+        example = "/run/secrets/ravn-nats-password";
+        description = ''
+          Runtime file containing the NATS password, delivered as a systemd
+          credential. The broker's own authentication is configured separately
+          (`services.nats.settings.authorization` for a local one).
+        '';
+      };
     };
 
     oidc = {
@@ -175,6 +190,9 @@ in
         DATABASE_URL = databaseUrl;
         NATS_URL = cfg.nats.url;
         RAVN_LOG = cfg.logLevel;
+      } // optionalAttrs (cfg.nats.passwordFile != null) {
+        NATS_USER = cfg.nats.user;
+        NATS_PASSWORD_FILE = "%d/nats-password";
       } // optionalAttrs (cfg.adminTokenFile != null) {
         RAVN_ADMIN_TOKEN_FILE = "%d/admin-token";
       } // optionalAttrs (cfg.viewerTokenFile != null) {
@@ -199,13 +217,14 @@ in
         Restart = "on-failure";
         RestartSec = 5;
 
-        # Secrets delivered as systemd credentials: enrollment (#19) and
-        # API tokens (#169).
+        # Secrets delivered as systemd credentials: enrollment (#19), API
+        # tokens (#169) and the NATS password (#178).
         LoadCredential = optionals cfg.enrollment.enable [
           "ca-key:${cfg.enrollment.caKeyFile}"
           "enroll-token:${cfg.enrollment.bootstrapTokenFile}"
         ] ++ optional (cfg.adminTokenFile != null) "admin-token:${toString cfg.adminTokenFile}"
-          ++ optional (cfg.viewerTokenFile != null) "viewer-token:${toString cfg.viewerTokenFile}";
+          ++ optional (cfg.viewerTokenFile != null) "viewer-token:${toString cfg.viewerTokenFile}"
+          ++ optional (cfg.nats.passwordFile != null) "nats-password:${toString cfg.nats.passwordFile}";
 
         # Fixed user so PostgreSQL peer auth maps to the `ravn` role.
         User = "ravn";

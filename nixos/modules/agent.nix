@@ -74,10 +74,13 @@ in
 
     server.url = mkOption {
       type = types.str;
-      example = "nats://control.example.com:4222";
+      example = "https://control.example.com";
       description = ''
-        Control-plane transport endpoint the agent connects to. NATS in normal
-        operation; a `ws://` URL is accepted for the M0 WebSocket fallback (#22).
+        Control-plane endpoint the agent publishes to. Use `http://` or
+        `https://` for a remote agent: it authenticates with the per-agent token
+        issued at enrollment (#178). `nats://` is for trusted local setups only,
+        as the agent sends no NATS password; `ws://` is the M0 WebSocket
+        fallback (#22).
       '';
     };
 

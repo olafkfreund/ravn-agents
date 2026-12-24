@@ -245,7 +245,7 @@ fn extract_groups(claims: &Value, claim: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use jsonwebtoken::{encode, EncodingKey, Header};
     use serde::Serialize;
@@ -291,21 +291,21 @@ fv0uzdhEI+5TFOnO7jqhncO6
     }
 
     #[derive(Serialize)]
-    struct Claims {
-        sub: String,
+    pub(crate) struct Claims {
+        pub(crate) sub: String,
         iss: String,
         aud: String,
         exp: usize,
     }
 
-    fn sign(claims: &Claims) -> String {
+    pub(crate) fn sign(claims: &Claims) -> String {
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some("ravn-test-key".to_string());
         let key = EncodingKey::from_rsa_pem(TEST_RSA_PEM.as_bytes()).unwrap();
         encode(&header, claims, &key).unwrap()
     }
 
-    fn claims(iss: &str, aud: &str, exp_offset: i64) -> Claims {
+    pub(crate) fn claims(iss: &str, aud: &str, exp_offset: i64) -> Claims {
         // Fixed base time; we only need exp relative to "now" via a large value.
         let exp = (chrono::Utc::now().timestamp() + exp_offset) as usize;
         Claims {
@@ -316,7 +316,7 @@ fv0uzdhEI+5TFOnO7jqhncO6
         }
     }
 
-    fn auth() -> IngestAuth {
+    pub(crate) fn auth() -> IngestAuth {
         IngestAuth::new("https://kube.test".into(), "ravn".into(), &test_jwks()).unwrap()
     }
 

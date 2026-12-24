@@ -18,7 +18,8 @@ The bootstrap token is delivered via systemd credentials, never the Nix store.
 
   services.ravn.agent = {
     enable = true;
-    server.url = "nats://control.example.com:4222";
+    server.url = "https://control.example.com";  # authenticated per-agent transport
+    enrollment.endpoint = "https://control.example.com";
     enrollment.bootstrapTokenFile = "/run/secrets/ravn-bootstrap-token";
     detection.configDrift.paths = [ "/etc/nixos" "/etc/ssh/sshd_config" ];
     inference = {
@@ -49,6 +50,8 @@ loopback.
     bind = "127.0.0.1:8080";        # front with a TLS reverse proxy for remote access
     # database.createLocally = true; # or set database.url for an external DB
     # nats.createLocally = true;     # or point nats.url at an external broker
+    # nats.user = "ravn";                              # with passwordFile
+    # nats.passwordFile = "/run/secrets/ravn-nats";    # NATS password, as a credential
     # oidc = { issuer = "https://idp.example.com"; clientId = "ravn"; };  # #26
   };
 }
@@ -154,7 +157,7 @@ Agent — point it at the endpoint and give it the token:
 
 ```nix
 services.ravn.agent = {
-  server.url = "nats://control.example.com:4222";
+  server.url = "https://control.example.com:8080";
   enrollment.endpoint = "https://control.example.com:8080";
   enrollment.bootstrapTokenFile = "/run/secrets/ravn-bootstrap-token";
 };

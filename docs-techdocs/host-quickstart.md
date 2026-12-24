@@ -266,18 +266,11 @@ Open `http://CONTROL_PLANE_IP:18088` in your browser.  Within a few seconds:
 2. The event appears in the **Events** view with an AI-generated explanation.
 3. If remediation is enabled and the control plane approves a `systemctl reset-failed ravn-crasher` command, the unit's failed state is cleared — visible in the **Remediations** tab.
 
-> **Portal and the static token.** The portal signs in only through OIDC today;
-> it cannot send the static `RAVN_ADMIN_TOKEN`. With the quickstart's token-only
-> setup, use the API directly until portal token sign-in lands:
->
-> ```bash
-> curl -s -H "Authorization: Bearer $RAVN_ADMIN_TOKEN" \
->   http://CONTROL_PLANE_IP:18090/api/remediations
-> curl -s -X POST -H "Authorization: Bearer $RAVN_ADMIN_TOKEN" \
->   http://CONTROL_PLANE_IP:18090/api/remediations/REMEDIATION_ID/approve
-> ```
->
-> Or configure portal OIDC (`RAVN_OIDC_ISSUER` and a JWKS source).
+> **Portal and the static token.** Open the portal and paste `RAVN_ADMIN_TOKEN`
+> (or a viewer token). The token is kept for the browser tab only. Put TLS in
+> front of the portal; the token is sent in the `/ws/events` URL, so a proxy of
+> your own should not log that query, and a proxy of your own must forward
+> `/auth/config`. Use only letters, digits and `- _ . ~ + / =` in a token.
 
 ---
 

@@ -16,7 +16,8 @@ export function useEventStream(enabled: boolean): StoredEvent[] {
     // Browsers can't set an Authorization header on a WebSocket, so when user
     // auth is on we present the bearer in the query string (#101).
     const token = getToken();
-    const auth = token ? `?access_token=${encodeURIComponent(token)}` : "";
+    // The server does not percent-decode access_token; base64 + / = must arrive unchanged.
+    const auth = token ? `?access_token=${encodeURI(token)}` : "";
     const url = `${proto}://${window.location.host}/ws/events${auth}`;
     let ws: WebSocket | null = null;
     let closed = false;

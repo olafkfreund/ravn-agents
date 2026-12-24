@@ -6,6 +6,7 @@
 /** Public auth config from the control plane's `/auth/config`. */
 export interface AuthConfig {
   enabled: boolean;
+  tokenRequired?: boolean;
   issuer?: string;
   clientId?: string;
   scopes?: string;
@@ -16,11 +17,23 @@ const PKCE_KEY = "ravn_pkce";
 const CALLBACK_PATH = "/auth/callback";
 const redirectUri = () => window.location.origin + CALLBACK_PATH;
 
+export function authRequired(cfg: AuthConfig): boolean {
+  return cfg.enabled || Boolean(cfg.tokenRequired);
+}
+
 export function getToken(): string | null {
   return sessionStorage.getItem(TOKEN_KEY);
 }
-export function clearToken(): void {
+export function setToken(token: string): void {
+  sessionStorage.setItem(TOKEN_KEY, token);
+}
+export function dropToken(): void {
   sessionStorage.removeItem(TOKEN_KEY);
+}
+export function clearToken(): void {
+  if (!getToken()) return;
+  dropToken();
+  window.location.reload();
 }
 
 /** Fetch the control plane's auth configuration. */
@@ -121,7 +134,7 @@ export async function handleCallback(): Promise<void> {
 
 /** Discard the token and reload to a clean state. */
 export function logout(): void {
-  clearToken();
+  dropToken();
   window.location.assign("/");
 }
 

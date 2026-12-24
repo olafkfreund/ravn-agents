@@ -316,9 +316,44 @@ the agent in the portal if it should enroll again.
 
 ## Deviations
 
-None yet.
+- Step 4: `scripts/e2e-k8s.compose.yml` also overrides the host port
+  (`ports: !override`, `${E2E_API_PORT:-18090}:8080`) and the script's default
+  API URL follows it, because 18090 was taken by another local stack. CI is
+  unaffected.
+- Step 4: the raw Deployment has no probe, so `rollout status` also passes for a
+  crashing executor. The red run therefore failed at the result wait, and the
+  script's failure log shows that the old executor could not start.
+- Step 2: the dispatch error detail on a result reads `dispatch failed: ...`
+  (was `actuator dispatch failed: ...`), since the executor shares the path.
+- Step 2: `crates/ravn-agent/Cargo.toml` (not in `files:`) has a comment-only
+  edit; its note that only `inference` is shared had become wrong.
+- Diff review: `delete_pod` sends the checked pod's UID as a delete
+  precondition (step 1 did not ask for it).
+- Diff review: the executor builds its Kubernetes client after enrollment, so
+  the refusal to start is testable without a kubeconfig; the test is
+  `crates/ravn-k8s/tests/executor_startup.rs` (not in `files:`).
+- Diff review: the e2e `heal-target` exits at once instead of after `sleep 1`.
 
 ## Evidence
+
+- 1 red: `cargo test -p ravn-k8s executor::` (final tests, phase-only `pods_state` swapped back in) → `test result: FAILED. 10 passed; 6 failed`
+- 1: `cargo test -p ravn-k8s executor::` → `test result: ok. 16 passed; 0 failed`; `cargo clippy -p ravn-k8s --all-targets -- --deny warnings` → `Finished`
+- 2 red: `cargo test -p ravn-agent poll_once_dispatches` (new test, old code) → `error[E0308]: mismatched types` ... `expected &Path, found &{closure}`; `could not compile ravn-agent`
+- 2: `cargo test -p ravn-agent` → `39 passed` (lib), `33 passed` (bin), 0 failed; `cargo clippy -p ravn-agent --all-targets -- --deny warnings` → `Finished`; `nix build .#remediation-e2e` → exit 0
+- 3 red: `helm template deploy/helm/ravn --set executor.enabled=true | grep -c 'ravn-k8s-executor"'` → `0`
+- 3: `helm lint deploy/helm/ravn` → `1 chart(s) linted, 0 chart(s) failed`; `helm template` with `executor.enabled`, `clusterAgentId`, `controlPlaneUrl` renders the binary, env and the two RBAC rules; without `clusterAgentId` → `clusterAgentId is required when executor.enabled=true`; the default render differs from before only by removed comments
+- 4: `bash -n scripts/e2e-k8s.sh` and `shellcheck scripts/e2e-k8s.sh` → no output, exit 0
+- 5 red: `E2E_PROJECT=ravn-e2e179 E2E_API_PORT=18179 ./scripts/e2e-k8s.sh` (step 4, old executor) → `FAIL: the executor never reported a result (after 180s)`; executor log `Error: no Ed25519 verifying key provided; set RAVN_VERIFYING_KEY (base64) or RAVN_VERIFYING_KEY_FILE (path to file)`
+- 5: `E2E_PROJECT=ravn-e2e179 E2E_API_PORT=18179 ./scripts/e2e-k8s.sh` → `PASS: K8s controller -> control plane -> Postgres, and the executor healed heal-target-7696c6cdb6-6jz65`
+- 5: `cargo test --workspace` → 319 passed, 0 failed, 17 ignored; `cargo clippy --workspace --all-targets -- -D warnings` → `Finished`; `nix build .#ravn-k8s` → exit 0; `! rg 'ravn\.(commands|results)' crates` → no matches
+- 6: `./scripts/techdocs-sync.sh` → `copied 19 generated files into docs-techdocs/`, diff unchanged on the second run; `! rg 'ravn-executor-signing-key' deploy docs docs-techdocs` → no matches
+- O1: `cargo test -p ravn-agent` passes `poll_once_dispatches_and_reports_with_agent_token`; `scripts/e2e-k8s.sh` read the posted result as `succeeded`
+- O2: local k3d run of `scripts/e2e-k8s.sh` → `PASS` (the CI `e2e-k8s` job has not run yet)
+- O3: the same mock test asserts the agent token on the result POST; the e2e run got 401 on the unauthenticated pull; `rg 'ravn\.(commands|results)' crates` → no matches
+- O4: `cargo test -p ravn-k8s executor::` → `16 passed`
+- O5: the e2e run deployed `k8s/rbac/executor-deployment.yaml` with the image built from `Dockerfile`; `helm lint` and `helm template` as in step 3
+- Diff review fixes, F1 red: eager `dispatch` call restored, `cargo test -p ravn-agent --lib poll_once_dispatches` → `dispatch must run once, left: 2 right: 1`
+- Diff review fixes: `cargo clippy --workspace --all-targets -- -D warnings` → `Finished`; `cargo test --workspace` → 320 passed, 0 failed, 17 ignored; `nix build .#remediation-e2e .#ravn-k8s` → exit 0; `shellcheck scripts/e2e-k8s.sh` → exit 0; `E2E_PROJECT=ravn-e2e179f E2E_API_PORT=18179 ./scripts/e2e-k8s.sh` → `PASS: ... the executor healed heal-target-8495d6b7ff-hldrz`
 
 ## Review triage
 
@@ -329,3 +364,13 @@ None yet.
 - agy-plan r1 F4 e2e override leaves RAVN_INSECURE_NO_AUTH=1 => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/179/plan/2026-12-24-179-k8s-command-path.md)
 - agy-plan r1 F5 Helm placeholder annotations kept and fsGroup merge unspecified => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/179/plan/2026-12-24-179-k8s-command-path.md)
 - agy-plan r1 F6 dispatch needs Send + static; upgrading.md is newest first => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/179/plan/2026-12-24-179-k8s-command-path.md)
+- claude-diff r1: 9 findings
+- claude-diff r1 F1 dispatch called before ledger and signature checks => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/179/crates/ravn-agent/src/remediation.rs)
+- claude-diff r1 F2 crash-looping pod can read Running between crashes => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/179/scripts/e2e-k8s.sh) for the e2e window and a shortcut comment in executor.rs; rejected for the read itself: approved spec D5 defines it, a minimum-ready window needs an owner decision
+- claude-diff r1 F3 pod delete has no UID precondition => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/179/crates/ravn-k8s/src/executor.rs)
+- claude-diff r1 F4 Helm executor RBAC is cluster-wide => rejected: step 3 and spec D6 fix a cluster-wide ClusterRole; per-namespace scoping is a design change
+- claude-diff r1 F5 envelope agent_id is not compared with the receiver => deferred: #180
+- claude-diff r1 F6 no test that the executor refuses to start without a token => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/179/crates/ravn-k8s/tests/executor_startup.rs)
+- claude-diff r1 F7 actuator socket test races the listener bind => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/179/crates/ravn-agent/src/remediation.rs)
+- claude-diff r1 F8 double blank line => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/179/crates/ravn-agent/src/enrollment.rs)
+- claude-diff r1 F9 crates/ravn-agent/Cargo.toml not in files => rejected: comment-only, already recorded under Deviations

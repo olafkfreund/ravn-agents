@@ -6,6 +6,32 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Command trust chain ([#177](https://github.com/olafkfreund/ravn-agents/issues/177), [#180](https://github.com/olafkfreund/ravn-agents/issues/180))
+
+### Wire compatibility
+
+| Mix | Behaviour |
+| --- | --- |
+| old agent, new server | Ignores the new fields; works as before. |
+| new agent, old server | Commands verify as before; a changed keyring is refused with a warning. |
+| new actuator, old agent | Works, given `RAVN_AGENT_ID` and a trusted keyring source. |
+
+### Upgrade order
+
+1. On each host, set a stable `RAVN_AGENT_ID` (UUID) on both `ravnd` and
+   `ravn-actuator`, and make sure any `RAVN_COMMAND_KEYRING` file is root-owned
+   (`uid 0`, mode `0644` or `0600`).
+2. Upgrade the control plane.
+3. Upgrade `ravnd` and `ravn-actuator`. A hand-installed
+   `ravn-actuator.service` must be updated too: it needs
+   `StateDirectory=ravn-actuator` and `StateDirectoryMode=0700` for the replay
+   ledger, or the actuator exits at start.
+4. Only then rotate keys, using the pre-publish → cut over → retire procedure in
+   [Key Rotation Runbook](./key-rotation-runbook.md).
+
+A host that previously enrolled under a different, generated id must have
+`agent-token` and `agent.crt` removed so that it enrolls again.
+
 ## Trust-chain hardening ([#169](https://github.com/olafkfreund/ravn-agents/issues/169))
 
 ### Stop-the-world upgrade: durable commands and audit history

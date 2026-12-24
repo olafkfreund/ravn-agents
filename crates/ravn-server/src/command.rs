@@ -103,7 +103,7 @@ impl CommandSigner {
             }
         }
         ring.set_default(&active_kid);
-        let keyring_json = ring.to_json();
+        let keyring_json = ring.to_signed_json(&key, chrono::Utc::now().timestamp());
         let kids = ring.kids();
 
         Ok(Self { key, pubkey_b64, keyring_json, kids })
@@ -284,6 +284,35 @@ mod tests {
         signer.sign(&mut env);
         assert_eq!(env.kid.as_deref(), Some(key_id(&active.verifying_key()).as_str()));
         ravn_crypto::verify_envelope_with(&ring, &env, chrono::Utc::now()).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #177: an agent pinning only the signing key accepts the published keyring,
+    /// which carries the pre-published next key.
+    #[test]
+    fn published_keyring_is_a_signed_update_for_a_pinned_agent() {
+        use ravn_crypto::{key_id, signing_key_to_b64, verifying_key_to_b64, Keyring};
+
+        let dir = std::env::temp_dir().join(format!("ravn-prepublish-{}", Uuid::now_v7()));
+        let prev_dir = dir.join("previous");
+        std::fs::create_dir_all(&prev_dir).unwrap();
+        let current = generate_signing_key();
+        let next = generate_signing_key();
+        std::fs::write(prev_dir.join("next.b64"), verifying_key_to_b64(&next.verifying_key())).unwrap();
+        let keypath = dir.join("active.key");
+        std::fs::write(&keypath, signing_key_to_b64(&current)).unwrap();
+
+        let signer = CommandSigner::load_or_generate_with_previous(
+            Some(keypath.to_str().unwrap()),
+            Some(prev_dir.to_str().unwrap()),
+        )
+        .unwrap();
+
+        let pinned = Keyring::single(current.verifying_key());
+        let updated = pinned.verify_update(signer.keyring_json()).unwrap();
+        assert!(updated.get(&key_id(&next.verifying_key())).is_some(), "next key is pinned");
+        assert!(updated.issued_at() > 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

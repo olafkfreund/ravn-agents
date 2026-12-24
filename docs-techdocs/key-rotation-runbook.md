@@ -30,9 +30,9 @@ next check-in, then retire the old key after an overlap window.
 | `kid` | `CommandEnvelope.kid` (ravn-core) | First 16 base64 chars of the signing key's public half. Stamped at signing, covered by the signature. |
 | Active signing key | control plane, `RAVN_COMMAND_KEY` | Signs new commands; advertised as the keyring's default. |
 | Previous keys | control plane, `RAVN_COMMAND_PREVIOUS_KEYS_DIR` | Public keys still trusted during the overlap window. |
-| Keyring document | `GET /command-keys` and `EnrollResponse.command_keyring` | `{ "active_kid": "...", "keys": { kid: pubkey_b64, ... } }`. |
+| Keyring document | `GET /command-keys` and `EnrollResponse.command_keyring` | `{ "active_kid": "...", "keys": { kid: pubkey_b64, ... }, "issued_at": <unix>, "sig": "..." }` (signed by the active key). |
 | Pinned keyring | agent, `<cred_dir>/command_keyring.json` | What the agent verifies against; refreshed every poll. |
-| Actuator trust | actuator, `RAVN_COMMAND_KEYRING` (path) | Independently re-verifies; reloads the same file the agent pins. |
+| Actuator trust | actuator, `RAVN_COMMAND_KEYRING` (path) | Independently re-verifies; reloads a root-owned, non-writable keyring file (not `ravnd`'s). |
 
 **Verification rule.** A verifier selects the key by the envelope's `kid`. If the
 `kid` is unknown (forged or retired) the command is rejected (`UnknownKey`). A
@@ -40,11 +40,12 @@ legacy envelope with **no** `kid` (minted before #150) verifies against the
 keyring's default key, so in-flight pre-rotation commands keep working.
 
 **Fetch-on-check-in.** On every command poll the agent first fetches
-`GET /command-keys` over its authenticated channel, and if the trust set changed
-it atomically re-pins `command_keyring.json` and swaps it in *before* processing
-commands. A new key is therefore trusted on the fleet before any command signed
-with it arrives. A fetch/parse failure is non-fatal: the agent keeps its last good
-keyring (fail safe, never fail open).
+`GET /command-keys` over its authenticated channel. The document carries
+`issued_at` and a `sig` over the keyring; if the trust set changed, the agent
+atomically re-pins `command_keyring.json` only if `sig` verifies under a
+currently pinned key and `issued_at` is not older than the pinned one, then
+swaps it in *before* processing commands. A fetch/parse/verification failure is
+non-fatal: the agent keeps its last good keyring (fail safe, never fail open).
 
 ---
 
@@ -94,40 +95,68 @@ Run these in order. The overlap window must be longer than one agent poll interv
 (`RAVN_COMMAND_POLL_SECS`, default 10s) plus the longest in-flight command TTL
 (`RAVN_COMMAND_TTL_SECS`, default 300s). A window of **24h** is a safe default.
 
-1. **Generate the new signing key** (base64 Ed25519 private key, mode `0600`).
-   You can let the control plane generate it by pointing `RAVN_COMMAND_KEY` at a
-   fresh path on next start, or pre-generate one out of band.
-
-2. **Keep the old key trusted.** Copy the **public** half of the *current* key
-   into the previous-keys directory:
+1. **Generate the new signing key** (base64 Ed25519 private key, mode `0600`)
+   and extract its public half:
 
    ```bash
-   mkdir -p "$RAVN_COMMAND_PREVIOUS_KEYS_DIR"
-   # Public key = base64 of the 32-byte verifying key. Extract from the current
-   # control plane (it is the active_kid's value in GET /command-keys), e.g.:
+   (umask 077; head -c 32 /dev/urandom | base64 > command.key.new)
+   { printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20'
+     base64 -d command.key.new; } \
+     | openssl pkey -inform DER -pubout -outform DER | tail -c 32 | base64 > command.pub.new
+   ```
+
+2. **Pre-publish the new public key.** Put the **new** public key into
+   `RAVN_COMMAND_PREVIOUS_KEYS_DIR` while the **old** key still signs
+   (`RAVN_COMMAND_KEY` unchanged), and restart the control plane. Agents accept
+   the updated keyring because it is signed by the old pinned key.
+
+3. **Let the fleet converge.** Wait at least one poll interval so every online
+   agent pins the new public key. Spot-check a few hosts' `command_keyring.json`
+   against `GET /command-keys` (both should list two keys).
+
+4. **Give every actuator both keys** (hosts with remediation). The actuator
+   does not follow `ravnd`'s pinned keyring; it trusts only what root gives it.
+   Fetch the document, which now lists both keys, over a trusted channel and
+   install it root-owned on each host:
+
+   ```bash
+   curl -fsS -H "Authorization: Bearer $RAVN_ADMIN_TOKEN" "$CONTROL_PLANE/command-keys" \
+     > command-keyring.json
+   # on each host
+   sudo install -D -m 0644 -o root command-keyring.json /etc/ravn/command-keyring.json
+   ```
+
+   The first time, also set
+   `RAVN_COMMAND_KEYRING=/etc/ravn/command-keyring.json` for `ravn-actuator` and
+   restart it (on NixOS the module has no option for it; use
+   `systemd.services.ravn-actuator.environment.RAVN_COMMAND_KEYRING`). Later
+   changes to the file apply on the next command, without a restart.
+
+5. **Cut over the active key.** Point `RAVN_COMMAND_KEY` at the new key file,
+   move the **old** public key into `RAVN_COMMAND_PREVIOUS_KEYS_DIR`, remove the
+   **new** public key from `RAVN_COMMAND_PREVIOUS_KEYS_DIR`, and restart the
+   control plane. It now signs with the new `kid` (which agents already trust)
+   and advertises both keys. Save the old public key before the restart, while
+   it is still the active one:
+
+   ```bash
    curl -fsS -H "Authorization: Bearer $RAVN_ADMIN_TOKEN" "$CONTROL_PLANE/command-keys" \
      | jq -r '.keys[.active_kid]' > "$RAVN_COMMAND_PREVIOUS_KEYS_DIR/old-$(date +%F).b64"
    ```
 
-3. **Cut over the active key.** Point `RAVN_COMMAND_KEY` at the new key file and
-   restart the control plane. It now signs with the new `kid` and advertises a
-   keyring containing **both** keys (new = active/default, old = still trusted).
+6. **Retire the old key** after the overlap window: remove the old public key
+   from `RAVN_COMMAND_PREVIOUS_KEYS_DIR` and restart the control plane. The
+   published keyring now holds only the new key; agents drop the old key on
+   their next poll. Any command still signed by the old key is now rejected.
+   Actuators do not drop it by themselves: repeat the fetch and install from
+   step 4 on every host, and set `RAVN_COMMAND_PUBKEY` (NixOS:
+   `commandSigningPublicKey`) to the new public key so that no fallback still
+   trusts the old one.
 
-4. **Let the fleet converge.** Agents pick up the new keyring on their next poll
-   and re-pin it; the actuator reloads it on its next command. During this window,
-   commands signed by **either** key verify — no failures, no re-enrollment.
-
-   Verify convergence: spot-check a few hosts' `command_keyring.json` against
-   `GET /command-keys` (both should list two keys with the new `active_kid`).
-
-5. **Retire the old key** after the overlap window: remove its file from
-   `RAVN_COMMAND_PREVIOUS_KEYS_DIR` and restart the control plane. The published
-   keyring now holds only the new key; agents drop the old key on their next poll.
-   Any command still signed by the old key (there should be none) is now rejected.
-
-**Rollback.** If step 3/5 misbehaves, the old key is still in the keyring during
-the window, so reverting `RAVN_COMMAND_KEY` to the old key (and removing the new
-one from previous-keys) restores the prior state with no agent action required.
+**Rollback.** Before step 6, the old key is still in the keyring during the
+overlap window, so reverting `RAVN_COMMAND_KEY` to the old key (and keeping the
+new public key in `RAVN_COMMAND_PREVIOUS_KEYS_DIR`) restores the prior state
+with no action on the hosts: agents and actuators already hold both keys.
 
 ---
 
@@ -153,9 +182,12 @@ valid commands until the old key is retired everywhere.
    re-proposed and re-signed with the new key).
 
 4. **Restart the control plane** and force fast convergence:
-   - Temporarily lower `RAVN_COMMAND_POLL_SECS` if you need sub-10s fleet-wide
-     pickup, or
-   - Restart `ravnd` on critical hosts so they re-fetch `command-keys` immediately.
+   Restart `ravnd` on critical hosts, or re-pin offline/compromised hosts out of
+   band by writing the control plane's `/command-keys` output (fetched over a
+   trusted channel) to `<cred_dir>/command_keyring.json`. On every host with
+   remediation, update the actuator too: replace the `RAVN_COMMAND_KEYRING` file
+   if one is set (it takes precedence), set `RAVN_COMMAND_PUBKEY` to the new
+   key, and restart `ravn-actuator`.
 
 5. **Confirm the compromised `kid` is gone** from `GET /command-keys` and from a
    sample of hosts' pinned `command_keyring.json`. Grep for the old `kid` in
@@ -194,7 +226,8 @@ valid commands until the old key is retired everywhere.
 | `RAVN_COMMAND_PREVIOUS_KEYS_DIR` | control plane | Directory of **previous public** keys trusted during the overlap window (one base64 pubkey per file). |
 | `RAVN_COMMAND_TTL_SECS` | control plane | Signed-command validity window (default 300s). Sets the minimum safe overlap. |
 | `RAVN_COMMAND_POLL_SECS` | agent | How often the agent re-fetches the keyring and commands (default 10s). |
-| `RAVN_COMMAND_KEYRING` | actuator | Path to the pinned keyring JSON (usually the agent's `command_keyring.json`); reloaded per command. |
+| `RAVN_COMMAND_KEYRING` | actuator | Path to a root-owned (`uid 0`, non-group/world-writable) keyring JSON; not `ravnd`'s file. |
 | `RAVN_COMMAND_PUBKEY` | actuator | Single-key fallback when no keyring file is present (backward compatibility). |
+| `RAVN_AGENT_ID` | agent, actuator | Stable UUID binding commands to this host (required by the actuator). |
 
 See also: [Architecture](./architecture.md), [Runbook Authoring Guide](./runbook-authoring-guide.md).

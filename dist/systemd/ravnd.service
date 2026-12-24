@@ -42,6 +42,7 @@ StateDirectoryMode=0700
 # Environment=RAVN_REMEDIATION=1
 # Environment=RAVN_ACTUATOR_SOCKET=/run/ravn/actuator.sock
 # Environment=RAVN_COMMAND_POLL_SECS=10
+# Environment=RAVN_AGENT_ID=<uuid>   # same value as ravn-actuator.service
 # SupplementaryGroups=systemd-journal ravn
 
 # ---- Hardening (mirrors nixos/modules/agent.nix) ----

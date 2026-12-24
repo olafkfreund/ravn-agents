@@ -39,7 +39,19 @@ RAVN_INGEST_ALLOW="system:serviceaccount:ravn-system:ravn-controller=prod;system
 Entries are separated by `;`, and each entry is split at the first `=` into a
 ServiceAccount `sub` and a comma-separated list of allowed hosts (`*` allows any
 host). Events for an unlisted `sub` or host, a nil `agent_id`, or an
-already-enrolled `agent_id` are refused with `403`.
+already-enrolled `agent_id` are refused with `403`, unless that exact id is
+listed for the `sub` as described below.
+
+**With `ravn-k8s-executor` and `/ingest` auth**, the executor enrolls under the
+cluster id the controller publishes with (`RAVN_CONTROLLER_ID`, Helm
+`clusterAgentId`). Add `id:<cluster-uuid>` to the controller's entry, or its
+events are refused with `403` once the executor has enrolled:
+
+```bash
+RAVN_INGEST_ALLOW="system:serviceaccount:ravn-system:ravn-controller=prod,id:<cluster-uuid>"
+```
+
+The entry still needs at least one host. `*` never allows an enrolled id.
 
 ### NATS password
 
@@ -207,9 +219,10 @@ token. The admin and viewer tokens and portal users get 403 there.
   `RAVN_CA_KEY`, `RAVN_ENROLL_TOKEN_FILE`) and the agent's enrollment
   endpoint and bootstrap token. A server without auth (loopback or
   `RAVN_INSECURE_NO_AUTH=1`) keeps accepting any caller.
-- **Re-enrolling an agent needs its current token.** `/enroll` for an agent
-  ID that already has a token also requires the `X-Ravn-Agent-Token` header;
-  `ravnd` sends it. Each enrollment rotates the token.
+- **Re-enrolling an agent needs its current or pending next token.** `/enroll`
+  for an agent ID that already has a token also requires `X-Ravn-Agent-Token`
+  or the pending `X-Ravn-Next-Agent-Token` header; `ravnd` sends them. Each
+  enrollment rotates the token.
 - **Lost token.** Delete the agent (`DELETE /api/agents/{id}` with the admin
   token). That clears its token; the agent then enrolls again
   with the bootstrap token.
@@ -221,11 +234,15 @@ token. The admin and viewer tokens and portal users get 403 there.
   deletes the agent. Keep the bootstrap token secret, enroll the fleet
   promptly after the upgrade, and rotate the bootstrap token once it has
   enrolled.
-- **A token can be lost in transit.** The server stores the new token before
-  the agent has saved it. If the response is lost, the token file cannot be
-  written, or an agent older than this release enrolls against the new server
-  (it ignores the token), that agent's later re-enrolls get 401. Recover as
-  for a lost token, and upgrade agents before they re-enroll.
+- **Recovery from lost enrollment responses.** New agents keep
+  `agent-token.next` and recover at their next start. Agents locked out before
+  the upgrade, or older binaries, still need `DELETE /api/agents/{id}`.
+- **Bearer auth hardening.** Invalid bearer tokens are limited per source
+  address (429), denied-request warnings are rate-limited, and
+  `?access_token=` is accepted only on `/ws/events`. Behind a reverse proxy,
+  ingress or NAT, every client shares one limit: a single client sending a
+  little over one bad token per second gets agents with valid tokens 429 too,
+  until it stops.
 
 **Upgrade order** for a fleet whose agents use `RAVN_API_TOKEN`:
 

@@ -77,6 +77,8 @@ cluster: "default"
 
 # Shared cluster UUID used by both ravn-controller (RAVN_CONTROLLER_ID) and
 # ravn-k8s-executor (RAVN_EXECUTOR_ID). Required when executor.enabled=true.
+# With /ingest auth, add `id:<this uuid>` to the controller's entry in the
+# control plane's RAVN_INGEST_ALLOW, or its events get 403.
 clusterAgentId: ""
 
 # Log level passed to RAVN_LOG (tracing env-filter syntax: info, debug, warn …).

@@ -143,7 +143,7 @@ per-request API-server call). Enable it on the server with:
 | `RAVN_INGEST_OIDC_JWKS_URL` | Fetch the JWKS over HTTPS at startup | — |
 | `RAVN_INGEST_OIDC_JWKS_FILE` | …or read the JWKS from a file (mounted ConfigMap) | — |
 | `RAVN_INGEST_AUDIENCE` | Required token audience | `ravn` |
-| `RAVN_INGEST_ALLOW` | Required with `/ingest` auth: `<sub>=<host>[,<host>];<sub>=*`, the hosts each ServiceAccount may report for | — |
+| `RAVN_INGEST_ALLOW` | Required with `/ingest` auth: `<sub>=<host>[,<host>];<sub>=*`, the hosts each ServiceAccount may report for; add `id:<uuid>` to an entry to let it report as that enrolled agent (the controller needs the cluster id when the executor is deployed) | — |
 
 Verified live against this k3d cluster: a token minted with
 `kubectl create token default -n ravn-test --audience=ravn` is accepted

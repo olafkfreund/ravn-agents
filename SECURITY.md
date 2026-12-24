@@ -51,7 +51,8 @@ sandbox:
   per-agent tokens (recommend a TLS proxy, as plain `http://` exposes tokens on
   the network); Kubernetes components use ServiceAccount tokens bound by
   `RAVN_INGEST_ALLOW` (a compromised ServiceAccount can still invent
-  non-enrolled agent IDs for its allowed hosts, and all node-agent pods share
+  non-enrolled agent IDs for its allowed hosts, and report as any enrolled ID an
+  admin listed for it with `id:<uuid>`, and all node-agent pods share
   one rate-limit bucket); holders of the NATS password—or local processes on a
   NixOS control plane with default loopback NATS—can still publish as anyone.
 - The dev portal uses a permissive CORS layer; tighten before production.

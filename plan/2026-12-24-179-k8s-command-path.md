@@ -333,6 +333,11 @@ the agent in the portal if it should enroll again.
   the refusal to start is testable without a kubeconfig; the test is
   `crates/ravn-k8s/tests/executor_startup.rs` (not in `files:`).
 - Diff review: the e2e `heal-target` exits at once instead of after `sleep 1`.
+- Cross-lane #178/#179 (decided by the manager under the owner's delegation):
+  #178 refuses `/ingest` for an enrolled `agent_id`, and #179 enrolls the
+  executor under the controller's cluster id. `RAVN_INGEST_ALLOW` entries now
+  take `id:<uuid>`, which lets that ServiceAccount report as that one enrolled
+  id. It is admin opt-in per id; `*` never grants it; no migration.
 
 ## Evidence
 
@@ -354,6 +359,8 @@ the agent in the portal if it should enroll again.
 - O5: the e2e run deployed `k8s/rbac/executor-deployment.yaml` with the image built from `Dockerfile`; `helm lint` and `helm template` as in step 3
 - Diff review fixes, F1 red: eager `dispatch` call restored, `cargo test -p ravn-agent --lib poll_once_dispatches` → `dispatch must run once, left: 2 right: 1`
 - Diff review fixes: `cargo clippy --workspace --all-targets -- -D warnings` → `Finished`; `cargo test --workspace` → 320 passed, 0 failed, 17 ignored; `nix build .#remediation-e2e .#ravn-k8s` → exit 0; `shellcheck scripts/e2e-k8s.sh` → exit 0; `E2E_PROJECT=ravn-e2e179f E2E_API_PORT=18179 ./scripts/e2e-k8s.sh` → `PASS: ... the executor healed heal-target-8495d6b7ff-hldrz`
+- D1 red: `cargo test -p ravn-server ingest_listed -- --ignored` (throwaway Postgres) → `sa-prod <id> prod: left: 403, right: 202` ... `test result: FAILED. 0 passed; 1 failed`; `cargo test -p ravn-server ingest_allow_parses` → FAILED
+- D1: `cargo test -p ravn-server -- --ignored` → `test result: ok. 22 passed; 0 failed`; `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` → exit 0
 
 ## Review triage
 

@@ -81,7 +81,8 @@ boilerplate) and plain HTTPS+WebSocket (simplest, used as the M0 fallback).
     `http://` exposes tokens on the network).
   - **Kubernetes controller and node-agent** publish to `/ingest` with a
     projected ServiceAccount token (`sub`), bound to allowed hosts via
-    `RAVN_INGEST_ALLOW` and never allowed to use an enrolled `agent_id`.
+    `RAVN_INGEST_ALLOW` and allowed to use an enrolled `agent_id` only when an `id:<uuid>` element in that
+    entry names it (the cluster id, when the executor is deployed).
     All node-agent pods share one ServiceAccount rate-limit bucket, and a
     compromised ServiceAccount can still invent non-enrolled agent IDs for its
     allowed hosts.

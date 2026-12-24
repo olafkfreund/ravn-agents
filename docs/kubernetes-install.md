@@ -209,6 +209,15 @@ RAVN_INGEST_AUDIENCE=ravn
 RAVN_INGEST_ALLOW="system:serviceaccount:ravn-system:ravn-controller=prod-eu;system:serviceaccount:ravn-system:ravn-node-agent=*"
 ```
 
+When `ravn-k8s-executor` is deployed it enrolls under the cluster id that the
+controller publishes with (`RAVN_CONTROLLER_ID`, Helm `clusterAgentId`). The
+server refuses `/ingest` events for an enrolled id unless the controller's entry
+lists it (`*` does not):
+
+```sh
+RAVN_INGEST_ALLOW="system:serviceaccount:ravn-system:ravn-controller=prod-eu,id:<cluster-uuid>;system:serviceaccount:ravn-system:ravn-node-agent=*"
+```
+
 ### In-cluster control plane
 
 Set `controlPlane.mode: inCluster` and point `controlPlane.ingestUrl` at the

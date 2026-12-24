@@ -39,7 +39,19 @@ RAVN_INGEST_ALLOW="system:serviceaccount:ravn-system:ravn-controller=prod;system
 Entries are separated by `;`, and each entry is split at the first `=` into a
 ServiceAccount `sub` and a comma-separated list of allowed hosts (`*` allows any
 host). Events for an unlisted `sub` or host, a nil `agent_id`, or an
-already-enrolled `agent_id` are refused with `403`.
+already-enrolled `agent_id` are refused with `403`, unless that exact id is
+listed for the `sub` as described below.
+
+**With `ravn-k8s-executor` and `/ingest` auth**, the executor enrolls under the
+cluster id the controller publishes with (`RAVN_CONTROLLER_ID`, Helm
+`clusterAgentId`). Add `id:<cluster-uuid>` to the controller's entry, or its
+events are refused with `403` once the executor has enrolled:
+
+```bash
+RAVN_INGEST_ALLOW="system:serviceaccount:ravn-system:ravn-controller=prod,id:<cluster-uuid>"
+```
+
+The entry still needs at least one host. `*` never allows an enrolled id.
 
 ### NATS password
 

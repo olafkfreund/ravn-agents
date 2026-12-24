@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use chrono::Utc;
-use ravn_core::{AgentId, Event, FailedUnitPayload, Message, Payload, Severity};
+use ravn_core::{AgentId, Event, FailedUnitPayload, JournaldPayload, Message, Payload, Severity};
 use serde::Deserialize;
 use tokio::process::Command;
 use tokio::sync::mpsc::Sender;
@@ -61,7 +61,34 @@ pub struct FailedUnitTap {
 }
 
 impl FailedUnitTap {
-    pub async fn run(&self, tx: Sender<Message>) -> anyhow::Result<()> {
+    /// Poll until the receiver is gone, reconnecting with backoff when the bus
+    /// connection cannot be made or is lost (#201).
+    pub async fn run(&self, tx: Sender<Message>) {
+        // Outlives a reconnect, so a unit already reported is not reported again.
+        let mut tracker = GraceTracker::new();
+        let mut retry = Retry::default();
+        loop {
+            let started = Instant::now();
+            let Err(error) = self.poll(&tx, &mut tracker).await else {
+                return; // receiver gone: shutting down
+            };
+            let (delay, report) = retry.failed(started.elapsed(), self.poll_interval);
+            let error = format!("{error:#}");
+            tracing::error!(%error, retry_in_secs = delay.as_secs(), "failed-unit tap stopped; retrying");
+            // One event per outage, so the control plane shows detection is down.
+            if report && tx.send(Message::new(self.down_event(&error))).await.is_err() {
+                return;
+            }
+            // `poll` cannot see a closed receiver while the bus is unreachable.
+            if tx.is_closed() {
+                return;
+            }
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// One bus connection: connect, then poll until it fails or the receiver is gone.
+    async fn poll(&self, tx: &Sender<Message>, tracker: &mut GraceTracker) -> anyhow::Result<()> {
         let conn = if self.user_bus {
             Connection::session().await
         } else {
@@ -70,7 +97,6 @@ impl FailedUnitTap {
         .context("connecting to D-Bus")?;
 
         let manager = ManagerProxy::new(&conn).await.context("systemd manager proxy")?;
-        let mut tracker = GraceTracker::new();
         let mut ticker = tokio::time::interval(self.poll_interval);
         tracing::info!(
             user_bus = self.user_bus,
@@ -84,13 +110,8 @@ impl FailedUnitTap {
                 return Ok(());
             }
 
-            let units = match manager.list_units().await {
-                Ok(u) => u,
-                Err(error) => {
-                    tracing::warn!(%error, "ListUnits failed");
-                    continue;
-                }
-            };
+            // A lost bus never comes back on this connection: reconnect.
+            let units = manager.list_units().await.context("ListUnits")?;
 
             let current_failed: HashSet<String> = units
                 .iter()
@@ -122,6 +143,26 @@ impl FailedUnitTap {
         }
     }
 
+    fn down_event(&self, error: &str) -> Event {
+        let now = Utc::now();
+        Event {
+            id: Uuid::now_v7(),
+            occurred_at: now,
+            observed_at: now,
+            agent_id: AgentId(self.agent_id),
+            host: self.host.clone(),
+            severity: Severity::Error,
+            title: "failed-unit detection is down".to_string(),
+            category_hints: Vec::new(),
+            payload: Payload::Journald(JournaldPayload {
+                unit: Some("ravnd.service".to_string()),
+                priority: Some(3),
+                message: format!("failed-unit tap stopped, retrying: {error}"),
+                ..Default::default()
+            }),
+        }
+    }
+
     fn build_event(&self, unit: &str, result: String, recent_log: Vec<String>, active_state: &str) -> Event {
         let now = Utc::now();
         let mut payload = FailedUnitPayload {
@@ -145,6 +186,32 @@ impl FailedUnitTap {
             category_hints: Vec::new(),
             payload: Payload::FailedUnit(payload),
         }
+    }
+}
+
+/// Longest wait between reconnects.
+const RETRY_MAX: Duration = Duration::from_secs(60);
+/// A connection that lasted this long ends the outage: the next failure starts over.
+const HEALTHY_RUN: Duration = Duration::from_secs(60);
+
+/// Reconnect backoff. Pure, like [`GraceTracker`]: the caller passes how long
+/// the failed attempt ran.
+#[derive(Default)]
+struct Retry {
+    failures: u32,
+}
+
+impl Retry {
+    /// Returns the wait before the next attempt (`base` doubling to
+    /// [`RETRY_MAX`]) and whether to report the outage: once, on its second
+    /// failure, so a single lost connection that reconnects raises no event.
+    fn failed(&mut self, ran_for: Duration, base: Duration) -> (Duration, bool) {
+        if ran_for >= HEALTHY_RUN {
+            self.failures = 0;
+        }
+        self.failures += 1;
+        let delay = base.saturating_mul(1 << (self.failures - 1).min(16)).min(RETRY_MAX);
+        (delay, self.failures == 2)
     }
 }
 
@@ -231,6 +298,58 @@ mod tests {
 
     fn set(names: &[&str]) -> HashSet<String> {
         names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn retry_backs_off_and_reports_once_per_outage() {
+        let base = Duration::from_secs(5);
+        let mut r = Retry::default();
+        let got: Vec<(u64, bool)> = (0..6)
+            .map(|_| r.failed(Duration::ZERO, base))
+            .map(|(d, report)| (d.as_secs(), report))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(5, false), (10, true), (20, false), (40, false), (60, false), (60, false)]
+        );
+        // A connection that held ends the outage: start over, report again.
+        assert_eq!(r.failed(HEALTHY_RUN, base), (base, false));
+        assert_eq!(r.failed(Duration::ZERO, base), (Duration::from_secs(10), true));
+    }
+
+    #[tokio::test]
+    async fn unreachable_bus_is_retried_and_reported_once() {
+        // No bus here; this is the only test that touches this variable.
+        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/ravn-test-bus");
+        let tap = FailedUnitTap {
+            agent_id: Uuid::now_v7(),
+            host: "host-1".into(),
+            user_bus: true,
+            poll_interval: Duration::from_millis(10),
+            grace: Duration::ZERO,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let task = tokio::spawn(async move { tap.run(tx).await });
+
+        let message = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("no event after two failed connections")
+            .expect("tap ended");
+        assert_eq!(message.event.title, "failed-unit detection is down");
+        let Payload::Journald(p) = &message.event.payload else {
+            panic!("unexpected payload")
+        };
+        // The whole chain, not only the top context.
+        assert!(p.message.contains("connecting to D-Bus: "), "{}", p.message);
+        // Later failures of the same outage are retried but not reported again.
+        assert!(tokio::time::timeout(Duration::from_millis(300), rx.recv()).await.is_err());
+        assert!(!task.is_finished(), "the tap must keep retrying");
+        // With the receiver gone it stops, even though the bus never came back.
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the tap must stop once the receiver is gone")
+            .unwrap();
     }
 
     #[test]

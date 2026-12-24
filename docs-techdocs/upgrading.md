@@ -32,6 +32,20 @@ Changes that need action when you upgrade. Newest first.
 A host that previously enrolled under a different, generated id must have
 `agent-token` and `agent.crt` removed so that it enrolls again.
 
+## MCP server modernization ([#182](https://github.com/olafkfreund/ravn-agents/issues/182))
+
+- **Upgrade the control plane before `ravn-mcp`.** A new `ravn-mcp` talking to
+  an older control plane gets `404` from `get_event`.
+- **`--token` removed.** Pass `--token-file PATH` or set `RAVN_MCP_TOKEN`
+  instead. Passing `--token` on the command line exposed the bearer token in
+  the process list and now exits with a usage error.
+- **`approve_remediation` requires `confirm`.** Callers must pass
+  `confirm: {"action": "...", "host": "..."}` matching the pending proposal's
+  action and host.
+- **Wrapped array tool results.** `list_agents`, `list_recent_events`, and
+  `list_remediation_proposals` now return JSON objects (`{"agents": [...]}`,
+  `{"events": [...]}`, `{"proposals": [...]}`) instead of bare arrays.
+
 ## Trust-chain hardening ([#169](https://github.com/olafkfreund/ravn-agents/issues/169))
 
 ### Stop-the-world upgrade: durable commands and audit history

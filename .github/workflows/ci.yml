@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 # Cancel superseded runs on the same ref.
 concurrency:
   group: ci-${{ github.ref }}
@@ -50,3 +53,65 @@ jobs:
         run: curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.7.4 bash
       - name: Run the Kubernetes controller e2e
         run: ./scripts/e2e-k8s.sh
+
+  server-postgres:
+    name: ravn-server tests (live Postgres)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: ravn
+          POSTGRES_PASSWORD: ravn   # throwaway, job-local container
+          POSTGRES_DB: ravn
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ravn"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgres://ravn:ravn@localhost:5432/ravn
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-test-
+      - name: All ravn-server tests, live Postgres ones included
+        run: cargo test -p ravn-server -- --include-ignored
+
+  portal:
+    name: portal (typecheck, build, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: portal
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: corepack enable   # pnpm version from package.json packageManager
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build        # tsc --noEmit && vite build
+      - run: pnpm test
+
+  quickstart:
+    name: host quickstart (fresh Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25   # uncached image builds; the compose smoke job takes ~5 min
+    steps:
+      - uses: actions/checkout@v4
+      - name: Follow docs/host-quickstart.md
+        run: ./scripts/quickstart-ci.sh

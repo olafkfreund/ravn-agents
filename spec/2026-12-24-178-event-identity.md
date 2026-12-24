@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 178
 author: olafkfreund
 intent: intent/2026-12-24-178-event-identity.md

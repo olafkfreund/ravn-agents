@@ -304,9 +304,74 @@ id and token (the old `agent-id` file is ignored).
 
 ## Deviations
 
-None yet.
+- Step 7: the HTTP transport accepts only 202 as stored (not any 2xx) and does
+  not follow redirects. A followed 301/302 turns the POST into a GET, and a
+  200 from a wrong server would have dropped the alarm.
+- Step 3: `k8s/README.md` also lists `RAVN_INGEST_ALLOW` in its server env
+  table, which would otherwise describe a config the server refuses.
+- Step 2: the `ingest_rate_limiter` field keeps its name; its type is now
+  `RateLimiter`.
+- Diff review F1: the NATS transport publishes a message on
+  `ravn.messages.<payload agent_id>`, not on the running id, so events buffered
+  by an earlier run pass the step 1 subject check.
+- Diff review F2 (departs from spec D4 and step 10): the quickstart NATS writes
+  its auth block to a config file inside the container instead of taking
+  `--user`/`--pass`, keeping the password off the command line. The password must
+  not contain `"` or `\`.
+- Diff review F3 (narrows spec D2): the agent drops on 400, 413 or 422 only when
+  the answer carries `x-ravn-publish`, which the two publish routes set. A proxy
+  rejection stays buffered; a proxy body limit smaller than one event therefore
+  holds the flush queue at that event until the limit is raised or the buffer
+  evicts it.
+- Diff review F4: the `/ingest` allowlist is checked before the rate limiter, so
+  an unlisted ServiceAccount gets 403 and no bucket.
 
 ## Evidence
+
+- 1 red: `cargo test -p ravn-server nats_subject` → `another agent's subject` ... `test result: FAILED. 0 passed; 2 failed`
+- 1: `cargo test -p ravn-server nats_subject` → `test result: ok. 2 passed; 0 failed`
+- 2 red: `cargo test -p ravn-server ingest_rate_limit` → `sub B has its own bucket: left: 429, right: 429` ... `test result: FAILED. 0 passed; 1 failed`
+- 2: `cargo test -p ravn-server ingest_rate_limit` → `test result: ok. 1 passed; 0 failed`
+- 3 red: `cargo test -p ravn-server ingest_allow` → `sa-prod <id> other: left: 202, right: 403` ... `test result: FAILED. 1 passed; 1 failed`
+- 3 red: `cargo test -p ravn-server -- --ignored ingest_enrolled` → `left: 202, right: 403` ... `test result: FAILED. 0 passed; 1 failed`
+- 3: `cargo test -p ravn-server ingest_allow` → `test result: ok. 2 passed; 0 failed`
+- 3: `cargo test -p ravn-server -- --ignored ingest_enrolled` (throwaway Postgres 17) → `test result: ok. 1 passed; 0 failed`
+- 4 red: `cargo test -p ravn-server agent_publish` → `events test-agent ... legacy=false: left: 403, right: 503` ... `test result: FAILED. 0 passed; 1 failed`
+- 4 red: `cargo test -p ravn-server -- --ignored agent_tokens` → `events: left: 403, right: 202` ... `test result: FAILED. 1 passed; 1 failed`
+- 4: `cargo test -p ravn-server agent_publish` → `test result: ok. 1 passed; 0 failed`
+- 4: `cargo test -p ravn-server -- --ignored agent_tokens` → `test result: ok. 2 passed; 0 failed`
+- 5 red: `cargo test -p ravn-server nats_auth` → `error[E0425]: cannot find function `nats_auth_from_env` in this scope`
+- 5: `cargo test -p ravn-server nats_auth` → `test result: ok. 1 passed; 0 failed`
+- 6 red: `cargo test -p ravn-agent agent_id` (old reuse condition restored) → `missing agent-id with bootstrap token must re-enroll instead of reusing` ... `test result: FAILED. 4 passed; 2 failed`
+- 6: `cargo test -p ravn-agent agent_id` → `test result: ok. 6 passed; 0 failed`; `cargo test -p ravn-agent enrollment` → `test result: ok. 14 passed; 0 failed`
+- 7 red: `cargo test -p ravn-agent http_transport` (http branch disabled) → `unsupported transport URL scheme: http://127.0.0.1:<port>`; for the 202-only check → `only 202 means stored` ... `test result: FAILED. 4 passed; 1 failed`
+- 7: `cargo test -p ravn-agent http_transport` → `test result: ok. 5 passed; 0 failed`
+- 8 red: `cargo test -p ravn-k8s nats_auth` (helper removed) → `error[E0425]: cannot find function `nats_auth` in this scope`
+- 8: `cargo test -p ravn-k8s nats_auth` → `test result: ok. 4 passed; 0 failed`
+- 9 red: the `nix eval` of step 9 → `error: The option `services.ravn.controlPlane.nats.passwordFile' does not exist.`
+- 9: the `nix eval` of step 9 → `%d/nats-password`
+- 10 red (agy run aafb6cb4): `docker compose -f dist/docker-compose/docker-compose.quickstart.yml config --format json` → nats publishes `4222` and `18222`, no auth flags
+- 10: the same `config` command → no `services.nats.ports`, command ends `--user ravn --pass x`; `docker compose -p ravn178 ... up -d --build ravn-server` in a temporary copy → `ravn178-ravn-server-1 Up 2 minutes (healthy)`, NATS answers an anonymous client `-ERR 'Authorization Violation'`; torn down with `down -v`
+- 11: `grep -n 'nats://CONTROL_PLANE_IP' docs/host-quickstart.md` → no match; `grep -ln RAVN_INGEST_ALLOW docs/upgrading.md docs/kubernetes-install.md` → both files; second `bash scripts/techdocs-sync.sh` run → identical `git diff docs-techdocs`
+- end to end (same compose stack): real `ravnd` with `server.url=http://127.0.0.1:18090` enrolled, restarted with the same id (`agent credentials present; reusing`); database held 1 agent with a heartbeat and 2 `ravnd 0.0.0 started` events
+- O1: `cargo test -p ravn-server nats_subject` → `test result: ok. 2 passed; 0 failed`
+- O2: `cargo test -p ravn-server agent_publish` → `1 passed`; `cargo test -p ravn-agent http_transport` → `5 passed`
+- O3: `cargo test -p ravn-server ingest_allow` → `2 passed`; `cargo test -p ravn-server -- --ignored ingest_enrolled` → `1 passed`
+- O4: step 10 `docker compose config` and step 11 grep, both above → pass
+- O5: `cargo test -p ravn-server nats_auth` → `1 passed`; `cargo test -p ravn-k8s nats_auth` → `4 passed`; step 9 `nix eval` → `%d/nats-password`
+- O6: `cargo test -p ravn-server ingest_rate_limit` → `test result: ok. 1 passed; 0 failed`
+- O7: `cargo test -p ravn-agent agent_id` → `test result: ok. 6 passed; 0 failed`
+- all: `cargo clippy --workspace --all-targets -- -D warnings` → `Finished` with no warnings; `cargo test --workspace` → every `test result: ok` (ravn-server `92 passed; 0 failed; 18 ignored`); `cargo test -p ravn-server -- --ignored` → `test result: ok. 18 passed; 0 failed`
+- Diff review fixes: `cargo clippy --workspace --all-targets -- -D warnings`
+  finished with no warnings; `cargo test --workspace` all ok (ravn-server 93
+  passed, 19 ignored; ravn-agent 77 passed); `cargo test -p ravn-server --
+  --ignored` on a throwaway Postgres 17 → 19 passed.
+  `nats_subject_is_enforced_by_both_loops` fails with the subject check
+  disabled. Quickstart `nats` service alone, with passwords `123456`, `1k` and a
+  hex one: authenticated `PING` gets `PONG`, anonymous gets
+  `Authorization Violation`, no published ports, no password in
+  `/proc/1/cmdline`; containers and volumes removed. The full stack and real
+  `ravnd` run were not repeated.
 
 ## Review triage
 
@@ -316,3 +381,12 @@ None yet.
 - agy-plan r1 F3 agent_publish_* misses both routes, legacy auth and limiter capacity => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/178/plan/2026-12-24-178-event-identity.md)
 - agy-plan r1 F4 token_review_limiter is untested => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/178/plan/2026-12-24-178-event-identity.md)
 - agy-plan r1 F5 line-reference drift (api.rs, transport.rs; main.rs:250-252 was correct) => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/178/plan/2026-12-24-178-event-identity.md)
+- claude-diff r1: 8 findings
+- claude-diff r1 F1 [blocker] buffered NATS events dropped after an agent restart => fixed (crates/ravn-agent/src/transport.rs)
+- claude-diff r1 F2 NATS password on the nats-server command line => fixed (dist/docker-compose/docker-compose.quickstart.yml)
+- claude-diff r1 F3 a proxy's 400/413/422 drops the alarm => fixed (crates/ravn-agent/src/transport.rs, crates/ravn-server/src/api.rs)
+- claude-diff r1 F4 unlisted ServiceAccounts get permanent limiter buckets => fixed (crates/ravn-server/src/api.rs); rejected for Insecure-mode ids: development only, no authentication at all there
+- claude-diff r1 F5 events and heartbeats share one bucket => rejected: spec D5 is one bucket per sender, and each stored event already refreshes the agent's liveness (touch_agent), so a 429 heartbeat during a flush loses nothing durable
+- claude-diff r1 F6 failed enrollment makes an http(s) ravnd exit => rejected: a token with a matching agent-id and complete credentials is reused without a network call; any other stored token is for an unknown id and would get 403 until restart, while exiting lets systemd retry enrollment (step 7). Stale comment fixed (crates/ravn-agent/src/main.rs)
+- claude-diff r1 F7 enrolled-id check is not atomic and an id can be used before it enrolls => rejected: needs an allowlisted ServiceAccount to guess the agent's random UUIDv7 before its first enrollment
+- claude-diff r1 F8 no test runs the NATS loops => fixed (crates/ravn-server/src/api.rs); ConnectOptions and resolve_agent_id wiring stay covered by the compose run only

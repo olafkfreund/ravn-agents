@@ -239,6 +239,10 @@ From the diff review:
 - Step 2 also changes `portal/src/lib/api.ts` so `node` can import it (the
   `./auth.ts` specifier, no parameter property in `RemediationError`), and
   adds two tests to `auth.test.ts`.
+- CI's e2e smoke failed the new `/auth/config` check 8 ms after it began:
+  Docker's port proxy reset the connection before nginx listened, which
+  `--retry-connrefused` does not retry. The smoke's curl now uses
+  `--retry-all-errors`.
 
 ## Evidence
 
@@ -259,6 +263,8 @@ From the diff review:
 - review fix F3 red: `corepack pnpm test` → `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX` on `api.ts`, `pass 3`, `fail 1`; after → `pass 5`, `fail 0`, `corepack pnpm build` → `✓ built`; removing the `TokenRejected` throw or either 401 → `clearToken` line gives `fail 1`
 - review rerun: demo stack `./scripts/e2e-smoke.sh` → `==> PASS`; marker count `0` with the control plane up and `0` with it stopped; `down -v`
 - review rerun: `cargo clippy --workspace --all-targets -- -D warnings` → exit 0; `cargo test --workspace` → 309 passed, 0 failed, 17 ignored
+- smoke fix red (project `ravn-smoke-189`, plus a compose override not in the tree that sets the portal `command` to `sh -c "sleep 15; exec nginx -g 'daemon off;'"`): `./scripts/e2e-smoke.sh` with `--retry-connrefused` → `FAIL: http://localhost:8088/auth/config did not return the auth configuration`
+- smoke fix green: same stack, `curl -sS http://localhost:8088/auth/config` before nginx listens → `curl: (56) Recv failure: Connection reset by peer`; `./scripts/e2e-smoke.sh` with `--retry-all-errors` → `==> PASS: demo agent registered — the M0 thread is alive`; `down -v`
 
 ## Review triage
 
@@ -274,3 +280,8 @@ From the diff review:
 - claude-diff r1 F3 no automated check on the token rejection paths => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/171/portal/src/lib/auth.test.ts); `dropToken()` in `AuthContext.tsx` stays untested (TSX, no React test dependency), covered by post-merge step 1
 - claude-diff r1 F4 a 401 with no stored token never returns to sign-in => rejected: the fail-open `/auth/config` fetch predates this task and the spec accepts it; the server still refuses every call, and reloading on a tokenless 401 would loop behind a proxy that does not forward `/auth/config`
 - claude-diff r1 F5 browser may offer to save the password field => rejected: not reproduced; the field type comes from the spec and saving is the user's explicit choice
+- claude-diff r2: 4 findings
+- claude-diff r2 F1 `--retry-all-errors` also retries 4xx => rejected: the assertion is unchanged, a persistent 4xx still fails after about 20 s, and a 200 with the wrong body still fails at once
+- claude-diff r2 F2 evidence label "D2" undefined, override not in the tree, project name unexplained => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/171/plan/2026-12-24-171-portal-static-token.md)
+- claude-diff r2 F3 step 3 still says `--retry-connrefused` => rejected: the Deviations entry records the change and lands in the same commit as the script
+- claude-diff r2 F4 "port proxy reset" was an inference => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/171/plan/2026-12-24-171-portal-static-token.md); reproduced locally as `curl: (56) Recv failure: Connection reset by peer`

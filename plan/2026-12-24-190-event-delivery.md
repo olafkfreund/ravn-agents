@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 190
 spec: spec/2026-12-24-190-event-delivery.md
 coders:

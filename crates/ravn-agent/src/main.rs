@@ -252,7 +252,7 @@ async fn run_detection(
         let tx = tx.clone();
         tokio::spawn(async move {
             if let Err(error) = tap.run(tx).await {
-                tracing::error!(%error, "journald tap exited");
+                tracing::error!(error = format!("{error:#}"), "journald tap exited");
             }
         });
     }
@@ -266,7 +266,7 @@ async fn run_detection(
         let tx = tx.clone();
         tokio::spawn(async move {
             if let Err(error) = tap.run(tx).await {
-                tracing::error!(%error, "config-drift tap exited");
+                tracing::error!(error = format!("{error:#}"), "config-drift tap exited");
             }
         });
     }
@@ -280,11 +280,7 @@ async fn run_detection(
             grace: std::time::Duration::from_secs(config.failed_units_grace_secs),
         };
         let tx = tx.clone();
-        tokio::spawn(async move {
-            if let Err(error) = tap.run(tx).await {
-                tracing::error!(%error, "failed-unit tap exited");
-            }
-        });
+        tokio::spawn(async move { tap.run(tx).await });
     }
 
     if config.updates_enable {
@@ -297,7 +293,7 @@ async fn run_detection(
         let tx = tx.clone();
         tokio::spawn(async move {
             if let Err(error) = tap.run(tx).await {
-                tracing::error!(%error, "update tap exited");
+                tracing::error!(error = format!("{error:#}"), "update tap exited");
             }
         });
     }

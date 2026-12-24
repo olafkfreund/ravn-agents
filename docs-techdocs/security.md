@@ -16,7 +16,7 @@ not a public issue.
 Both `services.ravn.agent` and `services.ravn.controlPlane` run under a strict
 sandbox:
 
-- `DynamicUser` (agent) / a dedicated least-privilege `ravn` user (control
+- `DynamicUser` with a fixed unprivileged `ravnd` user (agent) / a dedicated least-privilege `ravn` user (control
   plane); `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`,
   `PrivateTmp`, `PrivateDevices`, `Protect{Kernel*,ControlGroups,Proc,Clock,Hostname}`.
 - `RestrictSUIDSGID`, `RestrictRealtime`, `RestrictNamespaces`,

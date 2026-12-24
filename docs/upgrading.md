@@ -6,6 +6,30 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Fixed `ravnd` user and failed-unit tap retry ([#201](https://github.com/olafkfreund/ravn-agents/issues/201))
+
+Hosts that run `ravnd` from `dist/systemd/ravnd.service` need the static
+`ravnd` system user. Stop `ravnd` first so the name does not resolve to the
+transient user while creating it:
+
+```bash
+sudo systemctl stop ravnd.service
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin ravnd
+# Install the new unit and binary, then:
+sudo systemctl daemon-reload
+sudo systemctl start ravnd.service
+```
+
+systemd re-owns `/var/lib/ravn-agent` on the next start; nothing needs to be
+migrated.
+
+- The failed-unit tap now retries instead of exiting, logs
+  `failed-unit tap stopped; retrying`, and raises one
+  `failed-unit detection is down` event per outage.
+- The systemd unit now denies `@resources` syscalls (`SystemCallFilter=~@privileged @resources`).
+- On NixOS, the module creates the `ravnd` user automatically and the service's
+  UID changes once on the next rebuild.
+
 ## Kubernetes executor enrollment ([#179](https://github.com/olafkfreund/ravn-agents/issues/179))
 
 The Kubernetes executor now enrolls with the control plane and pulls commands

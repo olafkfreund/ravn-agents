@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 181
 author: olafkfreund
 spec: spec/2026-12-24-181-enrollment-recovery.md

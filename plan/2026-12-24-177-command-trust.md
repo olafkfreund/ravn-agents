@@ -277,9 +277,56 @@ Revert the PR. Old binaries ignore the extra fields in a pinned
 
 ## Deviations
 
-None yet.
+- Step 8: `dist/systemd/ravn-actuator.service` and `ravnd.service` carry
+  `RAVN_AGENT_ID` as a commented line (like the pubkey): a shipped unit cannot
+  hold a real host UUID.
+- Diff review F3: the ledger also syncs its directory after the rename.
+- Diff review F4: `admit` (and so the ledger write) runs in `spawn_blocking`;
+  `handle_connection` takes `&Arc<ReplayLedger>`.
+- Diff review F5: `agentId` is `nullOr (strMatching uuid)`, not `nullOr str`.
+  The pattern also admits `REPLACE_WITH_A_STABLE_UUID`, which the template
+  configs ship and `nix flake check` evaluates; both binaries still refuse it.
+- Diff review F6: `nixos/tests/remediation.nix` now gives the actuator a wrong
+  `RAVN_COMMAND_PUBKEY` and a store-symlinked `RAVN_COMMAND_KEYRING` written
+  after start.
 
 ## Evidence
+
+- 1: `cargo test -p ravn-crypto` → test result: ok. 26 passed; 0 failed
+- 1 red: `cargo test -p ravn-crypto` (kid, signature and age checks disabled) → test result: FAILED. 22 passed; 4 failed (mismatched kid, foreign-signed, tampered, older)
+- 2: `cargo test -p ravn-server command::` → test result: ok. 4 passed; 0 failed
+- 2 red: `cargo test -p ravn-server command::` → `called Result::unwrap() on an Err value: MissingSignature`; FAILED. 3 passed; 1 failed
+- 3: `cargo test -p ravn-agent` → test result: ok. 67 passed; 0 failed
+- 3 red: `cargo test -p ravn-agent` → FAILED. 64 passed; 3 failed (`ring must not change`, `retired key stays out`, pin overwritten on re-enrollment)
+- 4: `cargo test -p ravn-agent` → test result: ok. 70 passed; 0 failed
+- 4 red: `cargo test -p ravn-agent` → FAILED. 67 passed; 3 failed (`saw 0 ticks`, `read must time out`, other-agent command recorded and dispatched)
+- 5: `cargo test -p ravn-actuator` → test result: ok. 24 passed (lib), 1 passed (bin)
+- 5 red: `cargo test -p ravn-actuator --no-fail-fast` (`--` and strict parse removed) → `left: ["reset-failed", "nginx.service"]`; `expected error for RAVN_ALLOWED_UID=""`
+- 6: `cargo test -p ravn-actuator` → test result: ok. 26 passed (lib), 2 passed (bin)
+- 6 red: `cargo test -p ravn-actuator --no-fail-fast` (trust predicate disabled) → `reload_keyring must keep the current ring when the file is group/world writable`; `untrusted keyring file must fail startup instead of falling back`
+- 7: `cargo test -p ravn-actuator` → test result: ok. 31 passed (lib), 2 passed (bin); `cargo clippy --workspace --all-targets -- -D warnings` → Finished, clean
+- 7 red: `cargo test -p ravn-actuator --no-fail-fast` (ledger claims everything, no agent check) → FAILED. 27 passed; 4 failed
+- 8: `nix build .#remediation-e2e -L` → exit 0, test script finished in 590.17s; `nix build .#airgapped-e2e -L` → exit 0; `nix flake check -L` → all checks passed!
+- 8 red: `nix build .#remediation-e2e -L` before the `.nix` edits → `ravn-actuator: Error: set RAVN_AGENT_ID to this host's agent UUID`; `RequestedAssertionFailed: action timed out after 60.05 seconds`
+- 9: `./scripts/techdocs-sync.sh && git status --porcelain` → only the listed docs and their three copies changed by this step
+- O1: `cargo test -p ravn-crypto`, `cargo test -p ravn-agent` → 26 passed; 70 passed (unsigned, foreign-signed, older, bad kid refused)
+- O2: `cargo test -p ravn-agent` (`rotation_walk_and_replay_of_the_overlap_document`) → ok
+- O3: `cargo test -p ravn-actuator` (`reload_keyring_refuses_world_writable_file`, predicate table, startup fallback) → ok
+- O4: tests of steps 4 and 7 (`command_for_another_agent_never_reaches_the_actuator`, `command_for_another_agent_runs_nothing`) → ok
+- O5: `cargo test -p ravn-actuator` (`command_runs_once_also_after_a_restart`) → ok
+- O6: `systemctl_separates_unit_with_double_dash` → ok
+- O7: `parse_allowed_uid_handles_unset_valid_and_invalid` → ok
+- O8: `runtime_keeps_running_during_a_slow_dispatch`, `silent_actuator_times_out` → ok
+- O9: `nix flake check -L` → all checks passed!; both VM tests exit 0; techdocs sync leaves no further drift
+- all: `cargo test --workspace` with a throwaway PostgreSQL 17 → exit 0; `cargo test -p ravn-server -- --ignored --test-threads=1` → 17 passed; 0 failed
+- After the diff review fixes: `cargo clippy --workspace --all-targets -- -D
+  warnings` → clean; `cargo test --workspace` (PostgreSQL 17) → 333 passed, 0
+  failed, 17 ignored; `cargo test -p ravn-server -- --ignored
+  --test-threads=1` → 17 passed.
+- After the diff review fixes: `nix build .#remediation-e2e`,
+  `.#airgapped-e2e` and `nix flake check -L` → pass (x86_64-linux). Red:
+  `remediation-e2e` without the keyring symlink times out waiting for the heal.
+  `nix eval` of a truncated `agentId` → type error.
 
 ## Review triage
 
@@ -287,3 +334,11 @@ None yet.
 - agy-plan r1 F1 [blocker] actuator state directory and ledger group-writable on dist units => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/177/plan/2026-12-24-177-command-trust.md)
 - agy-plan r1 F2 ledger pruning boundary unspecified => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/177/plan/2026-12-24-177-command-trust.md)
 - agy-plan r1 F3 empty agentId passes the NixOS assertion => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/177/plan/2026-12-24-177-command-trust.md)
+- claude-diff r1: 7 findings
+- claude-diff r1 F1 [blocker] routine rotation has no actuator step => fixed (docs/key-rotation-runbook.md, docs-techdocs/key-rotation-runbook.md)
+- claude-diff r1 F2 upgrade order omits the ledger StateDirectory lines => fixed (docs/upgrading.md, docs-techdocs/upgrading.md)
+- claude-diff r1 F3 ledger directory not synced after rename => fixed (crates/ravn-actuator/src/lib.rs; durability has no test)
+- claude-diff r1 F4 ledger fsync on a tokio worker => fixed (crates/ravn-actuator/src/lib.rs)
+- claude-diff r1 F5 agentId not validated as a UUID => fixed (nixos/modules/agent.nix)
+- claude-diff r1 F6 no test accepts and swaps in a trusted keyring => fixed (nixos/tests/remediation.nix)
+- claude-diff r1 F7 stray blank line at end of file => fixed (crates/ravn-agent/src/enrollment.rs)

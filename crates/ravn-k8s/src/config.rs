@@ -9,7 +9,7 @@ use uuid::Uuid;
 pub struct Config {
     /// NATS URL of the control plane (`NATS_URL`). Default matches the agent.
     pub nats_url: String,
-    /// Stable identity used as the publish subject and the event `agent_id`.
+    /// Stable identity used as the event `agent_id`, and so its subject.
     /// `RAVN_CONTROLLER_ID` (a UUID); generated if unset.
     pub agent_id: AgentId,
     /// Cluster identity recorded as the event `host` (`RAVN_CLUSTER`).
@@ -30,6 +30,11 @@ pub struct Config {
     /// endpoint (`RAVN_SA_TOKEN_FILE`). Re-read per publish so token rotation
     /// is picked up.
     pub sa_token_file: String,
+    /// Outbox file (`RAVN_BUFFER_PATH`): every event is queued here until the
+    /// control plane has it (#202). In memory if it cannot be opened.
+    pub buffer_path: String,
+    /// Most queued events (`RAVN_BUFFER_MAX`); beyond it the oldest is dropped.
+    pub buffer_max: usize,
 }
 
 impl Config {
@@ -60,6 +65,25 @@ impl Config {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/var/run/secrets/ravn/token".to_string());
 
-        Ok(Self { nats_url, agent_id, host, namespace, node_name, ingest_url, sa_token_file })
+        let buffer_path = std::env::var("RAVN_BUFFER_PATH")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/var/lib/ravn/outbox.db".to_string());
+        let buffer_max = match std::env::var("RAVN_BUFFER_MAX").ok().filter(|s| !s.is_empty()) {
+            Some(s) => s.parse().context("RAVN_BUFFER_MAX must be a number")?,
+            None => 10_000,
+        };
+
+        Ok(Self {
+            nats_url,
+            agent_id,
+            host,
+            namespace,
+            node_name,
+            ingest_url,
+            sa_token_file,
+            buffer_path,
+            buffer_max,
+        })
     }
 }

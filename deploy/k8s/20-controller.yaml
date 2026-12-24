@@ -49,6 +49,8 @@ spec:
             #   value: "REPLACE-WITH-CLUSTER-UUID"
             - name: RAVN_LOG
               value: "info"
+            - name: RAVN_BUFFER_PATH
+              value: "/var/lib/ravn/outbox.db"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -65,6 +67,8 @@ spec:
             - name: ravn-token
               mountPath: /var/run/secrets/ravn
               readOnly: true
+            - name: outbox
+              mountPath: /var/lib/ravn
       volumes:
         # Audience-bound projected token the control plane validates via OIDC.
         - name: ravn-token
@@ -74,3 +78,7 @@ spec:
                   path: token
                   audience: ravn
                   expirationSeconds: 3600
+        # Queue for undelivered events; lost when the pod is deleted.
+        - name: outbox
+          emptyDir:
+            sizeLimit: 128Mi

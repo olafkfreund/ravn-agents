@@ -7,8 +7,9 @@ license.workspace = true
 repository.workspace = true
 
 # Library surface: inference (the eval harness, #38), enrollment and
-# remediation (the K8s executor, #179). Config, detection, transport and buffer
-# stay in the bin.
+# remediation (the K8s executor, #179), and buffer, the outbox and its drain
+# (the ravn-k8s publishers, #202). Config, detection and transport stay in the
+# bin.
 [lib]
 name = "ravn_agent"
 path = "src/lib.rs"

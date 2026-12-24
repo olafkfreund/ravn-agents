@@ -100,6 +100,8 @@ ships) the executor.
   value: {{ .Values.cluster | quote }}
 - name: RAVN_LOG
   value: {{ .Values.logLevel | quote }}
+- name: RAVN_BUFFER_PATH
+  value: "/var/lib/ravn/outbox.db"
 {{- end }}
 
 {{/*

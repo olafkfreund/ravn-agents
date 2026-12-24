@@ -1,5 +1,5 @@
 //! The watch loop: a kube-rs informer over core/v1 Events, mapped to ravn
-//! [`Message`]s and published to NATS.
+//! [`Message`]s and queued for the control plane.
 //!
 //! Events are watched (not polled) so signals surface promptly. The kubelet
 //! re-records the same aggregated Event as a workload keeps failing, so we
@@ -48,14 +48,12 @@ pub async fn run(
                     continue;
                 }
                 if let Some(message) = event_to_message(&ev, agent_id, &host) {
-                    match publisher.publish(&message).await {
-                        Ok(()) => tracing::info!(
-                            reason = ev.reason.as_deref().unwrap_or(""),
-                            severity = ?message.event.severity,
-                            "published kube workload signal"
-                        ),
-                        Err(error) => tracing::warn!(%error, "failed to publish kube signal"),
-                    }
+                    publisher.publish(&message).await;
+                    tracing::info!(
+                        reason = ev.reason.as_deref().unwrap_or(""),
+                        severity = ?message.event.severity,
+                        "queued kube workload signal"
+                    );
                 }
             }
             _ => {}

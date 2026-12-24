@@ -54,6 +54,9 @@ no mutation:
 - **Least privilege** — read-only RBAC (get/list/watch). Ingest is authenticated
   with a projected ServiceAccount token validated against the cluster's OIDC JWKS,
   with a Kubernetes TokenReview fallback.
+- **Buffering** — both pods queue events to a local SQLite outbox on a
+  `128Mi` `emptyDir` volume (`/var/lib/ravn/outbox.db`, `RAVN_BUFFER_MAX`
+  10000) and drain asynchronously.
 
 The same `ravn-core` `Event` type carries host and cluster signals, so they read
 identically in the portal and group together in the topology.
@@ -68,7 +71,11 @@ boilerplate) and plain HTTPS+WebSocket (simplest, used as the M0 fallback).
 - **HTTP:** acknowledged after storage and retried from the outbox on failure.
 - **`nats://` and `ws://`:** at-most-once — the flush, or the socket write, is
   the only signal, and a failed insert drops the event.
-- **`ravn-k8s` publishers:** do not retry.
+- **`ravn-k8s` publishers:** queue every event to a pod-local SQLite outbox
+  and retry from it (HTTP is acknowledged after storage; NATS remains
+  at-most-once: the flush is the only signal). Events queued during an outage
+  can arrive out of order. The queue is lost when the pod is deleted or
+  rescheduled.
 
 ## Control plane — `ravn-server` (Rust + Axum)
 

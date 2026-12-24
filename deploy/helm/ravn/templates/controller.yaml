@@ -70,6 +70,8 @@ spec:
             {{- toYaml .Values.controller.resources | nindent 12 }}
           volumeMounts:
             {{- include "ravn.tokenVolumeMount" . | nindent 12 }}
+            - name: outbox
+              mountPath: /var/lib/ravn
           # Liveness: the controller's main loop should stay alive. A simple
           # process-alive check is sufficient — if the container is running,
           # the informer is running.
@@ -78,6 +80,10 @@ spec:
           # For now we rely on the restart-on-crash default behaviour.
       volumes:
         {{- include "ravn.tokenVolume" . | nindent 8 }}
+        # Queue for undelivered events; lost when the pod is deleted.
+        - name: outbox
+          emptyDir:
+            sizeLimit: 128Mi
       {{- with .Values.controller.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

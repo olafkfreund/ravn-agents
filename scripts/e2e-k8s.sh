@@ -132,6 +132,13 @@ spec:
         app.kubernetes.io/component: controller
     spec:
       serviceAccountName: ravn-controller
+      # As shipped (deploy/k8s/20-controller.yaml): non-root, read-only root,
+      # and the outbox on an emptyDir (#202).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: controller
           image: ${IMAGE}
@@ -141,7 +148,20 @@ spec:
             - { name: NATS_URL, value: "nats://nats:4222" }
             - { name: RAVN_CLUSTER, value: "ravn-e2e" }
             - { name: RAVN_CONTROLLER_ID, value: "${AGENT_ID}" }
+            - { name: RAVN_BUFFER_PATH, value: "/var/lib/ravn/outbox.db" }
             - { name: RAVN_LOG, value: "info" }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: outbox
+              mountPath: /var/lib/ravn
+      volumes:
+        - name: outbox
+          emptyDir:
+            sizeLimit: 128Mi
 YAML
 
 log "wait for the controller to roll out"
@@ -161,6 +181,14 @@ until api "/api/events?limit=100" 2>/dev/null | grep -q '"source":"kube_workload
   sleep 3
 done
 log "kube_workload event present in the API"
+
+# Only now: an event in the API means the controller has opened its outbox. The
+# rollout has no readiness probe and can finish before that.
+log "assert the controller queues on its volume, not in memory"
+controller_log="$(kubectl -n ravn-system logs deploy/ravn-controller)"
+if grep -q 'outbox unavailable' <<<"$controller_log"; then
+  fail "the controller could not open its outbox on the volume"
+fi
 
 log "assert it persisted in Postgres"
 count="$($COMPOSE exec -T postgres psql -U ravn -d ravn -tAc \

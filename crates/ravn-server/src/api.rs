@@ -728,8 +728,8 @@ async fn ingest(
     }
 }
 
-/// Lets `ravnd` tell a 400/413/422 from this server, which it may drop, from a
-/// proxy's, which it must not (#178).
+/// Lets `ravnd` and the Kubernetes agents tell a 400/413/422 from this server,
+/// which they may drop, from a proxy's, which they must not (#178, #202).
 async fn mark_publish(mut response: Response) -> Response {
     let value = axum::http::HeaderValue::from_static("1");
     response.headers_mut().insert("x-ravn-publish", value);
@@ -1028,7 +1028,10 @@ pub fn router(state: AppState) -> Router {
         .route("/ws/events", get(ws_events))
         .route("/metrics", get(metrics))
         .route("/enroll", axum::routing::post(enroll))
-        .route("/ingest", axum::routing::post(ingest))
+        .route(
+            "/ingest",
+            axum::routing::post(ingest).layer(middleware::map_response(mark_publish)),
+        )
         .route(
             "/agents/{id}/events",
             axum::routing::post(post_agent_event).layer(middleware::map_response(mark_publish)),
@@ -1768,6 +1771,13 @@ mod tests {
             let response = app.clone().oneshot(request).await.unwrap();
             assert!(response.headers().contains_key("x-ravn-publish"), "{route}");
         }
+        let request = Request::builder().method("POST")
+            .uri("/ingest")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert!(response.headers().contains_key("x-ravn-publish"), "ingest");
     }
 
     #[tokio::test]

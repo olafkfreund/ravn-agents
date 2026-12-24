@@ -304,14 +304,8 @@ pub async fn run(
                         continue;
                     }
                     let message = line_to_message(line, ns, name, agent_id, &host);
-                    match publisher.publish(&message).await {
-                        Ok(()) => tracing::debug!(
-                            pod = pod_key,
-                            severity = ?severity,
-                            "published log signal"
-                        ),
-                        Err(err) => tracing::warn!(%err, pod = pod_key, "failed to publish log signal"),
-                    }
+                    publisher.publish(&message).await;
+                    tracing::debug!(pod = pod_key, severity = ?severity, "queued log signal");
                 }
 
                 let cache_after = deduper.total_entries();

@@ -78,9 +78,11 @@ RAVN_K8S_NAMESPACE=ravn-test RAVN_CLUSTER=ravn-dev cargo run -p ravn-k8s
 | `NATS_URL` | Control-plane NATS | `nats://127.0.0.1:4222` |
 | `NATS_USER` | NATS username (must be paired with `NATS_PASSWORD` or `NATS_PASSWORD_FILE`) | none |
 | `NATS_PASSWORD` / `NATS_PASSWORD_FILE` | NATS password or path to a file containing it (must be paired with `NATS_USER`) | none |
-| `RAVN_CONTROLLER_ID` | Stable identity (UUID); publish subject + event `agent_id` | generated |
+| `RAVN_CONTROLLER_ID` | Stable identity (UUID), the event `agent_id`; each event is published under the id it was raised with | generated |
 | `RAVN_CLUSTER` | Cluster name recorded as event `host` | `$HOSTNAME` / `kubernetes` |
 | `RAVN_K8S_NAMESPACE` | Restrict the watch to one namespace | all namespaces |
+| `RAVN_BUFFER_PATH` | SQLite outbox path for queued events | `/var/lib/ravn/outbox.db` |
+| `RAVN_BUFFER_MAX` | Maximum queued entries before dropping the oldest; the queue must fit the `128Mi` `outbox` volume (10000 entries of 2 KB take about 42 MB) | `10000` |
 
 ## ravn-node-agent (#56)
 

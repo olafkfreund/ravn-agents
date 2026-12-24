@@ -6,6 +6,8 @@
 //! rotation (projected tokens refresh well before expiry) is picked up without
 //! a restart.
 
+use std::time::Duration;
+
 use anyhow::Context;
 use ravn_core::Message;
 
@@ -20,12 +22,16 @@ impl HttpPublisher {
     /// Build a publisher for the given ingest URL and SA-token file path.
     pub fn new(ingest_url: String, token_file: String) -> anyhow::Result<Self> {
         let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            // A followed 301/302 turns the POST into a GET and could look stored.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("building HTTP client")?;
         Ok(Self { client, ingest_url, token_file })
     }
 
-    /// POST a message with the current ServiceAccount token.
+    /// POST a message with the current ServiceAccount token. `Ok` means the
+    /// outbox entry can be removed (`ravn_agent::buffer::ack`).
     pub async fn publish(&self, message: &Message) -> anyhow::Result<()> {
         let token = tokio::fs::read_to_string(&self.token_file)
             .await
@@ -40,10 +46,6 @@ impl HttpPublisher {
             .await
             .with_context(|| format!("POSTing to {}", self.ingest_url))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            anyhow::bail!("ingest endpoint returned {status}");
-        }
-        Ok(())
+        ravn_agent::buffer::ack(&self.ingest_url, &response)
     }
 }

@@ -6,8 +6,8 @@ detection-only with read-only RBAC; they publish to the control plane over the
 authenticated HTTP ingest endpoint using an audience-bound projected
 ServiceAccount token.
 
-A pre-built, **disabled** slot for the **executor** component (issue #146) is
-also present — flip `executor.enabled=true` once #146 ships the binary.
+An opt-in **executor** component (`executor.enabled=true`) is also present for
+supervised pod healing.
 
 The control plane runs **outside** the constrained cluster by default (design
 decision D2) — these manifests deploy only the in-cluster agents.
@@ -61,22 +61,28 @@ helm upgrade ravn deploy/helm/ravn \
 | `controller.enabled` | Deploy the cluster-wide Events controller | `true` |
 | `controller.watchNamespace` | Restrict the Events watch to one namespace | `""` (all) |
 | `nodeAgent.enabled` | Deploy the per-node DaemonSet | `true` |
-| `executor.enabled` | Deploy pod-healing executor (**requires #146**) | `false` |
+| `executor.enabled` | Deploy pod-healing executor | `false` |
 | `namespace.create` | Have the chart manage the Namespace (GitOps) | `false` |
 
-### Executor slot (#146)
+### Executor
+
+The control plane must have enrollment enabled (`RAVN_ENROLL_TOKEN`,
+`RAVN_CA_CERT`, `RAVN_CA_KEY`). Bare pods without a controller owner are never
+deleted.
 
 ```yaml
-# Enable ONLY after #146 merges the ravn-executor binary.
+clusterAgentId: "<cluster-uuid>"
 executor:
   enabled: true
-  signingKeyFile: "/var/run/secrets/ravn-executor/signing.key"
+  controlPlaneUrl: "https://ravn.example.com"
 ```
 
-Prerequisite: create the signing-key Secret before enabling:
+Create the enrollment Secret before enabling (it can be deleted once enrolled;
+if the PVC is lost or `clusterAgentId` changes, delete the agent in the portal
+or recreate the PVC):
 ```sh
-kubectl create secret generic ravn-executor-signing-key \
-  --from-file=signing.key=/path/to/verifying.key \
+kubectl create secret generic ravn-executor-enroll \
+  --from-literal=token=<RAVN_ENROLL_TOKEN> \
   -n ravn-system
 ```
 

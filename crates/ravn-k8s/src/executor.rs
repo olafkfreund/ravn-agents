@@ -23,9 +23,12 @@
 //! The executor's ServiceAccount is bound only to the namespaces it operates
 //! in; it never holds cluster-admin.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::core::v1::Pod;
-use kube::api::{DeleteParams, ListParams, Patch, PatchParams};
+use kube::api::{DeleteParams, ListParams, Patch, PatchParams, Preconditions};
 use kube::{Api, Client};
 use ravn_actuator::{CapabilityExecutor, ExecError, ExecFuture};
 use ravn_core::Capability;
@@ -66,30 +69,183 @@ fn validate_ns_and_name(
     Ok(())
 }
 
+/// Extract the UID of a pod's controller `ownerReference`, if any.
+fn controller_owner_uid(pod: &Pod) -> Option<&str> {
+    pod.metadata
+        .owner_references
+        .as_deref()?
+        .iter()
+        .find(|r| r.controller == Some(true) && !r.uid.is_empty())
+        .map(|r| r.uid.as_str())
+}
+
+/// Classify a single pod's health from its container statuses and phase.
+fn single_pod_state(pod: &Pod) -> &str {
+    let Some(status) = pod.status.as_ref() else {
+        return "Unknown";
+    };
+    let statuses = status.container_statuses.as_deref().unwrap_or(&[]);
+    let crash_looping = statuses.iter().any(|cs| {
+        let Some(state) = cs.state.as_ref() else {
+            return false;
+        };
+        let waiting_crash = state
+            .waiting
+            .as_ref()
+            .and_then(|w| w.reason.as_deref())
+            == Some("CrashLoopBackOff");
+        let terminated_crash = cs.restart_count > 0
+            && state
+                .terminated
+                .as_ref()
+                .is_some_and(|t| t.exit_code != 0);
+        waiting_crash || terminated_crash
+    });
+    if crash_looping {
+        return "CrashLoopBackOff";
+    }
+
+    let phase = status.phase.as_deref().unwrap_or("Unknown");
+    if phase == "Running" {
+        // Explicit non-empty check because Iterator::all returns true on empty.
+        if !statuses.is_empty() && statuses.iter().all(|cs| cs.ready) {
+            "Running"
+        } else {
+            "NotReady"
+        }
+    } else {
+        phase
+    }
+}
+
+/// Pure classification of pod health from a namespace's pod list.
+///
+/// With `replaced = None`, inspects pods whose name starts with `name` and
+/// returns `None` if none match. With `Some((owner_uid, before))`, inspects
+/// live (non-terminating) pods owned by that controller UID and returns
+/// `Some("Missing")` when fewer than `before` live pods exist.
+fn pods_state(pods: &[Pod], name: &str, replaced: Option<(&str, usize)>) -> Option<String> {
+    let matching: Vec<&Pod> = match replaced {
+        None => {
+            let found: Vec<&Pod> = pods
+                .iter()
+                .filter(|p| {
+                    p.metadata
+                        .name
+                        .as_deref()
+                        .is_some_and(|n| n.starts_with(name))
+                })
+                .collect();
+            if found.is_empty() {
+                return None;
+            }
+            found
+        }
+        Some((owner_uid, before)) => {
+            let found: Vec<&Pod> = pods
+                .iter()
+                .filter(|p| {
+                    p.metadata.deletion_timestamp.is_none()
+                        && controller_owner_uid(p) == Some(owner_uid)
+                })
+                .collect();
+            if found.len() < before.max(1) {
+                return Some("Missing".into());
+            }
+            found
+        }
+    };
+
+    let state = matching
+        .iter()
+        .map(|p| single_pod_state(p))
+        .find(|s| *s != "Running")
+        .unwrap_or("Running");
+    Some(state.to_string())
+}
+
+/// Validate that `pod_name` exists in `pods`, has a controller
+/// `ownerReference`, and is not already terminating. Returns
+/// `(owner_uid, live_pod_count, delete_params)`: the first two let post-delete
+/// verification track replacement pods under the same controller, and the
+/// params bind the delete to the UID that was checked.
+fn prepare_delete_pod(
+    pods: &[Pod],
+    namespace: &str,
+    pod_name: &str,
+) -> Result<(String, usize, DeleteParams), ExecError> {
+    let target = pods
+        .iter()
+        .find(|p| p.metadata.name.as_deref() == Some(pod_name))
+        .ok_or_else(|| ExecError(format!("pod {namespace}/{pod_name} not found")))?;
+
+    let owner_uid = controller_owner_uid(target).ok_or_else(|| {
+        ExecError(format!(
+            "refusing to delete bare pod {namespace}/{pod_name}: no controller ownerReference"
+        ))
+    })?;
+
+    if target.metadata.deletion_timestamp.is_some() {
+        return Err(ExecError(format!(
+            "refusing to delete terminating pod {namespace}/{pod_name}: already has deletionTimestamp"
+        )));
+    }
+
+    let live_count = pods
+        .iter()
+        .filter(|p| {
+            p.metadata.deletion_timestamp.is_none()
+                && controller_owner_uid(p) == Some(owner_uid)
+        })
+        .count();
+
+    // A pod recreated under the same name since the list must not be deleted.
+    let params = DeleteParams::default().preconditions(Preconditions {
+        uid: target.metadata.uid.clone(),
+        resource_version: None,
+    });
+
+    Ok((owner_uid.to_string(), live_count, params))
+}
+
 /// The in-cluster Kubernetes capability executor.
 ///
 /// Holds a [`kube::Client`] that is cheaply cloneable (it wraps an `Arc`
-/// internally). Constructed once at startup and shared across command
-/// executions.
+/// internally) plus per-command replacement tracking populated by
+/// [`Capability::DeletePod`]. One `KubeExecutor` serves one command so stored
+/// replacement entries cannot leak into later commands.
 pub struct KubeExecutor {
     client: Client,
+    replaced: Mutex<HashMap<(String, String), (String, usize)>>,
 }
 
 impl KubeExecutor {
     /// Wrap an already-initialised [`kube::Client`].
     pub fn new(client: Client) -> Self {
-        Self { client }
+        Self {
+            client,
+            replaced: Mutex::new(HashMap::new()),
+        }
     }
 
-    // ── Async helpers (run from the sync trait via tokio::runtime::Handle) ──
+    // ── Async helpers (called from the async CapabilityExecutor trait) ──
 
     async fn delete_pod(&self, namespace: &str, pod: &str) -> Result<Option<String>, ExecError> {
         validate_ns_and_name(namespace, pod, "pod name")?;
         let api: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
-        api.delete(pod, &DeleteParams::default()).await.map_err(|e| {
+        let pod_list = api
+            .list(&ListParams::default())
+            .await
+            .map_err(|e| ExecError(format!("listing pods in {namespace}: {e}")))?;
+        let (owner_uid, before, params) = prepare_delete_pod(&pod_list.items, namespace, pod)?;
+        api.delete(pod, &params).await.map_err(|e| {
             ExecError(format!("deleting pod {namespace}/{pod}: {e}"))
         })?;
-        tracing::info!(namespace, pod, "deleted pod for restart");
+        self.replaced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((namespace.to_string(), pod.to_string()), (owner_uid, before));
+        tracing::info!(namespace, pod, before, "deleted pod for restart");
         Ok(None)
     }
 
@@ -137,44 +293,25 @@ impl KubeExecutor {
         let pod_list =
             api.list(&lp).await.map_err(|e| ExecError(format!("listing pods in {namespace}: {e}")))?;
 
-        // Find pods whose name starts with `pod_prefix` (or equals it exactly).
-        let matching: Vec<_> = pod_list
-            .items
-            .iter()
-            .filter(|p| {
-                p.metadata
-                    .name
-                    .as_deref()
-                    .map(|n| n.starts_with(pod_prefix))
-                    .unwrap_or(false)
-            })
-            .collect();
+        let replaced = self
+            .replaced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(namespace.to_string(), pod_prefix.to_string()))
+            .cloned();
+        let replaced_ref = replaced
+            .as_ref()
+            .map(|(uid, count)| (uid.as_str(), *count));
 
-        if matching.is_empty() {
-            return Err(ExecError(format!(
+        // shortcut: a point-in-time read (spec D5). A crash-looping container
+        // caught between crashes reads Running, both in a precondition (the
+        // command is then spent as precondition_failed) and in verification.
+        // Needs a minimum-ready window if that shows up in practice.
+        let state = pods_state(&pod_list.items, pod_prefix, replaced_ref).ok_or_else(|| {
+            ExecError(format!(
                 "no pod with prefix {pod_prefix:?} found in namespace {namespace}"
-            )));
-        }
-
-        // Return the phase of the first non-Running pod. If all are Running,
-        // return "Running" — this is what the verify post-condition checks.
-        let non_running = matching.iter().find(|p| {
-            let phase = p
-                .status
-                .as_ref()
-                .and_then(|s| s.phase.as_deref())
-                .unwrap_or("Unknown");
-            phase != "Running"
-        });
-
-        let state = match non_running {
-            Some(p) => p
-                .status
-                .as_ref()
-                .and_then(|s| s.phase.clone())
-                .unwrap_or_else(|| "Unknown".into()),
-            None => "Running".into(),
-        };
+            ))
+        })?;
         Ok(Some(state))
     }
 }
@@ -267,5 +404,308 @@ mod tests {
         // path in the executor. The async paths are covered by the e2e test
         // gap described in the issue report.
         assert!(!is_valid_k8s_name(""));
+    }
+
+    fn pod_from_json(value: serde_json::Value) -> Pod {
+        serde_json::from_value(value).expect("valid test Pod JSON")
+    }
+
+    #[test]
+    fn running_phase_pod_waiting_in_crashloop_reads_crashloop() {
+        let pod = pod_from_json(serde_json::json!({
+            "metadata": { "name": "heal-target-abc-111" },
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{
+                    "name": "app",
+                    "image": "busybox",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 3,
+                    "state": { "waiting": { "reason": "CrashLoopBackOff" } }
+                }]
+            }
+        }));
+        assert_eq!(
+            pods_state(&[pod], "heal-target-abc-111", None).as_deref(),
+            Some("CrashLoopBackOff")
+        );
+    }
+
+    #[test]
+    fn running_phase_pod_terminated_nonzero_after_restart_reads_crashloop() {
+        let pod = pod_from_json(serde_json::json!({
+            "metadata": { "name": "heal-target-abc-111" },
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{
+                    "name": "app",
+                    "image": "busybox",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 1,
+                    "state": { "terminated": { "exitCode": 1 } }
+                }]
+            }
+        }));
+        assert_eq!(
+            pods_state(&[pod], "heal-target-abc-111", None).as_deref(),
+            Some("CrashLoopBackOff")
+        );
+    }
+
+    #[test]
+    fn running_phase_not_ready_pod_reads_not_ready() {
+        let pod = pod_from_json(serde_json::json!({
+            "metadata": { "name": "web-1" },
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{
+                    "name": "app",
+                    "image": "nginx",
+                    "imageID": "",
+                    "ready": false,
+                    "restartCount": 0,
+                    "state": { "running": {} }
+                }]
+            }
+        }));
+        assert_eq!(pods_state(&[pod], "web-1", None).as_deref(), Some("NotReady"));
+    }
+
+    #[test]
+    fn running_phase_pod_without_container_statuses_reads_not_ready() {
+        let pod = pod_from_json(serde_json::json!({
+            "metadata": { "name": "web-1" },
+            "status": { "phase": "Running" }
+        }));
+        assert_eq!(pods_state(&[pod], "web-1", None).as_deref(), Some("NotReady"));
+    }
+
+    #[test]
+    fn replaced_missing_and_terminating_and_ready_replacement() {
+        let terminating_old = pod_from_json(serde_json::json!({
+            "metadata": {
+                "name": "heal-target-abc-111",
+                "deletionTimestamp": "2026-12-24T00:00:00Z",
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "ReplicaSet",
+                    "name": "heal-target-abc",
+                    "uid": "rs-uid-1",
+                    "controller": true
+                }]
+            },
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{
+                    "name": "app",
+                    "image": "busybox",
+                    "imageID": "",
+                    "ready": true,
+                    "restartCount": 0,
+                    "state": { "running": {} }
+                }]
+            }
+        }));
+
+        // No pods at all → Missing.
+        assert_eq!(
+            pods_state(&[], "heal-target-abc-111", Some(("rs-uid-1", 1))).as_deref(),
+            Some("Missing")
+        );
+
+        // Terminating old pod is ignored → still Missing.
+        assert_eq!(
+            pods_state(
+                std::slice::from_ref(&terminating_old),
+                "heal-target-abc-111",
+                Some(("rs-uid-1", 1))
+            )
+            .as_deref(),
+            Some("Missing")
+        );
+
+        // Ready replacement with a different name reads Running.
+        let replacement = pod_from_json(serde_json::json!({
+            "metadata": {
+                "name": "heal-target-abc-222",
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "ReplicaSet",
+                    "name": "heal-target-abc",
+                    "uid": "rs-uid-1",
+                    "controller": true
+                }]
+            },
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{
+                    "name": "app",
+                    "image": "busybox",
+                    "imageID": "",
+                    "ready": true,
+                    "restartCount": 0,
+                    "state": { "running": {} }
+                }]
+            }
+        }));
+
+        assert_eq!(
+            pods_state(
+                &[terminating_old, replacement],
+                "heal-target-abc-111",
+                Some(("rs-uid-1", 1))
+            )
+            .as_deref(),
+            Some("Running")
+        );
+    }
+
+    #[test]
+    fn running_phase_pod_with_empty_container_statuses_reads_not_ready() {
+        let pod = pod_from_json(serde_json::json!({
+            "metadata": { "name": "web-1" },
+            "status": {
+                "phase": "Running",
+                "containerStatuses": []
+            }
+        }));
+        assert_eq!(pods_state(&[pod], "web-1", None).as_deref(), Some("NotReady"));
+    }
+
+    #[test]
+    fn non_running_phase_and_missing_pod_without_replaced() {
+        let pending = pod_from_json(serde_json::json!({
+            "metadata": { "name": "web-1" },
+            "status": { "phase": "Pending" }
+        }));
+        let unknown = pod_from_json(serde_json::json!({
+            "metadata": { "name": "web-2" }
+        }));
+        assert_eq!(pods_state(&[pending], "web-1", None).as_deref(), Some("Pending"));
+        assert_eq!(pods_state(&[unknown], "web-2", None).as_deref(), Some("Unknown"));
+        assert_eq!(pods_state(&[], "web-1", None), None);
+    }
+
+    #[test]
+    fn delete_pod_refuses_bare_or_non_controller_owned_pod() {
+        let bare = pod_from_json(serde_json::json!({
+            "metadata": { "name": "standalone-pod" }
+        }));
+        let err = prepare_delete_pod(&[bare], "ravn-test", "standalone-pod").unwrap_err();
+        assert!(
+            err.0.contains("refusing to delete bare pod"),
+            "unexpected error: {}",
+            err.0
+        );
+
+        let non_controller = pod_from_json(serde_json::json!({
+            "metadata": {
+                "name": "non-ctrl-pod",
+                "ownerReferences": [{
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "name": "cfg",
+                    "uid": "cm-1",
+                    "controller": false
+                }]
+            }
+        }));
+        let err = prepare_delete_pod(&[non_controller], "ravn-test", "non-ctrl-pod").unwrap_err();
+        assert!(
+            err.0.contains("refusing to delete bare pod"),
+            "unexpected error: {}",
+            err.0
+        );
+    }
+
+    #[test]
+    fn delete_pod_refuses_already_terminating_pod() {
+        let terminating = pod_from_json(serde_json::json!({
+            "metadata": {
+                "name": "heal-target-abc-111",
+                "deletionTimestamp": "2026-12-24T00:00:00Z",
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "ReplicaSet",
+                    "name": "heal-target-abc",
+                    "uid": "rs-uid-1",
+                    "controller": true
+                }]
+            }
+        }));
+        let err = prepare_delete_pod(&[terminating], "ravn-test", "heal-target-abc-111")
+            .unwrap_err();
+        assert!(
+            err.0.contains("refusing to delete"),
+            "unexpected error: {}",
+            err.0
+        );
+    }
+
+    #[test]
+    fn delete_pod_counts_only_live_pods_for_same_controller_owner() {
+        let target = pod_from_json(serde_json::json!({
+            "metadata": {
+                "name": "app-rs-1",
+                "uid": "pod-uid-1",
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "ReplicaSet",
+                    "name": "app-rs",
+                    "uid": "rs-uid-1",
+                    "controller": true
+                }]
+            }
+        }));
+        let peer_live = pod_from_json(serde_json::json!({
+            "metadata": {
+                "name": "app-rs-2",
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "ReplicaSet",
+                    "name": "app-rs",
+                    "uid": "rs-uid-1",
+                    "controller": true
+                }]
+            }
+        }));
+        let peer_terminating = pod_from_json(serde_json::json!({
+            "metadata": {
+                "name": "app-rs-0",
+                "deletionTimestamp": "2026-12-24T00:00:00Z",
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "ReplicaSet",
+                    "name": "app-rs",
+                    "uid": "rs-uid-1",
+                    "controller": true
+                }]
+            }
+        }));
+        let other_owner = pod_from_json(serde_json::json!({
+            "metadata": {
+                "name": "other-rs-1",
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "ReplicaSet",
+                    "name": "other-rs",
+                    "uid": "rs-uid-2",
+                    "controller": true
+                }]
+            }
+        }));
+
+        let (owner_uid, live_count, params) = prepare_delete_pod(
+            &[target, peer_live, peer_terminating, other_owner],
+            "ravn-test",
+            "app-rs-1",
+        )
+        .expect("controller-owned live pod should be deletable");
+        assert_eq!(owner_uid, "rs-uid-1");
+        assert_eq!(live_count, 2);
+        let uid = params.preconditions.and_then(|p| p.uid);
+        assert_eq!(uid.as_deref(), Some("pod-uid-1"), "delete must be bound to the checked pod");
     }
 }

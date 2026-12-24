@@ -26,9 +26,11 @@
 //! blocking `std::process::Command` calls to the dedicated blocking-thread pool,
 //! eliminating any `block_in_place` hazard on a shared runtime.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -39,6 +41,7 @@ use ravn_crypto::{verify_envelope_with, Keyring};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
+use uuid::Uuid;
 
 /// Maximum number of in-flight command connections handled concurrently.
 const MAX_CONCURRENT_COMMANDS: usize = 64;
@@ -321,22 +324,30 @@ impl CapabilityExecutor for SystemctlExecutor {
     }
 }
 
+/// Build the `systemctl` command for a unit-targeted capability.
+///
+/// Always inserts `--` before the unit name so a unit beginning with `-`
+/// (e.g. `-.mount`, which systemd allows) is never interpreted as an option.
+fn systemctl(verb: &str, unit: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.arg(verb).arg("--").arg(unit);
+    cmd
+}
+
 /// The synchronous systemctl implementation, called from within `spawn_blocking`.
 fn run_systemctl_sync(cap: &Capability) -> Result<Option<String>, ExecError> {
     use std::process::Command;
     match cap {
         Capability::ResetFailed { unit } => {
-            run_ok(Command::new("systemctl").arg("reset-failed").arg(unit))?;
+            run_ok(&mut systemctl("reset-failed", unit))?;
             Ok(None)
         }
         Capability::RestartUnit { unit } => {
-            run_ok(Command::new("systemctl").arg("restart").arg(unit))?;
+            run_ok(&mut systemctl("restart", unit))?;
             Ok(None)
         }
         Capability::UnitState { unit } => {
-            let out = Command::new("systemctl")
-                .arg("is-active")
-                .arg(unit)
+            let out = systemctl("is-active", unit)
                 .output()
                 .map_err(|e| ExecError(format!("spawning systemctl: {e}")))?;
             Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
@@ -385,6 +396,89 @@ fn run_ok(cmd: &mut std::process::Command) -> Result<(), ExecError> {
     }
 }
 
+/// File name of the replay ledger inside the actuator's state directory.
+const LEDGER_FILE: &str = "command-ledger";
+
+/// Commands already admitted for execution, on disk so that a command runs once
+/// across restarts too (#180). Entries live until their envelope expires.
+pub struct ReplayLedger {
+    path: PathBuf,
+    seen: Mutex<HashMap<Uuid, i64>>,
+}
+
+impl ReplayLedger {
+    /// Load the ledger in `dir` and rewrite it, so that a ledger that cannot be
+    /// read or written is found at startup.
+    pub fn open(dir: &Path) -> std::io::Result<Self> {
+        let path = dir.join(LEDGER_FILE);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        // Writes are atomic, so a bad line is damage, not a partial write: refuse
+        // it rather than forget what already ran.
+        let seen = text
+            .lines()
+            .map(|line| {
+                let (id, expires_at) = line.split_once(' ')?;
+                Some((id.parse().ok()?, expires_at.parse().ok()?))
+            })
+            .collect::<Option<HashMap<Uuid, i64>>>()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("unparseable replay ledger {}", path.display()),
+                )
+            })?;
+        let ledger = Self { path, seen: Mutex::new(seen) };
+        ledger.persist(&ledger.seen.lock().expect("ledger mutex poisoned"))?;
+        Ok(ledger)
+    }
+
+    /// Admit `id` once. `Ok(false)`: already claimed, or expired. An `Err` means
+    /// the claim was not recorded, so the command must not run.
+    pub fn claim(&self, id: Uuid, expires_at: i64) -> std::io::Result<bool> {
+        let mut seen = self.seen.lock().expect("ledger mutex poisoned");
+        // Read the clock under the lock: with a caller's earlier `now`, an id that
+        // another claim has just pruned could be admitted again.
+        let now = Utc::now().timestamp();
+        if expires_at < now {
+            return Ok(false);
+        }
+        seen.retain(|_, expires| *expires >= now);
+        if seen.contains_key(&id) {
+            return Ok(false);
+        }
+        seen.insert(id, expires_at);
+        if let Err(e) = self.persist(&seen) {
+            seen.remove(&id);
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// Replace the file atomically and durably (temp, sync, rename, sync dir).
+    fn persist(&self, seen: &HashMap<Uuid, i64>) -> std::io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = self.path.with_extension("tmp");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        for (id, expires_at) in seen {
+            writeln!(file, "{id} {expires_at}")?;
+        }
+        file.sync_all()?;
+        std::fs::rename(&tmp, &self.path)?;
+        // Without this a power cut can lose the rename after the command has run.
+        let dir = self.path.parent().expect("ledger path has a directory");
+        std::fs::File::open(dir)?.sync_all()
+    }
+}
+
 /// The uid of the process on the other end of a Unix socket, via `SO_PEERCRED`.
 fn peer_uid(stream: &UnixStream) -> anyhow::Result<u32> {
     use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
@@ -400,18 +494,22 @@ fn peer_uid(stream: &UnixStream) -> anyhow::Result<u32> {
 /// [`MAX_CONCURRENT_COMMANDS`]). A long-running verify-poll on one connection
 /// **cannot** starve any other inbound command.
 ///
-/// When `allowed_uid` is `Some`, only that uid may connect.
+/// When `allowed_uid` is `Some`, only that uid may connect. Only commands
+/// addressed to `agent_id` run, each at most once (`ledger`).
 ///
 /// `ring` is the trusted command-signing keyring (#150). When `keyring_path` is
-/// `Some`, the actuator reloads that file before each connection, so a key
-/// rotation the agent re-pins reaches the actuator too — independently verified
-/// here, never trusting `ravnd` to vouch for the key.
+/// `Some`, the actuator reloads that root-managed file (uid 0, not group/world
+/// writable — never `ravnd`'s own credential dir) before each connection, so a
+/// host-managed key rotation reaches the actuator without trusting `ravnd` to
+/// vouch for the key.
 pub async fn serve(
     socket_path: &Path,
     ring: Keyring,
     keyring_path: Option<&Path>,
     executor: impl CapabilityExecutor + 'static,
     allowed_uid: Option<u32>,
+    agent_id: Uuid,
+    ledger: ReplayLedger,
 ) -> anyhow::Result<()> {
     if socket_path.exists() {
         std::fs::remove_file(socket_path)?;
@@ -424,6 +522,7 @@ pub async fn serve(
     tracing::info!(path = %socket_path.display(), "actuator listening");
 
     let executor = Arc::new(executor);
+    let ledger = Arc::new(ledger);
     let ring = RwLock::new(ring);
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_COMMANDS));
 
@@ -441,7 +540,7 @@ pub async fn serve(
             }
         }
 
-        // Pick up a rotated keyring the agent re-pinned since the last command.
+        // Pick up a rotated root-managed keyring updated since the last command.
         if let Some(path) = keyring_path {
             reload_keyring(path, &ring);
         }
@@ -450,12 +549,13 @@ pub async fn serve(
         let snapshot = ring.read().expect("keyring lock poisoned").clone();
 
         let executor = Arc::clone(&executor);
+        let ledger = Arc::clone(&ledger);
         // Acquire a permit before spawning — back-pressures callers if all
         // MAX_CONCURRENT_COMMANDS slots are busy, without blocking the accept loop.
         let permit = Arc::clone(&semaphore).acquire_owned().await?;
 
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(stream, &snapshot, executor.as_ref()).await {
+            if let Err(e) = handle_connection(stream, &snapshot, executor.as_ref(), agent_id, &ledger).await {
                 tracing::warn!(%e, "actuator connection error");
             }
             drop(permit); // release the semaphore slot when done
@@ -463,13 +563,54 @@ pub async fn serve(
     }
 }
 
-/// Reload the trusted keyring from disk, swapping it in only on a clean parse of
-/// a non-empty ring. A missing/garbled file is non-fatal: the actuator keeps the
-/// last good keyring (fail safe, never fail open).
+/// Whether a keyring file's Unix owner and mode satisfy the actuator trust
+/// policy: owned by root (`uid == 0`) and not writable by group or others
+/// (`mode & 0o022 == 0`).
+fn is_trusted_keyring_metadata(uid: u32, mode: u32) -> bool {
+    uid == 0 && (mode & 0o022) == 0
+}
+
+/// Open and read the actuator's command keyring file only if the opened handle
+/// is owned by root and not group/world writable.
+///
+/// Follows symlinks (required on NixOS where `/etc` entries symlink into the
+/// read-only store) and inspects metadata on the open file handle so the
+/// permission check and the read apply to the same inode.
+pub fn read_trusted_keyring(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    let mut file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    let uid = meta.uid();
+    let mode = meta.mode();
+    if !is_trusted_keyring_metadata(uid, mode) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "untrusted keyring file {}: uid={uid}, mode={:#o} (expected uid 0 and mode & 0o022 == 0)",
+                path.display(),
+                mode & 0o7777,
+            ),
+        ));
+    }
+    let mut json = String::new();
+    file.read_to_string(&mut json)?;
+    Ok(json)
+}
+
+/// Reload the trusted keyring from disk, swapping it in only when the file
+/// passes [`read_trusted_keyring`] and parses to a non-empty ring. A missing,
+/// untrusted, or garbled file is non-fatal: the actuator warns (except when
+/// missing) and keeps the last good keyring (fail safe, never fail open).
 fn reload_keyring(path: &Path, ring: &RwLock<Keyring>) {
-    let json = match std::fs::read_to_string(path) {
+    let json = match read_trusted_keyring(path) {
         Ok(j) => j,
-        Err(_) => return, // not yet written / transient — keep current
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return, // not yet written — keep current
+        Err(e) => {
+            tracing::warn!(%e, path = %path.display(), "refusing to reload keyring; keeping current");
+            return;
+        }
     };
     match Keyring::from_json(&json) {
         Ok(fresh) if !fresh.is_empty() => {
@@ -488,10 +629,40 @@ fn reload_keyring(path: &Path, ring: &RwLock<Keyring>) {
     }
 }
 
+/// Whether this host may execute `env` now. Claims the command id last, so that
+/// only a verified command addressed to this agent is recorded.
+fn admit(
+    env: &CommandEnvelope,
+    ring: &Keyring,
+    agent_id: Uuid,
+    ledger: &ReplayLedger,
+) -> Result<(), String> {
+    if envelope_contains_kube_capability(env) {
+        return Err(
+            "command contains Kubernetes capabilities; route to the in-cluster K8s executor (#146)"
+                .into(),
+        );
+    }
+    verify_envelope_with(ring, env, Utc::now()).map_err(|e| e.to_string())?;
+    if env.agent_id.0 != agent_id {
+        return Err("command is addressed to another agent".into());
+    }
+    match ledger.claim(env.command_id, env.expires_at.timestamp()) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("command already executed or expired".into()),
+        Err(e) => {
+            tracing::warn!(%e, "replay ledger write failed; rejecting command");
+            Err(format!("replay ledger write failed: {e}"))
+        }
+    }
+}
+
 async fn handle_connection(
     stream: UnixStream,
     ring: &Keyring,
     executor: &dyn CapabilityExecutor,
+    agent_id: Uuid,
+    ledger: &Arc<ReplayLedger>,
 ) -> anyhow::Result<()> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -503,19 +674,20 @@ async fn handle_connection(
     // the in-cluster executor (#146), which invokes `handle_command` directly.
     // Reject at this boundary rather than inside `handle_command` so the K8s
     // executor's own path is never short-circuited.
-    let result = if envelope_contains_kube_capability(&env) {
-        ActionResult {
+    // The claim writes and syncs the ledger: keep that off the async workers.
+    let admitted = {
+        let (env, ring, ledger) = (env.clone(), ring.clone(), Arc::clone(ledger));
+        tokio::task::spawn_blocking(move || admit(&env, &ring, agent_id, &ledger)).await?
+    };
+    let result = match admitted {
+        Ok(()) => handle_command(executor, ring, &env).await,
+        Err(detail) => ActionResult {
             command_id: env.command_id,
             status: ActionStatus::Rejected,
-            detail: Some(
-                "command contains Kubernetes capabilities; route to the in-cluster K8s executor (#146)"
-                    .into(),
-            ),
+            detail: Some(detail),
             observed_state: None,
             finished_at: Utc::now(),
-        }
-    } else {
-        handle_command(executor, ring, &env).await
+        },
     };
     let mut out = serde_json::to_vec(&result)?;
     out.push(b'\n');
@@ -530,7 +702,6 @@ mod tests {
 
     use ravn_core::{AgentId, ApprovalRef, Condition, RiskTier, Rollback, Verify};
     use ravn_crypto::{generate_signing_key, sign_envelope, SigningKey};
-    use uuid::Uuid;
 
     /// A single-key keyring trusting `key`'s public half.
     fn ring_of(key: &SigningKey) -> Keyring {
@@ -756,6 +927,21 @@ mod tests {
         assert!(!is_valid_unit("nginx.service rm -rf"));
         assert!(!is_valid_unit("a/b.service"));
         assert!(!is_valid_unit(""));
+    }
+
+    #[test]
+    fn systemctl_separates_unit_with_double_dash() {
+        assert!(is_valid_unit("-.mount"), "leading-dash systemd units like -.mount stay valid");
+        for (verb, unit) in [
+            ("reset-failed", "nginx.service"),
+            ("restart", "-.mount"),
+            ("is-active", "--help"),
+        ] {
+            let cmd = systemctl(verb, unit);
+            assert_eq!(cmd.get_program(), "systemctl");
+            let args: Vec<_> = cmd.get_args().collect();
+            assert_eq!(args, vec![verb, "--", unit]);
+        }
     }
 
     // ── K8s identifier validation in handle_command (issue #145) ─────────
@@ -1115,5 +1301,179 @@ mod tests {
         let result = handle_command(&exec, &ring_of(&key), &env).await;
         assert_eq!(result.status, ActionStatus::Succeeded);
         assert_eq!(result.observed_state.as_deref(), Some("active"));
+    }
+
+    #[test]
+    fn trusted_keyring_metadata_predicate_table() {
+        let cases = [
+            (0, 0o600, true),
+            (0, 0o644, true),
+            (0, 0o400, true),
+            (0, 0o444, true),
+            (0, 0o100644, true),
+            (0, 0o100444, true),
+            (0, 0o664, false),
+            (0, 0o646, false),
+            (0, 0o666, false),
+            (0, 0o620, false),
+            (0, 0o602, false),
+            (1000, 0o600, false),
+            (1000, 0o444, false),
+            (1, 0o400, false),
+        ];
+        for (uid, mode, expected) in cases {
+            assert_eq!(
+                is_trusted_keyring_metadata(uid, mode),
+                expected,
+                "uid={uid}, mode={mode:#o}"
+            );
+        }
+    }
+
+    #[test]
+    fn reload_keyring_refuses_world_writable_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let original = generate_signing_key();
+        let attacker = generate_signing_key();
+        let orig_ring = ring_of(&original);
+        let orig_kids = orig_ring.kids();
+        let ring = RwLock::new(orig_ring);
+
+        let path = std::env::temp_dir().join(format!("ravn-untrusted-keyring-{}.json", Uuid::now_v7()));
+        std::fs::write(&path, ring_of(&attacker).to_json()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+        reload_keyring(&path, &ring);
+
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            ring.read().unwrap().kids(),
+            orig_kids,
+            "reload_keyring must keep the current ring when the file is group/world writable"
+        );
+
+        // Symlinks are followed via File::open (NixOS /etc links into the store),
+        // so a dangling symlink reports NotFound rather than PermissionDenied on
+        // the symlink's own 0o777 mode.
+        let dangling_target =
+            std::env::temp_dir().join(format!("ravn-dangling-target-{}.json", Uuid::now_v7()));
+        let symlink_path =
+            std::env::temp_dir().join(format!("ravn-dangling-link-{}.json", Uuid::now_v7()));
+        std::os::unix::fs::symlink(&dangling_target, &symlink_path).unwrap();
+        let err = read_trusted_keyring(&symlink_path).unwrap_err();
+        let _ = std::fs::remove_file(&symlink_path);
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    fn state_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ravn-actuator-state-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Send `env` through the socket boundary and return the answer.
+    async fn submit(
+        env: &CommandEnvelope,
+        ring: &Keyring,
+        executor: &MockExecutor,
+        agent_id: Uuid,
+        ledger: &Arc<ReplayLedger>,
+    ) -> ActionResult {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut line = serde_json::to_vec(env).unwrap();
+        line.push(b'\n');
+        client.write_all(&line).await.unwrap();
+        handle_connection(server, ring, executor, agent_id, ledger).await.unwrap();
+        let mut out = String::new();
+        BufReader::new(client).read_line(&mut out).await.unwrap();
+        serde_json::from_str(&out).unwrap()
+    }
+
+    #[tokio::test]
+    async fn command_for_another_agent_runs_nothing() {
+        let key = generate_signing_key();
+        let env = signed_restart_envelope(&key, None);
+        let executor = MockExecutor::new("active");
+        let dir = state_dir();
+        let ledger = Arc::new(ReplayLedger::open(&dir).unwrap());
+
+        let r = submit(&env, &ring_of(&key), &executor, Uuid::now_v7(), &ledger).await;
+        assert_eq!(r.status, ActionStatus::Rejected);
+        assert!(executor.ran.lock().unwrap().is_empty());
+        // It claimed nothing: the addressee may still run it.
+        assert!(ledger.claim(env.command_id, env.expires_at.timestamp()).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn command_runs_once_also_after_a_restart() {
+        let key = generate_signing_key();
+        let env = signed_restart_envelope(&key, None);
+        let executor = MockExecutor::new("active");
+        let dir = state_dir();
+        let ledger = Arc::new(ReplayLedger::open(&dir).unwrap());
+        let me = env.agent_id.0;
+
+        let first = submit(&env, &ring_of(&key), &executor, me, &ledger).await;
+        assert_eq!(first.status, ActionStatus::Succeeded);
+        let ran = executor.ran.lock().unwrap().len();
+
+        let again = submit(&env, &ring_of(&key), &executor, me, &ledger).await;
+        assert_eq!(again.status, ActionStatus::Rejected, "replay on the same process");
+        let reopened = Arc::new(ReplayLedger::open(&dir).unwrap());
+        let after = submit(&env, &ring_of(&key), &executor, me, &reopened).await;
+        assert_eq!(after.status, ActionStatus::Rejected, "replay after a restart");
+        assert_eq!(executor.ran.lock().unwrap().len(), ran, "nothing ran again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bad_signature_claims_nothing() {
+        let key = generate_signing_key();
+        let env = signed_restart_envelope(&generate_signing_key(), None);
+        let executor = MockExecutor::new("active");
+        let dir = state_dir();
+        let ledger = Arc::new(ReplayLedger::open(&dir).unwrap());
+
+        let r = submit(&env, &ring_of(&key), &executor, env.agent_id.0, &ledger).await;
+        assert_eq!(r.status, ActionStatus::Rejected);
+        assert!(executor.ran.lock().unwrap().is_empty());
+        assert!(ledger.claim(env.command_id, env.expires_at.timestamp()).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_prunes_expired_entries_and_refuses_expired_claims() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = state_dir();
+        let path = dir.join(LEDGER_FILE);
+        let (old, live, fresh) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let later = Utc::now().timestamp() + 300;
+        std::fs::write(&path, format!("{old} 1\n{live} {later}\n")).unwrap();
+        let ledger = Arc::new(ReplayLedger::open(&dir).unwrap());
+
+        assert!(!ledger.claim(Uuid::now_v7(), 1).unwrap(), "an expired claim is refused");
+        assert!(ledger.claim(fresh, later).unwrap());
+        assert!(!ledger.claim(live, later).unwrap(), "a live entry survives");
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&old.to_string()), "expired entry pruned");
+        assert!(text.contains(&format!("{live} {later}")));
+        assert!(text.contains(&format!("{fresh} {later}")));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unusable_ledger_is_an_error() {
+        let missing = std::env::temp_dir().join(format!("ravn-no-state-{}", Uuid::now_v7()));
+        assert!(ReplayLedger::open(&missing).is_err(), "unwritable state directory");
+        let dir = state_dir();
+        std::fs::write(dir.join(LEDGER_FILE), "garbage\n").unwrap();
+        assert!(ReplayLedger::open(&dir).is_err(), "unparseable ledger must not be discarded");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

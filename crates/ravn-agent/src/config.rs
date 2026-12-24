@@ -2,8 +2,10 @@
 //!
 //! The NixOS module (#35) launches `ravnd --config <toml>`, so we accept that
 //! file and read the fields the daemon needs today; environment variables
-//! override it. A stable agent identity is established at enrollment (#19);
-//! until then it comes from `RAVN_AGENT_ID` or is generated per start.
+//! override it. A stable agent identity is persisted in `<cred_dir>/agent-id`
+//! at enrollment (#19, #178) and reused on restart when `RAVN_AGENT_ID` is
+//! unset; otherwise it comes from `RAVN_AGENT_ID` or is generated on first
+//! start.
 
 use std::path::PathBuf;
 

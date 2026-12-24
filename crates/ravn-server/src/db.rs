@@ -177,6 +177,22 @@ pub async fn recent_events(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Stor
     Ok(rows)
 }
 
+/// A single event, or `None` if unknown.
+pub async fn get_event(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<StoredEvent>> {
+    sqlx::query_as::<_, StoredEvent>(
+        r#"
+        SELECT id, occurred_at, observed_at, received_at, agent_id, host,
+               severity, source, title, category_hints, payload, explanation
+        FROM events
+        WHERE id = $1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .context("fetching event")
+}
+
 /// A registered agent with its derived liveness status and labels.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Agent {
@@ -301,8 +317,12 @@ pub async fn set_agent_token_hash<'e>(
     Ok(())
 }
 
-pub async fn agent_for_token_hash(pool: &PgPool, hash: &[u8]) -> anyhow::Result<Option<String>> {
-    Ok(sqlx::query_scalar("SELECT agent_id::text FROM agents WHERE agent_token_hash = $1")
+/// The `(agent_id, host)` an agent credential belongs to.
+pub async fn agent_for_token_hash(
+    pool: &PgPool,
+    hash: &[u8],
+) -> anyhow::Result<Option<(String, String)>> {
+    Ok(sqlx::query_as("SELECT agent_id::text, host FROM agents WHERE agent_token_hash = $1")
         .bind(hash)
         .fetch_optional(pool)
         .await?)

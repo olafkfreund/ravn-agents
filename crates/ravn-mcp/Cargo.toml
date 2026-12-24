@@ -17,8 +17,9 @@ ravn-core.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "io-util", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
-serde.workspace = true
 serde_json.workspace = true
+# Official MCP SDK: protocol versions, lifecycle and stdio transport (#182).
+rmcp = { version = "=3.17.0", default-features = false, features = ["server", "transport-io"] }
 anyhow.workspace = true
 # HTTP client to the control plane. rustls so we don't pull OpenSSL for an
 # external-facing binary that talks TLS to the API.

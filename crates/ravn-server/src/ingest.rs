@@ -2,6 +2,8 @@
 
 use futures_util::StreamExt;
 use ravn_core::{Heartbeat, Message};
+use serde::de::DeserializeOwned;
+use uuid::Uuid;
 
 use crate::db;
 use crate::state::AppState;
@@ -10,6 +12,22 @@ use crate::state::AppState;
 pub const SUBJECT: &str = "ravn.messages.*";
 /// Subject the agents publish heartbeats to (`ravn.heartbeat.<agent_id>`).
 pub const HEARTBEAT_SUBJECT: &str = "ravn.heartbeat.*";
+
+/// Parse a NATS payload and bind it to its sender (#178): the last subject
+/// token must be the payload's own `agent_id`.
+fn decode<T: DeserializeOwned>(
+    subject: &str,
+    payload: &[u8],
+    agent_id_of: impl Fn(&T) -> Uuid,
+) -> anyhow::Result<T> {
+    let value: T = serde_json::from_slice(payload)?;
+    let token = subject.rsplit('.').next().unwrap_or_default();
+    anyhow::ensure!(
+        Uuid::parse_str(token).ok() == Some(agent_id_of(&value)),
+        "subject does not carry the payload's agent_id"
+    );
+    Ok(value)
+}
 
 /// Run the ingestion loop until the subscription ends (e.g. on shutdown).
 pub async fn run(state: AppState) {
@@ -29,12 +47,14 @@ pub async fn run(state: AppState) {
     tracing::info!(subject = SUBJECT, "ingestion subscribed");
 
     while let Some(nats_msg) = sub.next().await {
-        match serde_json::from_slice::<Message>(&nats_msg.payload) {
-            Ok(message) => persist_message(&state, &message).await,
+        match decode::<Message>(&nats_msg.subject, &nats_msg.payload, |m| m.event.agent_id.0) {
+            Ok(message) => {
+                persist_message(&state, &message).await;
+            }
             Err(error) => {
-                // A malformed payload is dropped, not retried — it will never parse.
+                // A malformed or misaddressed payload is dropped, not retried.
                 state.metrics.ingest_errors.inc();
-                tracing::warn!(%error, subject = %nats_msg.subject, "dropping malformed message");
+                tracing::warn!(%error, subject = %nats_msg.subject, "dropping message");
             }
         }
     }
@@ -44,12 +64,13 @@ pub async fn run(state: AppState) {
 
 /// Persist a validated [`Message`]: insert it, refresh the agent registry,
 /// count it, and fan it out to live WebSocket subscribers. Shared by the NATS
-/// loop and the authenticated HTTP ingest endpoint (#57).
-pub async fn persist_message(state: &AppState, message: &Message) {
+/// loop and the authenticated HTTP endpoints (#57, #178). `false` when the
+/// event was not stored.
+pub async fn persist_message(state: &AppState, message: &Message) -> bool {
     if let Err(error) = db::insert_message(&state.pool, message).await {
         tracing::error!(%error, event_id = %message.event.id, "failed to persist message");
         state.metrics.ingest_errors.inc();
-        return;
+        return false;
     }
     if let Err(error) =
         db::touch_agent(&state.pool, message.event.agent_id.0, &message.event.host).await
@@ -71,6 +92,7 @@ pub async fn persist_message(state: &AppState, message: &Message) {
     // Remediation Prepare (#115): best-effort — match a template and record a
     // proposal. Never blocks or fails ingestion.
     crate::remediation::prepare(state, message);
+    true
 }
 
 /// Spawn an async explanation for a bare K8s event when inference is
@@ -138,14 +160,77 @@ pub async fn run_heartbeats(state: AppState) {
     tracing::info!(subject = HEARTBEAT_SUBJECT, "heartbeat ingestion subscribed");
 
     while let Some(nats_msg) = sub.next().await {
-        match serde_json::from_slice::<Heartbeat>(&nats_msg.payload) {
+        match decode::<Heartbeat>(&nats_msg.subject, &nats_msg.payload, |h| h.agent_id.0) {
             Ok(hb) => {
                 state.metrics.heartbeats.inc();
                 if let Err(error) = db::record_heartbeat(&state.pool, &hb).await {
                     tracing::warn!(%error, "failed to record heartbeat");
                 }
             }
-            Err(error) => tracing::debug!(%error, "dropping malformed heartbeat"),
+            Err(error) => {
+                state.metrics.ingest_errors.inc();
+                tracing::warn!(%error, subject = %nats_msg.subject, "dropping heartbeat");
+            }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn message(agent_id: Uuid, host: &str) -> Message {
+        let now = chrono::Utc::now();
+        Message {
+            event: ravn_core::Event {
+                id: Uuid::now_v7(),
+                occurred_at: now,
+                observed_at: now,
+                agent_id: ravn_core::AgentId(agent_id),
+                host: host.into(),
+                severity: ravn_core::Severity::Error,
+                title: "nginx.service failed".into(),
+                category_hints: vec![],
+                payload: ravn_core::Payload::FailedUnit(ravn_core::FailedUnitPayload {
+                    unit: "nginx.service".into(),
+                    result: "exit-code".into(),
+                    ..Default::default()
+                }),
+            },
+            explanation: None,
+        }
+    }
+
+    pub(crate) fn heartbeat(agent_id: Uuid, host: &str) -> Heartbeat {
+        Heartbeat {
+            agent_id: ravn_core::AgentId(agent_id),
+            host: host.into(),
+            sent_at: chrono::Utc::now(),
+            uptime_secs: 1,
+            last_detection: None,
+            inference_enabled: false,
+            events_published: 0,
+        }
+    }
+
+    fn check<T: DeserializeOwned>(prefix: &str, id: Uuid, payload: &[u8], id_of: fn(&T) -> Uuid) {
+        let decoded = |suffix: &str| decode(&format!("{prefix}.{suffix}"), payload, id_of);
+        assert_eq!(id_of(&decoded(&id.to_string()).unwrap()), id);
+        assert!(decoded(&Uuid::now_v7().to_string()).is_err(), "another agent's subject");
+        assert!(decoded("not-a-uuid").is_err());
+    }
+
+    #[test]
+    fn nats_subject_binds_messages() {
+        let id = Uuid::now_v7();
+        let payload = serde_json::to_vec(&message(id, "h")).unwrap();
+        check::<Message>("ravn.messages", id, &payload, |m| m.event.agent_id.0);
+    }
+
+    #[test]
+    fn nats_subject_binds_heartbeats() {
+        let id = Uuid::now_v7();
+        let payload = serde_json::to_vec(&heartbeat(id, "h")).unwrap();
+        check::<Heartbeat>("ravn.heartbeat", id, &payload, |h| h.agent_id.0);
     }
 }

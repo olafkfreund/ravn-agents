@@ -44,6 +44,10 @@ git clone https://github.com/olafkfreund/ravn-agents && cd ravn-agents
 export RAVN_ADMIN_TOKEN="$(openssl rand -hex 32)"
 echo "admin token: $RAVN_ADMIN_TOKEN"
 
+# NATS requires a password in the quickstart compose file (#178). Keep this
+# value too: every later `docker compose` command needs it.
+export NATS_PASSWORD="$(openssl rand -hex 32)"
+
 # Enrollment secrets: an internal CA that signs agent certificates, and the
 # bootstrap token agents present once to enroll. Enrolled agents get their own
 # API token; they never need the admin token.
@@ -71,16 +75,11 @@ The stack exposes:
 |------|---------|
 | `18090` | ravn-server REST API (agents + portal API) |
 | `18088` | Ravn portal UI |
-| `4222` | NATS (agents publish events here) |
-| `18222` | NATS monitoring (optional) |
 
-> **NATS has no authentication in this compose file.** Anyone who can reach
-> port 4222 can publish events. Allow it only from your agent hosts (firewall),
-> or bind it to a private interface.
->
 > **Tip:** in production, put nginx/Caddy with TLS in front of port 18090 and
-> block direct access. The `RAVN_BIND` variable in the compose file controls
-> what address ravn-server listens on.
+> block direct access. Over plain `http://`, agent tokens are readable on the
+> network. The `RAVN_BIND` variable in the compose file controls what address
+> ravn-server listens on.
 
 ---
 
@@ -126,12 +125,13 @@ ldd /usr/local/bin/ravn-actuator
 sudo mkdir -p /etc/ravn
 
 # Replace CONTROL_PLANE_IP with the IP or hostname of your control-plane host.
+# The HTTP transport does not follow redirects and only 202 counts as stored,
+# so use the final URL (for example https:// when behind a TLS proxy).
 CONTROL_PLANE="http://CONTROL_PLANE_IP:18090"
-NATS_URL="nats://CONTROL_PLANE_IP:4222"
 
 sudo tee /etc/ravn/ravn-agent.toml >/dev/null <<EOF
 [server]
-url = "${NATS_URL}"
+url = "${CONTROL_PLANE}"
 
 [log]
 level = "info"
@@ -207,12 +207,14 @@ sudo curl -fsSL \
       -C /etc/systemd/system \
       dist/systemd/ravn-actuator.service
 
-# Tell the actuator the signing key (printed during enrollment)
-# Replace the placeholder with the real key from your control-plane logs.
+# Tell the actuator the signing key (printed during enrollment) and the host's
+# stable agent UUID (shared with ravnd).
+# Replace the placeholders with your values.
 sudo mkdir -p /etc/ravn
 sudo tee /etc/ravn/actuator.env >/dev/null <<'EOF'
 RAVN_ACTUATOR_SOCKET=/run/ravn/actuator.sock
 RAVN_COMMAND_PUBKEY=REPLACE_WITH_BASE64_ED25519_PUBKEY
+RAVN_AGENT_ID=REPLACE_WITH_A_STABLE_UUID
 EOF
 sudo chmod 600 /etc/ravn/actuator.env
 
@@ -233,6 +235,7 @@ sudo tee /etc/systemd/system/ravnd.service.d/remediation.conf >/dev/null <<'EOF'
 Environment=RAVN_REMEDIATION=1
 Environment=RAVN_ACTUATOR_SOCKET=/run/ravn/actuator.sock
 Environment=RAVN_COMMAND_POLL_SECS=10
+Environment=RAVN_AGENT_ID=REPLACE_WITH_A_STABLE_UUID
 SupplementaryGroups=systemd-journal ravn
 EOF
 
@@ -308,7 +311,7 @@ sudo systemctl daemon-reload
 | Symptom | Check |
 |---------|-------|
 | `ravnd` fails to start | `journalctl -u ravnd -n 50` — config parse errors appear here |
-| Agent not visible in portal | Verify `NATS_URL` in the config; check firewall rules for port 4222 |
+| Agent not visible in portal | Verify `server.url` is the final URL (no redirects) and port 18090 is reachable; check `journalctl -u ravnd` for enrollment or HTTP errors |
 | `ProtectSystem=strict` blocks a write | Add a `ReadWritePaths=` drop-in for the specific path |
 | Actuator not healing | Confirm `RAVN_COMMAND_PUBKEY` matches the key on the control plane; check `journalctl -u ravn-actuator` |
 | `DynamicUser` not supported | Your systemd is older than 232; see the comment in `ravnd.service` |

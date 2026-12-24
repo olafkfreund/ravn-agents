@@ -1,5 +1,6 @@
 //! Shared application state handed to HTTP handlers and the ingestion task.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use sqlx::PgPool;
@@ -24,12 +25,13 @@ pub struct OidcPublic {
     pub scopes: String,
 }
 
-pub type AgentLookup = fn(&PgPool, [u8; 32]) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<uuid::Uuid>>>;
+/// Resolves an agent token hash to the agent's id and registered host.
+pub type AgentLookup = fn(&PgPool, [u8; 32]) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<(uuid::Uuid, String)>>>;
 
-pub fn lookup_agent(pool: &PgPool, hash: [u8; 32]) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<uuid::Uuid>>> {
+pub fn lookup_agent(pool: &PgPool, hash: [u8; 32]) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<(uuid::Uuid, String)>>> {
     Box::pin(async move {
         crate::db::agent_for_token_hash(pool, &hash).await?
-            .map(|id| id.parse().map_err(Into::into)).transpose()
+            .map(|(id, host)| Ok((id.parse()?, host))).transpose()
     })
 }
 
@@ -59,6 +61,8 @@ pub struct AppState {
     pub ingest_auth: Option<Arc<IngestAuth>>,
     /// Kubernetes TokenReview fallback for ingest auth (#102).
     pub ingest_token_review: Option<Arc<TokenReviewValidator>>,
+    /// Hosts each ingest ServiceAccount may report for (#178).
+    pub ingest_allow: Arc<crate::config::IngestAllow>,
     /// Shared inference client for async K8s-event explanations (#58). `None`
     /// disables explanation generation.
     pub inference: Option<Arc<InferenceClient>>,
@@ -86,11 +90,17 @@ pub struct AppState {
     pub policy: Arc<PolicyEngine>,
     /// How long (seconds) signed commands stay valid (#114/#115).
     pub command_ttl_secs: i64,
-    /// Token bucket rate-limiter for HTTP ingest.
-    pub ingest_rate_limiter: Arc<std::sync::Mutex<TokenBucket>>,
+    /// Per-sender rate limiter for HTTP publishing, consumed after
+    /// authentication (#178).
+    pub ingest_rate_limiter: Arc<std::sync::Mutex<RateLimiter>>,
+    /// One global bucket in front of TokenReview, a network call that an
+    /// anonymous caller can trigger.
+    pub token_review_limiter: Arc<std::sync::Mutex<TokenBucket>>,
     /// Serialises reads and atomic writes of `settings.json` so concurrent
     /// saves cannot overwrite a secret with a stale copy (#169).
     pub settings_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Failed-auth lookup throttle and denied-request warning cap (#181, #174).
+    pub auth_throttle: Arc<std::sync::Mutex<crate::auth::AuthThrottle>>,
 }
 
 impl AppState {
@@ -100,6 +110,27 @@ impl AppState {
         let now = self.policy.control();
         self.metrics.kill_switch_active.set(i64::from(!now.auto_remediation));
         self.metrics.fleet_frozen.set(i64::from(now.freeze));
+    }
+}
+
+/// One token bucket per authenticated sender. Keys are allowlisted
+/// ServiceAccounts and enrolled agent ids, so the map stays small.
+pub struct RateLimiter {
+    capacity: f64,
+    refill_rate: f64,
+    buckets: HashMap<String, TokenBucket>,
+}
+
+impl RateLimiter {
+    pub fn new(capacity: f64, refill_rate: f64) -> Self {
+        Self { capacity, refill_rate, buckets: HashMap::new() }
+    }
+
+    pub fn consume(&mut self, key: &str) -> bool {
+        self.buckets
+            .entry(key.to_owned())
+            .or_insert_with(|| TokenBucket::new(self.capacity, self.refill_rate))
+            .consume(1.0)
     }
 }
 

@@ -32,13 +32,17 @@ services:
   nats:
     image: nats:2-alpine
     restart: unless-stopped
-    command: ["--jetstream", "--http_port", "8222"]
-    ports:
-      # Agents publish events here. No NATS auth in this file: firewall it to
-      # your agent hosts.
-      - "4222:4222"
-      # NATS monitoring port — remove if you don't need it.
-      - "18222:8222"
+    # The password goes through a config file written inside the container, so it
+    # is not on nats-server's command line. Quoted: it must not contain " or \.
+    command:
+      - "sh"
+      - "-c"
+      - >-
+        umask 077 &&
+        printf 'authorization { user: ravn, password: "%s" }\n' "$$NATS_PASSWORD" > /tmp/auth.conf &&
+        exec nats-server --jetstream --http_port 8222 --config /tmp/auth.conf
+    environment:
+      NATS_PASSWORD: ${NATS_PASSWORD:?set NATS_PASSWORD}
 
   ravn-server:
     # Use the official release image if published; otherwise build locally.
@@ -53,6 +57,8 @@ services:
       RAVN_ADMIN_TOKEN: ${RAVN_ADMIN_TOKEN:?set RAVN_ADMIN_TOKEN}
       DATABASE_URL: "postgres://ravn:ravn@postgres:5432/ravn"
       NATS_URL: "nats://nats:4222"
+      NATS_USER: ravn
+      NATS_PASSWORD: ${NATS_PASSWORD:?set NATS_PASSWORD}
       RUST_LOG: "info"
       # --- Enrollment: agents exchange the bootstrap token for a certificate
       # and their own API token (#169). Generate ./secrets/ before first boot;

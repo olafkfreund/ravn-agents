@@ -157,6 +157,7 @@ fn verify_signature(key: &VerifyingKey, env: &CommandEnvelope) -> Result<(), Ver
 pub struct Keyring {
     keys: BTreeMap<String, VerifyingKey>,
     default_kid: Option<String>,
+    issued_at: i64,
 }
 
 impl Keyring {
@@ -172,7 +173,7 @@ impl Keyring {
         let kid = key_id(&key);
         let mut keys = BTreeMap::new();
         keys.insert(kid.clone(), key);
-        Self { keys, default_kid: Some(kid) }
+        Self { keys, default_kid: Some(kid), issued_at: 0 }
     }
 
     /// Add (or replace) a trusted key, returning its `kid`. Does not change which
@@ -225,6 +226,12 @@ impl Keyring {
         self.keys.keys().cloned().collect()
     }
 
+    /// Monotonic timestamp (unix seconds) from the signed keyring document,
+    /// or `0` for unsigned / locally constructed rings.
+    pub fn issued_at(&self) -> i64 {
+        self.issued_at
+    }
+
     /// Serialize to the wire/disk JSON document the control plane publishes and
     /// agents pin: `{ "active_kid": "...", "keys": { kid: pubkey_b64, ... } }`.
     pub fn to_json(&self) -> String {
@@ -237,26 +244,109 @@ impl Keyring {
         serde_json::to_string(&doc).expect("keyring document always serializes")
     }
 
-    /// Parse a keyring from its JSON document. Rejects malformed keys
-    /// (fail closed) and an `active_kid` that is not among the keys.
+    /// Parse a keyring from its JSON document. Rejects malformed keys, a `kid`
+    /// that does not match `key_id(key)`, and an `active_kid` that is not among
+    /// the keys (fail closed). Missing `issued_at` defaults to `0`.
     pub fn from_json(s: &str) -> Result<Self, KeyError> {
-        #[derive(serde::Deserialize)]
-        struct Doc {
-            active_kid: Option<String>,
-            keys: BTreeMap<String, String>,
-        }
-        let doc: Doc = serde_json::from_str(s).map_err(|_| KeyError::BadEncoding)?;
-        let mut keys = BTreeMap::new();
-        for (kid, b64) in doc.keys {
-            keys.insert(kid, verifying_key_from_b64(&b64)?);
-        }
-        let default_kid = match doc.active_kid {
-            Some(k) if keys.contains_key(&k) => Some(k),
-            Some(_) => return Err(KeyError::BadKey),
-            None => None,
-        };
-        Ok(Self { keys, default_kid })
+        parse_keyring_doc(s).map(|(ring, _)| ring)
     }
+
+    /// Serialize to a signed keyring document:
+    /// `{ "active_kid": ..., "keys": { kid: pubkey_b64, ... }, "issued_at": ..., "sig": "..." }`.
+    ///
+    /// Signs `b"ravn-keyring-v1\n"` followed by the canonical JSON serialization
+    /// of `{ active_kid, keys, issued_at }` using `key`.
+    pub fn to_signed_json(&self, key: &SigningKey, issued_at: i64) -> String {
+        #[derive(serde::Serialize)]
+        struct SignedDoc<'a> {
+            active_kid: Option<&'a str>,
+            keys: BTreeMap<&'a str, String>,
+            issued_at: i64,
+            sig: String,
+        }
+        let payload = keyring_signing_payload(self, issued_at);
+        let sig = key.sign(&payload);
+        let doc = SignedDoc {
+            active_kid: self.default_kid.as_deref(),
+            keys: self
+                .keys
+                .iter()
+                .map(|(k, v)| (k.as_str(), verifying_key_to_b64(v)))
+                .collect(),
+            issued_at,
+            sig: B64.encode(sig.to_bytes()),
+        };
+        serde_json::to_string(&doc).expect("signed keyring document always serializes")
+    }
+
+    /// Verify a signed keyring update against this pinned keyring.
+    ///
+    /// Accepts the update only if the document parses cleanly, carries a valid
+    /// Ed25519 signature over the canonical payload under at least one **pinned**
+    /// key in `self`, and has `issued_at >= self.issued_at`.
+    pub fn verify_update(&self, json: &str) -> Result<Keyring, VerifyError> {
+        let (next, sig_b64) = parse_keyring_doc(json).map_err(|_| VerifyError::BadEncoding)?;
+        let sig_b64 = sig_b64.ok_or(VerifyError::MissingSignature)?;
+        let sig_bytes = B64.decode(sig_b64.trim()).map_err(|_| VerifyError::BadEncoding)?;
+        let sig_arr: [u8; 64] =
+            sig_bytes.as_slice().try_into().map_err(|_| VerifyError::BadEncoding)?;
+        let signature = Signature::from_bytes(&sig_arr);
+
+        let payload = keyring_signing_payload(&next, next.issued_at);
+        if !self.keys.values().any(|k| k.verify(&payload, &signature).is_ok()) {
+            return Err(VerifyError::BadSignature);
+        }
+        if next.issued_at < self.issued_at {
+            return Err(VerifyError::Stale);
+        }
+        Ok(next)
+    }
+}
+
+const KEYRING_SIG_DOMAIN: &[u8] = b"ravn-keyring-v1\n";
+
+fn keyring_signing_payload(ring: &Keyring, issued_at: i64) -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct Payload<'a> {
+        active_kid: Option<&'a str>,
+        keys: BTreeMap<&'a str, String>,
+        issued_at: i64,
+    }
+    let payload = Payload {
+        active_kid: ring.default_kid.as_deref(),
+        keys: ring.keys.iter().map(|(k, v)| (k.as_str(), verifying_key_to_b64(v))).collect(),
+        issued_at,
+    };
+    let mut out = Vec::from(KEYRING_SIG_DOMAIN);
+    serde_json::to_writer(&mut out, &payload).expect("keyring signing payload always serializes");
+    out
+}
+
+fn parse_keyring_doc(s: &str) -> Result<(Keyring, Option<String>), KeyError> {
+    #[derive(serde::Deserialize)]
+    struct Doc {
+        active_kid: Option<String>,
+        keys: BTreeMap<String, String>,
+        #[serde(default)]
+        issued_at: i64,
+        #[serde(default)]
+        sig: Option<String>,
+    }
+    let doc: Doc = serde_json::from_str(s).map_err(|_| KeyError::BadEncoding)?;
+    let mut keys = BTreeMap::new();
+    for (kid, b64) in doc.keys {
+        let key = verifying_key_from_b64(&b64)?;
+        if kid != key_id(&key) {
+            return Err(KeyError::BadKey);
+        }
+        keys.insert(kid, key);
+    }
+    let default_kid = match doc.active_kid {
+        Some(k) if keys.contains_key(&k) => Some(k),
+        Some(_) => return Err(KeyError::BadKey),
+        None => None,
+    };
+    Ok((Keyring { keys, default_kid, issued_at: doc.issued_at }, doc.sig))
 }
 
 /// Failure decoding or constructing a key.
@@ -295,6 +385,8 @@ pub enum VerifyError {
     /// id, or a key that was retired (#150). Treated like a bad signature: the
     /// command never executes.
     UnknownKey,
+    /// The keyring update's `issued_at` is older than the currently pinned keyring.
+    Stale,
 }
 
 impl std::fmt::Display for VerifyError {
@@ -305,6 +397,7 @@ impl std::fmt::Display for VerifyError {
             VerifyError::BadSignature => write!(f, "command signature does not verify"),
             VerifyError::Expired => write!(f, "command envelope has expired"),
             VerifyError::UnknownKey => write!(f, "command signed by an untrusted or retired key"),
+            VerifyError::Stale => write!(f, "keyring update is older than the pinned keyring"),
         }
     }
 }
@@ -551,5 +644,158 @@ mod tests {
             verify_envelope_with(&ring, &env, Utc::now()).unwrap_err(),
             VerifyError::Expired
         );
+    }
+
+    #[test]
+    fn signed_keyring_round_trips() {
+        let old = generate_signing_key();
+        let new = generate_signing_key();
+        let pinned = Keyring::single(old.verifying_key());
+
+        let mut next = Keyring::single(old.verifying_key());
+        let new_kid = next.insert(new.verifying_key());
+        assert!(next.set_default(&new_kid));
+
+        let json = next.to_signed_json(&old, 1_700_000_100);
+        let updated = pinned.verify_update(&json).unwrap();
+        assert_eq!(updated.issued_at(), 1_700_000_100);
+        assert_eq!(updated.default_kid(), Some(new_kid.as_str()));
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated.get(&new_kid), Some(&new.verifying_key()));
+        assert_eq!(updated.get(&key_id(&old.verifying_key())), Some(&old.verifying_key()));
+
+        // Same issued_at is accepted (>= pinned).
+        let same_ts = updated.verify_update(&json).unwrap();
+        assert_eq!(same_ts.issued_at(), 1_700_000_100);
+
+        // Next update signed by the newly trusted key also verifies.
+        let retired = Keyring::single(new.verifying_key());
+        let retired_json = retired.to_signed_json(&new, 1_700_000_200);
+        let final_ring = updated.verify_update(&retired_json).unwrap();
+        assert_eq!(final_ring.issued_at(), 1_700_000_200);
+        assert_eq!(final_ring.kids(), vec![new_kid]);
+    }
+
+    #[test]
+    fn verify_update_rejects_unsigned_document() {
+        let key = generate_signing_key();
+        let pinned = Keyring::single(key.verifying_key());
+        let unsigned = pinned.to_json();
+        assert_eq!(
+            pinned.verify_update(&unsigned).unwrap_err(),
+            VerifyError::MissingSignature
+        );
+    }
+
+    #[test]
+    fn verify_update_rejects_foreign_signed_document() {
+        let trusted = generate_signing_key();
+        let attacker = generate_signing_key();
+        let pinned = Keyring::single(trusted.verifying_key());
+
+        let evil = Keyring::single(attacker.verifying_key());
+        let json = evil.to_signed_json(&attacker, 1_700_000_100);
+        assert_eq!(
+            pinned.verify_update(&json).unwrap_err(),
+            VerifyError::BadSignature
+        );
+    }
+
+    #[test]
+    fn verify_update_rejects_tampered_document() {
+        let trusted = generate_signing_key();
+        let attacker = generate_signing_key();
+        let pinned = Keyring::single(trusted.verifying_key());
+
+        let json = pinned.to_signed_json(&trusted, 1_700_000_100);
+
+        // Tamper issued_at.
+        let mut doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+        doc["issued_at"] = serde_json::json!(1_700_000_999);
+        assert_eq!(
+            pinned.verify_update(&doc.to_string()).unwrap_err(),
+            VerifyError::BadSignature
+        );
+
+        // Inject an untrusted key.
+        let mut doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+        doc["keys"][key_id(&attacker.verifying_key())] =
+            serde_json::json!(verifying_key_to_b64(&attacker.verifying_key()));
+        assert_eq!(
+            pinned.verify_update(&doc.to_string()).unwrap_err(),
+            VerifyError::BadSignature
+        );
+    }
+
+    #[test]
+    fn verify_update_rejects_older_issued_at() {
+        let key = generate_signing_key();
+        let base = Keyring::single(key.verifying_key());
+
+        let newer_json = base.to_signed_json(&key, 200);
+        let pinned = base.verify_update(&newer_json).unwrap();
+        assert_eq!(pinned.issued_at(), 200);
+
+        let older_json = base.to_signed_json(&key, 199);
+        assert_eq!(pinned.verify_update(&older_json).unwrap_err(), VerifyError::Stale);
+    }
+
+    #[test]
+    fn verify_update_rejects_unparseable_document() {
+        let key = generate_signing_key();
+        let pinned = Keyring::single(key.verifying_key());
+
+        assert_eq!(
+            pinned.verify_update("not json").unwrap_err(),
+            VerifyError::BadEncoding
+        );
+
+        let json = pinned.to_signed_json(&key, 100);
+        let mut doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+        doc["sig"] = serde_json::json!("not-valid-base64!!!");
+        assert_eq!(
+            pinned.verify_update(&doc.to_string()).unwrap_err(),
+            VerifyError::BadEncoding
+        );
+    }
+
+    #[test]
+    fn keyring_from_json_rejects_mismatched_kid() {
+        let key = generate_signing_key();
+        let other = generate_signing_key();
+        let wrong_kid = key_id(&other.verifying_key());
+        let json = serde_json::json!({
+            "active_kid": wrong_kid,
+            "keys": {
+                wrong_kid: verifying_key_to_b64(&key.verifying_key()),
+            }
+        })
+        .to_string();
+
+        assert_eq!(Keyring::from_json(&json).unwrap_err(), KeyError::BadKey);
+
+        let pinned = Keyring::single(key.verifying_key());
+        assert_eq!(
+            pinned.verify_update(&json).unwrap_err(),
+            VerifyError::BadEncoding
+        );
+    }
+
+    #[test]
+    fn keyring_from_json_parses_legacy_document_without_issued_at() {
+        let key = generate_signing_key();
+        let kid = key_id(&key.verifying_key());
+        let legacy = serde_json::json!({
+            "active_kid": &kid,
+            "keys": {
+                kid.clone(): verifying_key_to_b64(&key.verifying_key()),
+            }
+        })
+        .to_string();
+
+        let ring = Keyring::from_json(&legacy).unwrap();
+        assert_eq!(ring.issued_at(), 0);
+        assert_eq!(ring.default_kid(), Some(kid.as_str()));
+        assert_eq!(ring.get(&kid), Some(&key.verifying_key()));
     }
 }

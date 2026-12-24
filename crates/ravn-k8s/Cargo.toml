@@ -21,8 +21,8 @@ path = "src/bin/ravn-controller.rs"
 name = "ravn-node-agent"
 path = "src/bin/ravn-node-agent.rs"
 
-# In-cluster K8s executor (#146): pulls CommandEnvelopes, re-verifies Ed25519
-# signatures, and executes typed K8s capabilities (DeletePod, RestartDeployment,
+# In-cluster K8s executor (#146): pulls CommandEnvelopes over HTTP, re-verifies
+# Ed25519 signatures, and executes typed K8s capabilities (DeletePod, RestartDeployment,
 # PodState). Runs as a sidecar or separate Deployment alongside the controller.
 [[bin]]
 name = "ravn-k8s-executor"
@@ -30,8 +30,8 @@ path = "src/bin/ravn-k8s-executor.rs"
 
 [dependencies]
 ravn-core.workspace = true
-# Crypto for Ed25519 signature re-verification inside the executor (#146).
-ravn-crypto = { path = "../ravn-crypto" }
+# The executor's enrollment and command pull loop, shared with ravnd (#179).
+ravn-agent = { path = "../ravn-agent" }
 # Re-use the command-handling logic (precondition/verify/rollback) from the
 # host actuator crate. The host-only executor types (SystemctlExecutor, serve)
 # are unused; only CapabilityExecutor + handle_command are pulled in.

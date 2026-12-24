@@ -348,6 +348,8 @@
                 host = "127.0.0.1";
                 port = 18181;
               };
+              # This host's stable agent UUID (generate once with `uuidgen`).
+              agentId = "REPLACE_WITH_A_STABLE_UUID";
               remediation = {
                 enable = true;
                 # Replace with the actual public key from your control plane.

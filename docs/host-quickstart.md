@@ -207,12 +207,14 @@ sudo curl -fsSL \
       -C /etc/systemd/system \
       dist/systemd/ravn-actuator.service
 
-# Tell the actuator the signing key (printed during enrollment)
-# Replace the placeholder with the real key from your control-plane logs.
+# Tell the actuator the signing key (printed during enrollment) and the host's
+# stable agent UUID (shared with ravnd).
+# Replace the placeholders with your values.
 sudo mkdir -p /etc/ravn
 sudo tee /etc/ravn/actuator.env >/dev/null <<'EOF'
 RAVN_ACTUATOR_SOCKET=/run/ravn/actuator.sock
 RAVN_COMMAND_PUBKEY=REPLACE_WITH_BASE64_ED25519_PUBKEY
+RAVN_AGENT_ID=REPLACE_WITH_A_STABLE_UUID
 EOF
 sudo chmod 600 /etc/ravn/actuator.env
 
@@ -233,6 +235,7 @@ sudo tee /etc/systemd/system/ravnd.service.d/remediation.conf >/dev/null <<'EOF'
 Environment=RAVN_REMEDIATION=1
 Environment=RAVN_ACTUATOR_SOCKET=/run/ravn/actuator.sock
 Environment=RAVN_COMMAND_POLL_SECS=10
+Environment=RAVN_AGENT_ID=REPLACE_WITH_A_STABLE_UUID
 SupplementaryGroups=systemd-journal ravn
 EOF
 

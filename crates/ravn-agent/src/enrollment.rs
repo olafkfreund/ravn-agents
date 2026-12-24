@@ -75,9 +75,12 @@ pub fn resolve_agent_id(cred_dir: &Path, current: Uuid, from_env: bool) -> Uuid 
 pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
     let id = Identity::in_dir(&config.cred_dir);
     let existing_token = id.agent_token();
+    let next_token_path = config.cred_dir.join("agent-token.next");
 
     if id.complete() {
-        if (existing_token.is_some() && id.agent_id() == Some(config.agent_id))
+        if (existing_token.is_some()
+            && id.agent_id() == Some(config.agent_id)
+            && !next_token_path.exists())
             || config.enroll_endpoint.is_none()
             || config.bootstrap_token.is_none()
         {
@@ -86,7 +89,7 @@ pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
         }
         tracing::info!(
             dir = %config.cred_dir.display(),
-            "agent credentials missing token or matching agent-id; re-enrolling"
+            "agent credentials missing token or matching agent-id, or pending recovery; re-enrolling"
         );
     }
 
@@ -95,6 +98,21 @@ pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
     else {
         tracing::info!("enrollment not configured; continuing without an mTLS identity");
         return Ok(None);
+    };
+
+    std::fs::create_dir_all(&config.cred_dir)
+        .with_context(|| format!("creating credential dir {}", config.cred_dir.display()))?;
+    let next_token = match std::fs::read_to_string(&next_token_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        Some(tok) => tok,
+        None => {
+            let tok = ravn_crypto::new_agent_token();
+            write_private(&next_token_path, &tok)?;
+            tok
+        }
     };
 
     let (csr_pem, key_pem) = generate_csr(config.agent_id)?;
@@ -110,7 +128,7 @@ pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .context("building enrollment HTTP client")?;
-    let mut req = http.post(&url).json(&request);
+    let mut req = http.post(&url).json(&request).header("X-Ravn-Next-Agent-Token", &next_token);
     if let Some(ref current_token) = existing_token {
         req = req.header("X-Ravn-Agent-Token", current_token);
     }
@@ -122,8 +140,6 @@ pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
     }
     let enrolled: EnrollResponse = resp.json().await.context("decoding enrollment response")?;
 
-    std::fs::create_dir_all(&config.cred_dir)
-        .with_context(|| format!("creating credential dir {}", config.cred_dir.display()))?;
     write_private(&id.key_path, &key_pem)?;
     std::fs::write(&id.cert_path, &enrolled.certificate_pem)
         .with_context(|| format!("writing {}", id.cert_path.display()))?;
@@ -139,20 +155,19 @@ pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
     } else {
         false
     };
-    // Pin the control plane's command-signing public key (#114): the agent
-    // rejects any remediation command that does not verify against it. Kept for
-    // backward compatibility / as the rotation fallback.
-    std::fs::write(config.cred_dir.join("command_pubkey.b64"), &enrolled.command_signing_pubkey)
-        .with_context(|| format!("writing command_pubkey.b64 in {}", config.cred_dir.display()))?;
-    // Pin the full command-signing keyring (#150) when the control plane provides
-    // one: the active key plus any previous keys inside a rotation overlap window.
-    // The remediation pull loop refreshes this on each check-in, so a key rotates
-    // with no re-enrollment. An older control plane sends an empty string here —
-    // the agent then relies on the single pinned key above.
-    if !enrolled.command_keyring.is_empty() {
-        std::fs::write(config.cred_dir.join("command_keyring.json"), &enrolled.command_keyring)
-            .with_context(|| format!("writing command_keyring.json in {}", config.cred_dir.display()))?;
+    // Pin the control plane's command-signing public key (#114) and, when it
+    // provides one, the full keyring (#150); an older control plane sends an
+    // empty keyring. Only on first enrollment (#177): an existing pin changes
+    // solely through a signed keyring update, never by re-enrolling.
+    if crate::remediation::load_pinned_keyring(&config.cred_dir).is_none() {
+        std::fs::write(config.cred_dir.join("command_pubkey.b64"), &enrolled.command_signing_pubkey)
+            .with_context(|| format!("writing command_pubkey.b64 in {}", config.cred_dir.display()))?;
+        if !enrolled.command_keyring.is_empty() {
+            std::fs::write(config.cred_dir.join("command_keyring.json"), &enrolled.command_keyring)
+                .with_context(|| format!("writing command_keyring.json in {}", config.cred_dir.display()))?;
+        }
     }
+    let _ = std::fs::remove_file(&next_token_path);
 
     tracing::info!(
         agent_id = %config.agent_id,
@@ -396,6 +411,7 @@ mod tests {
         assert!(id.complete());
         assert!(!id.token_path.exists(), "old server response must not create agent-token");
         assert_eq!(id.agent_token(), None);
+        assert!(!dir.join("agent-token.next").exists(), "agent-token.next must be removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -595,6 +611,107 @@ mod tests {
         handle.await.unwrap();
         assert_eq!(id.agent_id(), Some(cfg.agent_id));
         assert_eq!(id.agent_token().as_deref(), Some("new-tok"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #177: enrollment is not a way to replace an existing command-key pin.
+    #[tokio::test]
+    async fn reenrollment_keeps_an_existing_pin() {
+        let dir = test_dir("keeps-pin");
+        let key = ravn_crypto::generate_signing_key().verifying_key();
+        let pinned = ravn_crypto::Keyring::single(key).to_json();
+        std::fs::write(dir.join("command_keyring.json"), &pinned).unwrap();
+
+        let mut cfg = test_config(dir.clone(), None, Some("boot-tok".into()));
+        let mut body = enroll_response_json(cfg.agent_id, Some("tok"));
+        let other = ravn_crypto::generate_signing_key().verifying_key();
+        body["command_keyring"] = ravn_crypto::Keyring::single(other).to_json().into();
+        let (endpoint, _seen, handle) = spawn_enroll_server(vec![(200, body)]).await;
+        cfg.enroll_endpoint = Some(endpoint);
+
+        ensure_enrolled(&cfg).await.unwrap().expect("enrolled");
+        handle.await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(dir.join("command_keyring.json")).unwrap(), pinned);
+        assert!(!dir.join("command_pubkey.b64").exists(), "no second pin beside the first");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lost_response_retry_resends_next_token() {
+        let dir = test_dir("lost-response-retry");
+        let next_path = dir.join("agent-token.next");
+        let mut cfg = test_config(dir.clone(), None, Some("boot-tok".into()));
+        let (endpoint, seen, handle) = spawn_enroll_server(vec![
+            (500, serde_json::json!({"error": "lost"})),
+            (200, enroll_response_json(cfg.agent_id, Some("recovered-agent-tok"))),
+        ])
+        .await;
+        cfg.enroll_endpoint = Some(endpoint);
+
+        assert!(ensure_enrolled(&cfg).await.is_err(), "first 500 response must error");
+        assert!(next_path.exists(), "failed enrollment must leave agent-token.next on disk");
+        let mode = std::fs::metadata(&next_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "agent-token.next must be mode 0600");
+
+        let id = ensure_enrolled(&cfg).await.unwrap().expect("enrolled on retry");
+        handle.await.unwrap();
+
+        let headers = seen.lock().await;
+        assert_eq!(headers.len(), 2);
+        let tok1 = headers[0]
+            .get("x-ravn-next-agent-token")
+            .expect("first request must carry x-ravn-next-agent-token");
+        let tok2 = headers[1]
+            .get("x-ravn-next-agent-token")
+            .expect("second request must carry x-ravn-next-agent-token");
+        assert_eq!(tok1.len(), 64);
+        assert!(tok1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(tok1, tok2);
+        assert!(id.token_path.exists(), "agent-token must exist after recovery");
+        assert_eq!(id.agent_token().as_deref(), Some("recovered-agent-tok"));
+        assert!(!next_path.exists(), "agent-token.next must be removed after success");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lost_response_pending_next_reenrolls() {
+        let dir = test_dir("lost-response-pending-next");
+        let existing = Identity::in_dir(&dir);
+        std::fs::write(&existing.key_path, "k").unwrap();
+        std::fs::write(&existing.cert_path, "c").unwrap();
+        std::fs::write(&existing.ca_path, "a").unwrap();
+        write_private(&existing.token_path, "old-agent-tok").unwrap();
+        let pending_next = "0123456789abcdef".repeat(4);
+        let next_path = dir.join("agent-token.next");
+        write_private(&next_path, &pending_next).unwrap();
+
+        let mut cfg = test_config(dir.clone(), None, Some("boot-tok".into()));
+        let (endpoint, seen, handle) = spawn_enroll_server(vec![(
+            200,
+            enroll_response_json(cfg.agent_id, Some(&pending_next)),
+        )])
+        .await;
+        cfg.enroll_endpoint = Some(endpoint);
+        std::fs::write(&existing.agent_id_path, cfg.agent_id.to_string()).unwrap();
+
+        let id = ensure_enrolled(&cfg).await.unwrap().expect("re-enrolled");
+        {
+            let headers = seen.lock().await;
+            assert_eq!(headers.len(), 1, "pending agent-token.next must trigger re-enrollment");
+            assert_eq!(
+                headers[0].get("x-ravn-agent-token").map(String::as_str),
+                Some("old-agent-tok")
+            );
+            assert_eq!(
+                headers[0].get("x-ravn-next-agent-token").map(String::as_str),
+                Some(pending_next.as_str())
+            );
+        }
+        handle.await.unwrap();
+
+        assert_eq!(id.agent_token().as_deref(), Some(pending_next.as_str()));
+        assert!(!next_path.exists(), "agent-token.next must be removed after success");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

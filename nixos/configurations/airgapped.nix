@@ -186,6 +186,9 @@ in
             memoryMax = "2G";
           };
 
+          # This host's stable agent UUID (generate once with `uuidgen`).
+          agentId = "REPLACE_WITH_A_STABLE_UUID";
+
           remediation = {
             enable = true;
             # Public key: exported from the control plane at enrollment time.

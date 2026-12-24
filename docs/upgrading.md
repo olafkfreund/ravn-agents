@@ -56,6 +56,46 @@ error). `ravnd` has no NATS password option.
   the enrolled agent's registered host. If a host agent changes hostname, it
   receives `403` until you remove `<cred_dir>/agent-id` so it can re-enroll.
 
+## Command trust chain ([#177](https://github.com/olafkfreund/ravn-agents/issues/177), [#180](https://github.com/olafkfreund/ravn-agents/issues/180))
+
+### Wire compatibility
+
+| Mix | Behaviour |
+| --- | --- |
+| old agent, new server | Ignores the new fields; works as before. |
+| new agent, old server | Commands verify as before; a changed keyring is refused with a warning. |
+| new actuator, old agent | Works, given `RAVN_AGENT_ID` and a trusted keyring source. |
+
+### Upgrade order
+
+1. On each host, set a stable `RAVN_AGENT_ID` (UUID) on both `ravnd` and
+   `ravn-actuator`, and make sure any `RAVN_COMMAND_KEYRING` file is root-owned
+   (`uid 0`, mode `0644` or `0600`).
+2. Upgrade the control plane.
+3. Upgrade `ravnd` and `ravn-actuator`. A hand-installed
+   `ravn-actuator.service` must be updated too: it needs
+   `StateDirectory=ravn-actuator` and `StateDirectoryMode=0700` for the replay
+   ledger, or the actuator exits at start.
+4. Only then rotate keys, using the pre-publish → cut over → retire procedure in
+   [Key Rotation Runbook](./key-rotation-runbook.md).
+
+A host that previously enrolled under a different, generated id must have
+`agent-token` and `agent.crt` removed so that it enrolls again.
+
+## MCP server modernization ([#182](https://github.com/olafkfreund/ravn-agents/issues/182))
+
+- **Upgrade the control plane before `ravn-mcp`.** A new `ravn-mcp` talking to
+  an older control plane gets `404` from `get_event`.
+- **`--token` removed.** Pass `--token-file PATH` or set `RAVN_MCP_TOKEN`
+  instead. Passing `--token` on the command line exposed the bearer token in
+  the process list and now exits with a usage error.
+- **`approve_remediation` requires `confirm`.** Callers must pass
+  `confirm: {"action": "...", "host": "..."}` matching the pending proposal's
+  action and host.
+- **Wrapped array tool results.** `list_agents`, `list_recent_events`, and
+  `list_remediation_proposals` now return JSON objects (`{"agents": [...]}`,
+  `{"events": [...]}`, `{"proposals": [...]}`) instead of bare arrays.
+
 ## Trust-chain hardening ([#169](https://github.com/olafkfreund/ravn-agents/issues/169))
 
 ### Stop-the-world upgrade: durable commands and audit history
@@ -155,9 +195,10 @@ token. The admin and viewer tokens and portal users get 403 there.
   `RAVN_CA_KEY`, `RAVN_ENROLL_TOKEN_FILE`) and the agent's enrollment
   endpoint and bootstrap token. A server without auth (loopback or
   `RAVN_INSECURE_NO_AUTH=1`) keeps accepting any caller.
-- **Re-enrolling an agent needs its current token.** `/enroll` for an agent
-  ID that already has a token also requires the `X-Ravn-Agent-Token` header;
-  `ravnd` sends it. Each enrollment rotates the token.
+- **Re-enrolling an agent needs its current or pending next token.** `/enroll`
+  for an agent ID that already has a token also requires `X-Ravn-Agent-Token`
+  or the pending `X-Ravn-Next-Agent-Token` header; `ravnd` sends them. Each
+  enrollment rotates the token.
 - **Lost token.** Delete the agent (`DELETE /api/agents/{id}` with the admin
   token). That clears its token; the agent then enrolls again
   with the bootstrap token.
@@ -169,11 +210,15 @@ token. The admin and viewer tokens and portal users get 403 there.
   deletes the agent. Keep the bootstrap token secret, enroll the fleet
   promptly after the upgrade, and rotate the bootstrap token once it has
   enrolled.
-- **A token can be lost in transit.** The server stores the new token before
-  the agent has saved it. If the response is lost, the token file cannot be
-  written, or an agent older than this release enrolls against the new server
-  (it ignores the token), that agent's later re-enrolls get 401. Recover as
-  for a lost token, and upgrade agents before they re-enroll.
+- **Recovery from lost enrollment responses.** New agents keep
+  `agent-token.next` and recover at their next start. Agents locked out before
+  the upgrade, or older binaries, still need `DELETE /api/agents/{id}`.
+- **Bearer auth hardening.** Invalid bearer tokens are limited per source
+  address (429), denied-request warnings are rate-limited, and
+  `?access_token=` is accepted only on `/ws/events`. Behind a reverse proxy,
+  ingress or NAT, every client shares one limit: a single client sending a
+  little over one bad token per second gets agents with valid tokens 429 too,
+  until it stops.
 
 **Upgrade order** for a fleet whose agents use `RAVN_API_TOKEN`:
 

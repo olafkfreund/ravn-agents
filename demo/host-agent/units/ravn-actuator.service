@@ -6,8 +6,13 @@ Before=ravnd.service
 # The pinned command public key (matches the control plane's signing key).
 EnvironmentFile=/etc/ravn/actuator.env
 Environment=RAVN_ACTUATOR_SOCKET=/run/ravn/actuator.sock
+# Must equal RAVN_AGENT_ID in ravnd.service: only commands for this agent run.
+Environment=RAVN_AGENT_ID=01900000-0000-7000-8000-0000000000a1
 RuntimeDirectory=ravn
 RuntimeDirectoryMode=0755
+# Replay ledger: a command runs once, also across restarts.
+StateDirectory=ravn-actuator
+StateDirectoryMode=0700
 ExecStart=/usr/local/bin/ravn-actuator
 Restart=on-failure
 RestartSec=2

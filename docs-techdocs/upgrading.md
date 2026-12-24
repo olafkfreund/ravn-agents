@@ -56,6 +56,46 @@ error). `ravnd` has no NATS password option.
   the enrolled agent's registered host. If a host agent changes hostname, it
   receives `403` until you remove `<cred_dir>/agent-id` so it can re-enroll.
 
+## Command trust chain ([#177](https://github.com/olafkfreund/ravn-agents/issues/177), [#180](https://github.com/olafkfreund/ravn-agents/issues/180))
+
+### Wire compatibility
+
+| Mix | Behaviour |
+| --- | --- |
+| old agent, new server | Ignores the new fields; works as before. |
+| new agent, old server | Commands verify as before; a changed keyring is refused with a warning. |
+| new actuator, old agent | Works, given `RAVN_AGENT_ID` and a trusted keyring source. |
+
+### Upgrade order
+
+1. On each host, set a stable `RAVN_AGENT_ID` (UUID) on both `ravnd` and
+   `ravn-actuator`, and make sure any `RAVN_COMMAND_KEYRING` file is root-owned
+   (`uid 0`, mode `0644` or `0600`).
+2. Upgrade the control plane.
+3. Upgrade `ravnd` and `ravn-actuator`. A hand-installed
+   `ravn-actuator.service` must be updated too: it needs
+   `StateDirectory=ravn-actuator` and `StateDirectoryMode=0700` for the replay
+   ledger, or the actuator exits at start.
+4. Only then rotate keys, using the pre-publish → cut over → retire procedure in
+   [Key Rotation Runbook](./key-rotation-runbook.md).
+
+A host that previously enrolled under a different, generated id must have
+`agent-token` and `agent.crt` removed so that it enrolls again.
+
+## MCP server modernization ([#182](https://github.com/olafkfreund/ravn-agents/issues/182))
+
+- **Upgrade the control plane before `ravn-mcp`.** A new `ravn-mcp` talking to
+  an older control plane gets `404` from `get_event`.
+- **`--token` removed.** Pass `--token-file PATH` or set `RAVN_MCP_TOKEN`
+  instead. Passing `--token` on the command line exposed the bearer token in
+  the process list and now exits with a usage error.
+- **`approve_remediation` requires `confirm`.** Callers must pass
+  `confirm: {"action": "...", "host": "..."}` matching the pending proposal's
+  action and host.
+- **Wrapped array tool results.** `list_agents`, `list_recent_events`, and
+  `list_remediation_proposals` now return JSON objects (`{"agents": [...]}`,
+  `{"events": [...]}`, `{"proposals": [...]}`) instead of bare arrays.
+
 ## Trust-chain hardening ([#169](https://github.com/olafkfreund/ravn-agents/issues/169))
 
 ### Stop-the-world upgrade: durable commands and audit history

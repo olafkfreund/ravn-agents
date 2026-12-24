@@ -13,9 +13,8 @@
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use ravn_core::{ActionResult, ActionStatus, CommandEnvelope};
@@ -103,7 +102,7 @@ impl Ledger {
     }
 }
 
-/// Decide and (if appropriate) execute one command. Pure with respect to the
+/// Decide and (if appropriate) execute one command for `agent_id`. Pure with respect to the
 /// injected `send` function — verification, dedupe, and the at-most-once ledger
 /// write are exercised in tests without a real actuator.
 ///
@@ -111,6 +110,7 @@ impl Ledger {
 /// ledger write failed so we conservatively skip), otherwise the result to POST.
 pub fn process_command<F>(
     env: &CommandEnvelope,
+    agent_id: Uuid,
     ring: &Keyring,
     ledger: &Ledger,
     now: DateTime<Utc>,
@@ -125,6 +125,12 @@ where
     if let Err(e) = verify_envelope_with(ring, env, now) {
         tracing::warn!(command_id = %env.command_id, %e, "rejecting command: signature/expiry");
         return Some(result(env.command_id, ActionStatus::Rejected, e.to_string()));
+    }
+    // A validly signed command for another host must not run here (#180).
+    if env.agent_id.0 != agent_id {
+        tracing::warn!(command_id = %env.command_id, "rejecting command: addressed to another agent");
+        let detail = "command is addressed to another agent".to_string();
+        return Some(result(env.command_id, ActionStatus::Rejected, detail));
     }
     // Record BEFORE dispatch: a crash mid-execution must not re-run the command.
     if let Err(e) = ledger.record(env.command_id) {
@@ -143,11 +149,28 @@ fn result(command_id: Uuid, status: ActionStatus, detail: String) -> ActionResul
     ActionResult { command_id, status, detail: Some(detail), observed_state: None, finished_at: Utc::now() }
 }
 
+/// Time allowed to write a command to the actuator.
+const ACTUATOR_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Read time allowed on top of the command's verify budget: room for a slow
+/// unit restart or a NixOS rollback.
+const ACTUATOR_GRACE_SECS: u64 = 300;
+
 /// Send a verified command to the privileged actuator over its Unix socket and
 /// read back the [`ActionResult`]. Synchronous and short-lived (one local
 /// round-trip); `ravnd` holds no privilege — the actuator does the work.
 pub fn send_to_actuator(socket: &Path, env: &CommandEnvelope) -> anyhow::Result<ActionResult> {
+    let verify = env.verify.as_ref().map_or(0, |v| v.timeout_s);
+    send_with_timeout(socket, env, Duration::from_secs(verify.saturating_add(ACTUATOR_GRACE_SECS)))
+}
+
+fn send_with_timeout(
+    socket: &Path,
+    env: &CommandEnvelope,
+    read_timeout: Duration,
+) -> anyhow::Result<ActionResult> {
     let stream = std::os::unix::net::UnixStream::connect(socket)?;
+    stream.set_write_timeout(Some(ACTUATOR_WRITE_TIMEOUT))?;
+    stream.set_read_timeout(Some(read_timeout))?;
     let mut writer = stream.try_clone()?;
     let mut payload = serde_json::to_vec(env)?;
     payload.push(b'\n');
@@ -297,9 +320,11 @@ impl Bearer {
     }
 
     /// Execute a request built by `build`, attaching [`Self::primary`]. If the
-    /// per-agent token was used and rejected with `401 Unauthorized`, retries
-    /// that call once with `RAVN_API_TOKEN` (when set) and logs a warning
-    /// without logging any token value.
+    /// per-agent token was used and rejected with `401 Unauthorized`, or with
+    /// `429 Too Many Requests` (the server's failed-auth limit, which a stale
+    /// token can hit before it sees a 401), retries that call once with
+    /// `RAVN_API_TOKEN` (when set) and logs a warning without logging any token
+    /// value.
     async fn send<F>(&self, build: F) -> Result<reqwest::Response, reqwest::Error>
     where
         F: Fn() -> reqwest::RequestBuilder,
@@ -310,10 +335,14 @@ impl Bearer {
         }
         let resp = req.send().await?;
 
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && self.agent.is_some() {
+        use reqwest::StatusCode;
+        if matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS)
+            && self.agent.is_some()
+        {
             if let Some(fallback) = self.api.as_deref() {
                 tracing::warn!(
-                    "agent token rejected with 401; retrying request once with fallback RAVN_API_TOKEN"
+                    status = %resp.status(),
+                    "agent token rejected; retrying request once with fallback RAVN_API_TOKEN"
                 );
                 return build().bearer_auth(fallback).send().await;
             }
@@ -387,9 +416,10 @@ pub async fn run(
 }
 
 /// Fetch the current keyring from the authenticated `/command-keys` endpoint and,
-/// if it parses and is non-empty, pin it (atomically) and swap it in. A fetch or
-/// parse failure is non-fatal: the agent keeps its last-pinned keyring, so a
-/// transient control-plane blip never strands a host — it just rotates later.
+/// if it changed and is signed by a key already pinned (#177), pin it
+/// (atomically) and swap it in. A fetch, parse or verification failure is
+/// non-fatal: the agent keeps its last-pinned keyring, so a transient
+/// control-plane blip never strands a host — it just rotates later.
 async fn refresh_keyring(
     http: &reqwest::Client,
     base_url: &str,
@@ -419,20 +449,31 @@ async fn refresh_keyring(
         }
     };
 
-    // Only persist/swap when the trust set actually changed (avoids churn).
-    let changed = {
+    // Only verify/persist/swap when the document changed (avoids churn, and no
+    // warning on every poll of a control plane that does not sign).
+    let update = {
         let current = ring.read().expect("keyring lock poisoned");
-        current.kids() != fetched.kids() || current.default_kid() != fetched.default_kid()
+        let changed = current.kids() != fetched.kids()
+            || current.default_kid() != fetched.default_kid()
+            || fetched.issued_at() > current.issued_at();
+        if !changed {
+            return;
+        }
+        current.verify_update(&json)
     };
-    if !changed {
-        return;
-    }
+    let next = match update {
+        Ok(next) => next,
+        Err(e) => {
+            tracing::warn!(%e, "refusing keyring update; keeping pinned keyring");
+            return;
+        }
+    };
     if let Err(e) = persist_keyring(cred_dir, &json) {
         tracing::warn!(%e, "pinning refreshed keyring to disk failed; using it in-memory only");
     }
-    let kids = fetched.kids();
-    *ring.write().expect("keyring lock poisoned") = fetched;
-    tracing::info!(?kids, "command-signing keyring rotated; new trust set pinned");
+    let kids = next.kids();
+    *ring.write().expect("keyring lock poisoned") = next;
+    tracing::info!(?kids, "command-signing keyring updated; new trust set pinned");
 }
 
 async fn poll_once(
@@ -441,7 +482,7 @@ async fn poll_once(
     agent_id: Uuid,
     bearer: &Bearer,
     ring: &RwLock<Keyring>,
-    ledger: &Ledger,
+    ledger: &Arc<Ledger>,
     socket: &Path,
 ) -> anyhow::Result<()> {
     let base = base_url.trim_end_matches('/');
@@ -449,11 +490,18 @@ async fn poll_once(
     let envelopes: Vec<CommandEnvelope> =
         bearer.send(|| http.get(&url)).await?.error_for_status()?.json().await?;
 
-    for env in &envelopes {
-        let result = {
-            let ring = ring.read().expect("keyring lock poisoned");
-            process_command(env, &ring, ledger, Utc::now(), |e| send_to_actuator(socket, e))
-        };
+    for env in envelopes {
+        // Dispatch blocks on the actuator socket, so it runs off the runtime
+        // threads, on a clone of the ring: no lock is held while it waits.
+        let ring = ring.read().expect("keyring lock poisoned").clone();
+        let ledger = Arc::clone(ledger);
+        let socket = socket.to_path_buf();
+        let result = tokio::task::spawn_blocking(move || {
+            process_command(&env, agent_id, &ring, &ledger, Utc::now(), |e| {
+                send_to_actuator(&socket, e)
+            })
+        })
+        .await?;
         let Some(result) = result else {
             continue;
         };
@@ -682,12 +730,12 @@ mod tests {
             *calls.lock().unwrap() += 1;
             ok_result(e)
         };
-        let r = process_command(&env, &ring_of(&key), &ledger, Utc::now(), send);
+        let r = process_command(&env, env.agent_id.0, &ring_of(&key), &ledger, Utc::now(), send);
         assert_eq!(r.unwrap().status, ActionStatus::Succeeded);
         assert_eq!(*calls.lock().unwrap(), 1);
 
         // Re-processing the same command does nothing (at-most-once).
-        let r2 = process_command(&env, &ring_of(&key), &ledger, Utc::now(), |e| {
+        let r2 = process_command(&env, env.agent_id.0, &ring_of(&key), &ledger, Utc::now(), |e| {
             *calls.lock().unwrap() += 1;
             ok_result(e)
         });
@@ -703,7 +751,7 @@ mod tests {
         let ledger = Ledger::load(temp_path("ledger"));
 
         let mut ran = false;
-        let r = process_command(&env, &ring_of(&key), &ledger, Utc::now(), |e| {
+        let r = process_command(&env, env.agent_id.0, &ring_of(&key), &ledger, Utc::now(), |e| {
             ran = true;
             ok_result(e)
         });
@@ -717,7 +765,7 @@ mod tests {
         let key = generate_signing_key();
         let env = signed(&key);
         let ledger = Ledger::load(temp_path("ledger"));
-        let r = process_command(&env, &ring_of(&key), &ledger, Utc::now(), |_| {
+        let r = process_command(&env, env.agent_id.0, &ring_of(&key), &ledger, Utc::now(), |_| {
             Err(anyhow::anyhow!("connection refused"))
         });
         assert_eq!(r.unwrap().status, ActionStatus::Failed);
@@ -730,12 +778,12 @@ mod tests {
         let key = generate_signing_key();
         let env = signed(&key);
         let sock = temp_path("actuator.sock");
-        let sock_for_server = sock.clone();
         let expected_id = env.command_id;
+        // Bound before the client connects, so there is no start-up race.
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
 
         // In-process "actuator": read one envelope line, reply with a result.
         let server = std::thread::spawn(move || {
-            let listener = std::os::unix::net::UnixListener::bind(&sock_for_server).unwrap();
             let (stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
@@ -748,8 +796,6 @@ mod tests {
             w.flush().unwrap();
         });
 
-        // Give the listener a moment to bind.
-        std::thread::sleep(std::time::Duration::from_millis(50));
         let res = send_to_actuator(&sock, &env).unwrap();
         server.join().unwrap();
 
@@ -771,7 +817,7 @@ mod tests {
             let env = signed(signing);
             let ledger = Ledger::load(temp_path("ledger"));
             let mut ran = false;
-            let r = process_command(&env, &ring, &ledger, Utc::now(), |e| {
+            let r = process_command(&env, env.agent_id.0, &ring, &ledger, Utc::now(), |e| {
                 ran = true;
                 ok_result(e)
             });
@@ -791,7 +837,7 @@ mod tests {
 
         let ledger = Ledger::load(temp_path("ledger"));
         let mut ran = false;
-        let r = process_command(&env, &ring, &ledger, Utc::now(), |e| {
+        let r = process_command(&env, env.agent_id.0, &ring, &ledger, Utc::now(), |e| {
             ran = true;
             ok_result(e)
         });
@@ -942,6 +988,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bearer_429_with_agent_token_retries_with_api_token() {
+        let (base, seen, handle) =
+            spawn_mock_http(vec![(429, "slow down".into()), (200, "ok".into())]).await;
+        let http = reqwest::Client::new();
+        let bearer = Bearer::new(Some("agent-tok".into()), Some("api-tok".into()));
+
+        let resp = bearer.send(|| http.get(format!("{base}/test"))).await.unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(seen.lock().await[1].1.as_deref(), Some("Bearer api-tok"));
+    }
+
+    #[tokio::test]
     async fn bearer_401_retry_stops_after_one_attempt() {
         let (base, seen, handle) =
             spawn_mock_http(vec![(401, "nope".into()), (401, "still nope".into())]).await;
@@ -990,7 +1050,7 @@ mod tests {
         let (base, seen, handle) = spawn_mock_http(vec![
             // 1-2: GET /command-keys (401 -> retry 200)
             (401, "unauthorized".into()),
-            (200, new_ring.to_json()),
+            (200, new_ring.to_signed_json(&initial_key, 1)),
             // 3-4: GET /agents/{id}/commands (401 -> retry 200)
             (401, "unauthorized".into()),
             (200, serde_json::to_string(&vec![env]).unwrap()),
@@ -1004,7 +1064,7 @@ mod tests {
         let bearer = Bearer::new(Some("agent-tok".into()), Some("api-tok".into()));
         let ring = RwLock::new(ring_of(&initial_key));
         let cred_dir = temp_path("remediation-creds");
-        let ledger = Ledger::load(temp_path("remediation-ledger"));
+        let ledger = Arc::new(Ledger::load(temp_path("remediation-ledger")));
         let unused_socket = temp_path("unused.sock");
 
         refresh_keyring(&http, &base, &bearer, &ring, &cred_dir).await;
@@ -1048,7 +1108,7 @@ mod tests {
         let bearer = Bearer::new(None, Some("api-tok".into()));
         let ring = RwLock::new(ring_of(&key));
         let cred_dir = temp_path("fallback-creds");
-        let ledger = Ledger::load(temp_path("fallback-ledger"));
+        let ledger = Arc::new(Ledger::load(temp_path("fallback-ledger")));
         let unused_socket = temp_path("unused.sock");
 
         refresh_keyring(&http, &base, &bearer, &ring, &cred_dir).await;
@@ -1061,5 +1121,146 @@ mod tests {
         assert_eq!(calls[1].1.as_deref(), Some("Bearer api-tok"));
 
         let _ = std::fs::remove_dir_all(&cred_dir);
+    }
+
+    /// Serve `doc` from `/command-keys` once and run one refresh against it.
+    async fn refresh_with(doc: String, ring: &RwLock<Keyring>, cred_dir: &Path) {
+        let (base, _seen, handle) = spawn_mock_http(vec![(200, doc)]).await;
+        refresh_keyring(&reqwest::Client::new(), &base, &Bearer::default(), ring, cred_dir).await;
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_refuses_unsigned_and_foreign_signed_keyrings() {
+        let pinned = generate_signing_key();
+        let attacker = generate_signing_key();
+        let evil = ring_of(&attacker);
+        let cred_dir = temp_path("refuse-creds");
+        persist_keyring(&cred_dir, &ring_of(&pinned).to_json()).unwrap();
+        let before = std::fs::read_to_string(cred_dir.join(KEYRING_FILE)).unwrap();
+        let ring = RwLock::new(ring_of(&pinned));
+
+        for doc in [evil.to_json(), evil.to_signed_json(&attacker, i64::MAX)] {
+            refresh_with(doc, &ring, &cred_dir).await;
+            assert_eq!(ring.read().unwrap().kids(), ring_of(&pinned).kids(), "ring must not change");
+            let after = std::fs::read_to_string(cred_dir.join(KEYRING_FILE)).unwrap();
+            assert_eq!(after, before, "pin on disk must not change");
+        }
+        let _ = std::fs::remove_dir_all(&cred_dir);
+    }
+
+    /// #177: pre-publish, cut over, retire; earlier documents cannot be replayed.
+    #[tokio::test]
+    async fn rotation_walk_and_replay_of_the_overlap_document() {
+        let old = generate_signing_key();
+        let new = generate_signing_key();
+        let mut pre = ring_of(&old);
+        let new_kid = pre.insert(new.verifying_key());
+        let mut cut = pre.clone();
+        assert!(cut.set_default(&new_kid));
+        let pre_doc = pre.to_signed_json(&old, 100);
+        let cut_doc = cut.to_signed_json(&new, 200);
+        let retired_doc = ring_of(&new).to_signed_json(&new, 300);
+
+        let cred_dir = temp_path("walk-creds");
+        let ring = RwLock::new(ring_of(&old));
+        for (doc, keys, at) in [(&pre_doc, 2, 100), (&cut_doc, 2, 200), (&retired_doc, 1, 300)] {
+            refresh_with(doc.clone(), &ring, &cred_dir).await;
+            assert_eq!(ring.read().unwrap().len(), keys);
+            assert_eq!(ring.read().unwrap().issued_at(), at);
+        }
+
+        for doc in [pre_doc, cut_doc] {
+            refresh_with(doc, &ring, &cred_dir).await;
+            assert_eq!(ring.read().unwrap().kids(), vec![new_kid.clone()], "retired key stays out");
+        }
+        assert_eq!(load_pinned_keyring(&cred_dir).unwrap().issued_at(), 300);
+        let _ = std::fs::remove_dir_all(&cred_dir);
+    }
+
+    /// An actuator that answers its first connection after `delay`, or never
+    /// (`reply == false`: holds the stream for `delay`, then hangs up).
+    fn fake_actuator(
+        reply: bool,
+        delay: Duration,
+        ticks: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (PathBuf, Arc<Mutex<Option<usize>>>) {
+        use std::sync::atomic::Ordering;
+        let sock = temp_path("fake-actuator.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        // `Some(ticks seen while the connection was held)` once something connects.
+        let held = Arc::new(Mutex::new(None));
+        let held_bg = held.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let start = ticks.load(Ordering::SeqCst);
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+            std::thread::sleep(delay);
+            *held_bg.lock().unwrap() = Some(ticks.load(Ordering::SeqCst) - start);
+            if reply {
+                let env: CommandEnvelope = serde_json::from_str(line.trim()).unwrap();
+                let mut out = serde_json::to_vec(&ok_result(&env).unwrap()).unwrap();
+                out.push(b'\n');
+                stream.write_all(&out).unwrap();
+            }
+        });
+        (sock, held)
+    }
+
+    /// Run one `poll_once` over `env` for `agent_id` against `socket`.
+    async fn poll_one(key: &SigningKey, env: &CommandEnvelope, agent_id: Uuid, socket: &Path) {
+        let (base, _seen, handle) = spawn_mock_http(vec![
+            (200, serde_json::to_string(&vec![env]).unwrap()),
+            (200, "{}".into()),
+        ])
+        .await;
+        let ledger = Arc::new(Ledger::load(temp_path("poll-ledger")));
+        let ring = RwLock::new(ring_of(key));
+        let http = reqwest::Client::new();
+        poll_once(&http, &base, agent_id, &Bearer::default(), &ring, &ledger, socket).await.unwrap();
+        handle.await.unwrap();
+        let recorded = ledger.contains(env.command_id);
+        assert_eq!(recorded, env.agent_id.0 == agent_id, "only this agent's commands are recorded");
+    }
+
+    #[tokio::test]
+    async fn command_for_another_agent_never_reaches_the_actuator() {
+        let key = generate_signing_key();
+        let env = signed(&key);
+        let (sock, held) = fake_actuator(false, Duration::ZERO, Default::default());
+        poll_one(&key, &env, Uuid::now_v7(), &sock).await;
+        assert!(held.lock().unwrap().is_none(), "actuator must not be contacted");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test] // current-thread runtime: a blocking dispatch would freeze the ticker
+    async fn runtime_keeps_running_during_a_slow_dispatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let key = generate_signing_key();
+        let env = signed(&key);
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let (sock, held) = fake_actuator(true, Duration::from_millis(300), ticks.clone());
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                ticks.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        poll_one(&key, &env, env.agent_id.0, &sock).await;
+        ticker.abort();
+        let during = held.lock().unwrap().expect("actuator was contacted");
+        assert!(during >= 5, "other tasks must run during dispatch, saw {during} ticks");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn silent_actuator_times_out() {
+        let env = signed(&generate_signing_key());
+        let (sock, _held) = fake_actuator(false, Duration::from_secs(3), Default::default());
+        let started = std::time::Instant::now();
+        assert!(send_with_timeout(&sock, &env, Duration::from_millis(100)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2), "read must time out");
+        let _ = std::fs::remove_file(&sock);
     }
 }

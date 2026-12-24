@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 179
 author: olafkfreund
 spec: spec/2026-12-24-179-k8s-command-path.md

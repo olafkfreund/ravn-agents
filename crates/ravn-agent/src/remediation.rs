@@ -320,9 +320,11 @@ impl Bearer {
     }
 
     /// Execute a request built by `build`, attaching [`Self::primary`]. If the
-    /// per-agent token was used and rejected with `401 Unauthorized`, retries
-    /// that call once with `RAVN_API_TOKEN` (when set) and logs a warning
-    /// without logging any token value.
+    /// per-agent token was used and rejected with `401 Unauthorized`, or with
+    /// `429 Too Many Requests` (the server's failed-auth limit, which a stale
+    /// token can hit before it sees a 401), retries that call once with
+    /// `RAVN_API_TOKEN` (when set) and logs a warning without logging any token
+    /// value.
     async fn send<F>(&self, build: F) -> Result<reqwest::Response, reqwest::Error>
     where
         F: Fn() -> reqwest::RequestBuilder,
@@ -333,10 +335,14 @@ impl Bearer {
         }
         let resp = req.send().await?;
 
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && self.agent.is_some() {
+        use reqwest::StatusCode;
+        if matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS)
+            && self.agent.is_some()
+        {
             if let Some(fallback) = self.api.as_deref() {
                 tracing::warn!(
-                    "agent token rejected with 401; retrying request once with fallback RAVN_API_TOKEN"
+                    status = %resp.status(),
+                    "agent token rejected; retrying request once with fallback RAVN_API_TOKEN"
                 );
                 return build().bearer_auth(fallback).send().await;
             }
@@ -772,12 +778,12 @@ mod tests {
         let key = generate_signing_key();
         let env = signed(&key);
         let sock = temp_path("actuator.sock");
-        let sock_for_server = sock.clone();
         let expected_id = env.command_id;
+        // Bound before the client connects, so there is no start-up race.
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
 
         // In-process "actuator": read one envelope line, reply with a result.
         let server = std::thread::spawn(move || {
-            let listener = std::os::unix::net::UnixListener::bind(&sock_for_server).unwrap();
             let (stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
@@ -790,8 +796,6 @@ mod tests {
             w.flush().unwrap();
         });
 
-        // Give the listener a moment to bind.
-        std::thread::sleep(std::time::Duration::from_millis(50));
         let res = send_to_actuator(&sock, &env).unwrap();
         server.join().unwrap();
 
@@ -981,6 +985,20 @@ mod tests {
         assert_eq!(calls.len(), 2, "must retry exactly once");
         assert_eq!(calls[0].1.as_deref(), Some("Bearer agent-tok"));
         assert_eq!(calls[1].1.as_deref(), Some("Bearer api-tok"));
+    }
+
+    #[tokio::test]
+    async fn bearer_429_with_agent_token_retries_with_api_token() {
+        let (base, seen, handle) =
+            spawn_mock_http(vec![(429, "slow down".into()), (200, "ok".into())]).await;
+        let http = reqwest::Client::new();
+        let bearer = Bearer::new(Some("agent-tok".into()), Some("api-tok".into()));
+
+        let resp = bearer.send(|| http.get(format!("{base}/test"))).await.unwrap();
+        handle.await.unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(seen.lock().await[1].1.as_deref(), Some("Bearer api-tok"));
     }
 
     #[tokio::test]

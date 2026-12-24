@@ -260,6 +260,7 @@ async fn main() -> anyhow::Result<()> {
             state::TokenBucket::new(config.rate_limit_capacity, config.rate_limit_refill_rate)
         )),
         settings_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        auth_throttle: Default::default(),
     };
 
     // In force (and on the gauges) before anything is ingested; then follow
@@ -277,7 +278,7 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!(addr = %config.bind, version = VERSION, "ravn-server listening");
 
-    axum::serve(listener, api::router(app_state))
+    axum::serve(listener, api::router(app_state).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("server error")?;

@@ -141,6 +141,9 @@ pub struct EvaluateResult {
     pub decision: PolicyDecision,
     /// Set when the circuit breaker fired on this call.
     pub breaker_tripped: bool,
+    /// Set when the breaker could not track this key (table full or host too
+    /// long), so `auto` was downgraded to `approve` without a trip (#193).
+    pub breaker_full: bool,
 }
 
 /// The runtime controls as last read from the database (#169).
@@ -203,7 +206,7 @@ impl PolicyEngine {
                 PolicyDecision::Forbid => PolicyDecision::Forbid,
                 _ => PolicyDecision::Approve,
             };
-            return EvaluateResult { decision, breaker_tripped: false };
+            return EvaluateResult { decision, breaker_tripped: false, breaker_full: false };
         }
 
         let mut decision = self.policy.decide(host, tier);
@@ -217,20 +220,45 @@ impl PolicyEngine {
 
         // Circuit breaker: too many recent auto-executions for this
         // (host, template) → escalate to a human instead.
+        let mut breaker_tripped = false;
+        let mut breaker_full = false;
         if decision == PolicyDecision::Auto {
-            if self.breaker.tripped(host, template_id, now) {
-                tracing::warn!(host, template = template_id, "circuit breaker tripped; auto downgraded to approve");
-                return EvaluateResult { decision: PolicyDecision::Approve, breaker_tripped: true };
+            match self.breaker.admit(host, template_id, now) {
+                Admission::Ok => {}
+                Admission::Tripped => {
+                    tracing::warn!(host, template = template_id, "circuit breaker tripped; auto downgraded to approve");
+                    decision = PolicyDecision::Approve;
+                    breaker_tripped = true;
+                }
+                // The call site logs and counts this one.
+                Admission::Full => {
+                    decision = PolicyDecision::Approve;
+                    breaker_full = true;
+                }
             }
-            self.breaker.record(host, template_id, now);
         }
 
-        EvaluateResult { decision, breaker_tripped: false }
+        EvaluateResult { decision, breaker_tripped, breaker_full }
     }
 }
 
 /// `(host, template_id)` → recent auto-execution timestamps within the window.
 type HitLog = HashMap<(String, String), Vec<DateTime<Utc>>>;
+
+/// Most `(host, template)` pairs the breaker tracks at once (#193).
+const MAX_BREAKER_KEYS: usize = 10_000;
+/// Longest host the breaker stores: the DNS name limit.
+const MAX_BREAKER_HOST_LEN: usize = 253;
+
+/// The breaker's answer to one auto-execution request.
+enum Admission {
+    /// Allowed, and recorded.
+    Ok,
+    /// The key is at its cap.
+    Tripped,
+    /// The key cannot be tracked, so it cannot be limited.
+    Full,
+}
 
 /// A per-`(host, template)` sliding-window rate limiter. It permits at most
 /// `max_auto` auto-executions within `window`; beyond that it trips, downgrading
@@ -246,20 +274,33 @@ impl CircuitBreaker {
         Self { max_auto, window, hits: Mutex::new(HashMap::new()) }
     }
 
-    /// Whether a further auto-execution for `(host, template)` would exceed the
-    /// cap. Prunes timestamps that have aged out of the window as a side effect.
-    fn tripped(&self, host: &str, template_id: &str, now: DateTime<Utc>) -> bool {
+    /// Check the cap for `(host, template)` and record the execution at `now`
+    /// if it fits, under one lock. A live key is never evicted to make room.
+    fn admit(&self, host: &str, template_id: &str, now: DateTime<Utc>) -> Admission {
+        if host.len() > MAX_BREAKER_HOST_LEN {
+            return Admission::Full;
+        }
+        if self.max_auto == 0 {
+            return Admission::Tripped;
+        }
         let cutoff = now - chrono::Duration::from_std(self.window).unwrap_or_else(|_| chrono::Duration::zero());
+        let key = (host.to_string(), template_id.to_string());
         let mut hits = self.hits.lock().expect("circuit breaker poisoned");
-        let entry = hits.entry((host.to_string(), template_id.to_string())).or_default();
+        if !hits.contains_key(&key) && hits.len() >= MAX_BREAKER_KEYS {
+            // shortcut: this scan is O(keys) per new key while the table is
+            // full (a host-name flood); index by age if that shows in profiles.
+            hits.retain(|_, times| times.iter().any(|t| *t > cutoff));
+            if hits.len() >= MAX_BREAKER_KEYS {
+                return Admission::Full;
+            }
+        }
+        let entry = hits.entry(key).or_default();
         entry.retain(|t| *t > cutoff);
-        entry.len() as u32 >= self.max_auto
-    }
-
-    /// Record an auto-execution for `(host, template)` at `now`.
-    fn record(&self, host: &str, template_id: &str, now: DateTime<Utc>) {
-        let mut hits = self.hits.lock().expect("circuit breaker poisoned");
-        hits.entry((host.to_string(), template_id.to_string())).or_default().push(now);
+        if entry.len() as u32 >= self.max_auto {
+            return Admission::Tripped;
+        }
+        entry.push(now);
+        Admission::Ok
     }
 }
 
@@ -524,5 +565,38 @@ mod tests {
         // After the window elapses, the old hit ages out and auto resumes.
         let later = t0 + chrono::Duration::milliseconds(50);
         assert_eq!(decide(&eng, "host-1", RiskTier::Safe, "t", later), PolicyDecision::Auto);
+    }
+
+    const SAFE_AUTO: &str = r#"[[rule]]
+        tier = "safe"
+        decision = "auto""#;
+
+    #[test]
+    fn breaker_table_is_capped_and_fails_closed() {
+        let eng = engine(SAFE_AUTO, true, 2);
+        let now = Utc::now();
+        for i in 0..10_000 {
+            assert_eq!(decide(&eng, &format!("host-{i}"), RiskTier::Safe, "t", now), PolicyDecision::Auto);
+        }
+        // The table is full of live keys: a new one needs approval, without a trip.
+        let result = eng.evaluate("one-more", RiskTier::Safe, "t", now);
+        assert_eq!(result.decision, PolicyDecision::Approve);
+        assert!(result.breaker_full && !result.breaker_tripped);
+        // A tracked host kept its count and still trips at `max_auto`.
+        assert_eq!(decide(&eng, "host-0", RiskTier::Safe, "t", now), PolicyDecision::Auto);
+        assert!(eng.evaluate("host-0", RiskTier::Safe, "t", now).breaker_tripped);
+        // Once the window passes, stale keys make room.
+        let later = now + chrono::Duration::seconds(61);
+        assert_eq!(decide(&eng, "one-more", RiskTier::Safe, "t", later), PolicyDecision::Auto);
+    }
+
+    #[test]
+    fn breaker_refuses_oversized_host() {
+        let eng = engine(SAFE_AUTO, true, 2);
+        let now = Utc::now();
+        assert_eq!(decide(&eng, &"h".repeat(253), RiskTier::Safe, "t", now), PolicyDecision::Auto);
+        let result = eng.evaluate(&"h".repeat(254), RiskTier::Safe, "t", now);
+        assert_eq!(result.decision, PolicyDecision::Approve);
+        assert!(result.breaker_full);
     }
 }

@@ -120,7 +120,8 @@ Detection closes the loop, under human control by default. The cycle is
   exactly the typed capability (e.g. restart a unit) — never arbitrary shell.
 - **Reflect.** The actuator verifies the new state and reports a result; the agent
   records it in an **at-most-once** idempotency ledger so a command never runs twice.
-- **Review.** A **default-deny** policy engine plus a circuit breaker gate what may
+- **Review.** A **default-deny** policy engine plus a circuit breaker (tracking
+  at most 10,000 `(host, template)` pairs before requiring approval) gate what may
   run; an optional policy can auto-approve low-risk actions, and a kill switch
   stops auto-approval at runtime; a fleet freeze also blocks approvals and
   command delivery. Retrospectives feed a per-environment **knowledge
@@ -171,7 +172,8 @@ backend endpoint or portal configuration for them yet.
 ## Cross-cutting
 
 - Cargo workspace; shared `ravn-core` types across agent and server.
-- `tracing` + OpenTelemetry + Prometheus metrics (Ravn can watch its own control plane).
+- `tracing` logs and Prometheus metrics (Ravn can watch its own control plane);
+  OpenTelemetry export is planned and not yet wired.
 - Nix flake with `services.ravn.agent` and `services.ravn.controlPlane` modules; OCI
   images + docker-compose for non-Nix hosts.
 - Model-eval harness (tokens/sec + quality on target CPUs) and prompt-regression tests

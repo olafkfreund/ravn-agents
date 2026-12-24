@@ -1,9 +1,10 @@
 import { useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   approveRemediation,
   getMe,
   listRemediations,
+  nextBefore,
   listTransitions,
   rejectRemediation,
   remediationErrorMessage,
@@ -158,9 +159,18 @@ function ExecutionStatus({ record }: { record: RemediationRecord }) {
 export function Remediations() {
   const qc = useQueryClient();
   const roleQ = useQuery({ queryKey: ["me"], queryFn: getMe });
-  const remsQ = useQuery({
-    queryKey: ["remediations"],
-    queryFn: listRemediations,
+  const pendingQ = useQuery({
+    queryKey: ["remediations", "pending"],
+    queryFn: () => listRemediations({ pending: true, limit: 500 }),
+    refetchInterval: 5_000,
+    retry: 1,
+  });
+  // shortcut: the 5 s refetch re-reads every loaded page in turn; revisit if users page far back.
+  const historyQ = useInfiniteQuery({
+    queryKey: ["remediations", "history"],
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam }) => listRemediations({ limit: 100, before: pageParam }),
+    getNextPageParam: (lastPage, _pages, before) => nextBefore(lastPage, 100, before),
     refetchInterval: 5_000,
     retry: 1,
   });
@@ -169,9 +179,14 @@ export function Remediations() {
   const [selectedRecord, setSelectedRecord] = useState<RemediationRecord | null>(null);
 
   const isAdmin = roleQ.data === "admin";
-  const records = remsQ.data ?? [];
-  const pending = useMemo(() => records.filter(isPending), [records]);
-  const history = useMemo(() => records.filter((r) => !isPending(r)), [records]);
+  const pending = useMemo(() => (pendingQ.data ?? []).filter(isPending), [pendingQ.data]);
+  const history = useMemo(
+    () => (historyQ.data?.pages.flat() ?? []).filter((r) => !isPending(r)),
+    [historyQ.data],
+  );
+  const plus = historyQ.hasNextPage ? "+" : "";
+  const isLoading = pendingQ.isLoading || historyQ.isLoading;
+  const queryError = pendingQ.error ?? historyQ.error;
 
   const filteredHistory = useMemo(() => {
     return history.filter((r) => {
@@ -215,10 +230,10 @@ export function Remediations() {
         </p>
       </div>
 
-      {remsQ.isLoading && <p className="text-muted">Loading…</p>}
-      {remsQ.isError && (
+      {isLoading && <p className="text-muted">Loading…</p>}
+      {queryError && (
         <div className="rounded-xl border border-sev-error/40 bg-sev-error/8 p-6 text-center text-sev-error">
-          {remediationErrorMessage(remsQ.error)}
+          {remediationErrorMessage(queryError)}
         </div>
       )}
 
@@ -240,7 +255,10 @@ export function Remediations() {
         <h3 className="font-mono text-[11px] uppercase tracking-[0.14em] text-fg-mute">
           Pending approval · {pending.length}
         </h3>
-        {remsQ.data && pending.length === 0 && (
+        {pending.length >= 500 && (
+          <p className="text-xs text-fg-mute">Showing the newest 500 pending proposals.</p>
+        )}
+        {pendingQ.data && pending.length === 0 && (
           <div className="rounded-xl border border-dashed border-line bg-surface p-10 text-center">
             <p className="text-3xl">✓</p>
             <p className="mt-2 font-display text-lg font-bold">Nothing awaiting approval</p>
@@ -313,7 +331,7 @@ export function Remediations() {
       <section className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-1">
           <h3 className="font-mono text-[11px] uppercase tracking-[0.14em] text-fg-mute">
-            History &amp; Audit Logs · {history.length}
+            History &amp; Audit Logs · {history.length}{plus}
           </h3>
           
           {/* Tabs Filter */}
@@ -337,7 +355,7 @@ export function Remediations() {
                     : "text-fg-mute hover:text-fg"
                 }`}
               >
-                Auto-Corrected ({history.filter(r => r.decision.decision === "approved" && r.decision.by.kind === "policy_auto").length})
+                Auto-Corrected ({history.filter(r => r.decision.decision === "approved" && r.decision.by.kind === "policy_auto").length}{plus})
               </button>
               <button
                 onClick={() => setHistoryFilter("manual")}
@@ -347,7 +365,7 @@ export function Remediations() {
                     : "text-fg-mute hover:text-fg"
                 }`}
               >
-                Manual ({history.filter(r => r.decision.decision === "approved" && r.decision.by.kind === "human").length})
+                Manual ({history.filter(r => r.decision.decision === "approved" && r.decision.by.kind === "human").length}{plus})
               </button>
               <button
                 onClick={() => setHistoryFilter("rejected")}
@@ -357,7 +375,7 @@ export function Remediations() {
                     : "text-fg-mute hover:text-fg"
                 }`}
               >
-                Rejected ({history.filter(r => r.decision.decision === "rejected").length})
+                Rejected ({history.filter(r => r.decision.decision === "rejected").length}{plus})
               </button>
             </div>
           )}
@@ -423,6 +441,19 @@ export function Remediations() {
                 </div>
               );
             })}
+          </div>
+        )}
+
+        {historyQ.hasNextPage && (
+          <div className="flex justify-center pt-2">
+            <button
+              type="button"
+              onClick={() => historyQ.fetchNextPage()}
+              disabled={historyQ.isFetchingNextPage}
+              className="rounded-lg border border-line bg-surface-2 px-4 py-2 font-mono text-xs text-fg hover:bg-surface disabled:opacity-50 transition-colors"
+            >
+              {historyQ.isFetchingNextPage ? "Loading…" : "Load older"}
+            </button>
           </div>
         )}
       </section>

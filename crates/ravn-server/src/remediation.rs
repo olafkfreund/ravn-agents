@@ -542,15 +542,9 @@ impl RemediationStore {
         }
     }
 
-    /// All records, newest first (reads from Postgres).
-    pub async fn list(&self) -> Vec<RemediationRecord> {
-        match db::list_remediation_records(&self.pool).await {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!(error = %e, "failed to list remediations from Postgres");
-                Vec::new()
-            }
-        }
+    /// One page of records, newest first (reads from Postgres).
+    pub async fn list(&self, limit: i64, before: Option<Uuid>, pending: bool) -> anyhow::Result<Vec<RemediationRecord>> {
+        db::list_remediation_records(&self.pool, limit, before, pending).await
     }
 
     /// The proposal of a record, decided or not.
@@ -595,11 +589,12 @@ impl RemediationStore {
 /// a template and resolves parameters, then asks the policy engine (#116) what
 /// to do: `auto` signs + enqueues the command immediately and records it as
 /// approved-by-[`ApprovalRef::PolicyAuto`]; `approve` records a pending proposal
-/// for a human (the default); `forbid` produces nothing. Never blocks or errors
-/// the ingestion path.
+/// for a human (the default); `forbid` produces nothing. Never errors the
+/// ingestion path.
 ///
-/// Spawns an async task; returns immediately so the NATS ingest loop is not
-/// delayed by DB I/O.
+/// The work runs in a spawned task, so ingestion is not delayed by its DB I/O.
+/// At most [`PREPARE_CONCURRENCY`](crate::state::PREPARE_CONCURRENCY) tasks run
+/// at once (#193): with every slot taken this waits for one before spawning.
 ///
 /// Knowledge base (#118): on a *matched* fault the proposal's rationale is biased
 /// with a deterministic recall note ("last N× this fired, template X succeeded");
@@ -609,10 +604,12 @@ impl RemediationStore {
 /// **#149:** metrics are emitted for every policy decision and every closed
 /// action result; a self-observability Ravn event is published when the circuit
 /// breaker trips so the portal shows the alert.
-pub fn prepare(state: &crate::state::AppState, message: &ravn_core::Message) {
+pub async fn prepare(state: &crate::state::AppState, message: &ravn_core::Message) {
+    let permit = state.prepare_slots.clone().acquire_owned().await.expect("prepare slots are never closed");
     let event = message.event.clone();
     let state = state.clone();
     tokio::spawn(async move {
+        let _permit = permit;
         prepare_inner(&state, &event).await;
     });
 }
@@ -645,6 +642,11 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
     if result.breaker_tripped {
         state.metrics.circuit_breaker_trips.inc();
         emit_breaker_trip_event(state, &event.host, &template_id);
+    }
+    if result.breaker_full {
+        state.metrics.circuit_breaker_overflow.inc();
+        // Debug, not warn: one line per event under a host flood; the metric carries it.
+        tracing::debug!(template = %template_id, "circuit breaker cannot track this host; auto downgraded to approve");
     }
 
     match result.decision {
@@ -881,7 +883,7 @@ pub(crate) mod tests {
         let store2 = RemediationStore::new(pool.clone());
 
         // -- Step 4: the approved record is visible in the new store.
-        let records = store2.list().await;
+        let records = store2.list(500, None, false).await.expect("list");
         let rec = records.iter().find(|r| r.proposal.id == proposal_id)
             .expect("record must survive restart");
         assert!(
@@ -1442,7 +1444,7 @@ pub(crate) mod tests {
         assert_eq!(count(&pool, "pending_faults", p.id).await, 1);
         assert_eq!(count(&pool, "remediation_commands", p.id).await, 0);
         assert_eq!(count(&pool, "remediation_transitions", p.id).await, 1);
-        assert!(matches!(store.list().await[0].decision, Decision::Pending));
+        assert!(matches!(store.list(500, None, false).await.expect("list")[0].decision, Decision::Pending));
         drop_scratch_db(admin, pool, name).await;
     }
 

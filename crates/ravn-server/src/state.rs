@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use sqlx::PgPool;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
 
 use crate::auth::{IngestAuth, TokenReviewValidator, UserAuth};
 use crate::ca::Ca;
@@ -34,6 +34,11 @@ pub fn lookup_agent(pool: &PgPool, hash: [u8; 32]) -> futures_util::future::BoxF
             .map(|(id, host)| Ok((id.parse()?, host))).transpose()
     })
 }
+
+/// Most remediation Prepare tasks in flight; further events wait (#193).
+pub const PREPARE_CONCURRENCY: usize = 8;
+/// Most explanation tasks in flight; further events are not explained (#193).
+pub const EXPLAIN_CONCURRENCY: usize = 4;
 
 /// Cloneable handle to the control plane's runtime dependencies.
 #[derive(Clone)]
@@ -101,6 +106,10 @@ pub struct AppState {
     pub settings_lock: Arc<tokio::sync::Mutex<()>>,
     /// Failed-auth lookup throttle and denied-request warning cap (#181, #174).
     pub auth_throttle: Arc<std::sync::Mutex<crate::auth::AuthThrottle>>,
+    /// Caps the per-event Prepare tasks (#193).
+    pub prepare_slots: Arc<Semaphore>,
+    /// Caps the per-event explanation tasks (#193).
+    pub explain_slots: Arc<Semaphore>,
 }
 
 impl AppState {

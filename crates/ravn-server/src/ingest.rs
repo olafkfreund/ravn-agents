@@ -90,15 +90,15 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
     maybe_explain(state, message);
 
     // Remediation Prepare (#115): best-effort — match a template and record a
-    // proposal. Never blocks or fails ingestion.
-    crate::remediation::prepare(state, message);
+    // proposal. Never fails ingestion; waits only for a free Prepare slot (#193).
+    crate::remediation::prepare(state, message).await;
     true
 }
 
 /// Spawn an async explanation for a bare K8s event when inference is
 /// configured. Off the detection path: a slow or failed call never blocks
 /// ingestion, and the event keeps its deterministic title.
-fn maybe_explain(state: &AppState, message: &Message) {
+pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
     use ravn_core::Source;
 
     let Some(inference) = state.inference.clone() else { return };
@@ -108,6 +108,12 @@ fn maybe_explain(state: &AppState, message: &Message) {
     if !matches!(message.event.source(), Source::KubeWorkload | Source::KubeNode) {
         return;
     }
+    // Never wait here: ingestion must not stall on the inference model (#193).
+    let Ok(permit) = state.explain_slots.clone().try_acquire_owned() else {
+        state.metrics.explanation_errors.inc();
+        tracing::debug!(event_id = %message.event.id, "explanation skipped: too many in flight");
+        return;
+    };
 
     let event = message.event.clone();
     let pool = state.pool.clone();
@@ -115,6 +121,7 @@ fn maybe_explain(state: &AppState, message: &Message) {
     let metrics = state.metrics.clone();
 
     tokio::spawn(async move {
+        let _permit = permit;
         let start = std::time::Instant::now();
         match inference.explain(&event).await {
             Ok(explanation) => {

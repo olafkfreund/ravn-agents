@@ -21,6 +21,10 @@ use crate::client::ControlPlaneClient;
 const MAX_EVENT_LIMIT: u32 = 500;
 /// The default event count when the caller omits `limit`.
 const DEFAULT_EVENT_LIMIT: u32 = 50;
+/// The maximum number of remediations `list_remediation_proposals` will request.
+const MAX_REMEDIATION_LIMIT: u64 = 500;
+/// The default remediation count when the caller omits `limit`.
+const DEFAULT_REMEDIATION_LIMIT: u64 = 100;
 
 /// Result keys whose text comes from monitored hosts (or is built from it).
 const UNTRUSTED_KEYS: [&str; 8] = [
@@ -190,16 +194,30 @@ pub fn read_only_tools() -> Vec<Tool> {
         ),
         tool(
             names::LIST_REMEDIATION_PROPOSALS,
-            "List remediation records, optionally filtered to only those awaiting a \
-             decision (`pending_only`, default true). Each proposal is a pre-authored, \
-             deterministic remediation matched to a detection — never LLM-authored. \
-             Read-only: this does NOT approve or reject anything.",
+            format!(
+                "List remediation records, newest first, optionally filtered to only those awaiting a \
+                 decision (`pending_only`, default true). Optional `limit` \
+                 (1–{MAX_REMEDIATION_LIMIT}, default {DEFAULT_REMEDIATION_LIMIT}); pass `before` \
+                 with the last record's `proposal.id` to fetch the next (older) page. Each proposal \
+                 is a pre-authored, deterministic remediation matched to a detection — never \
+                 LLM-authored. Read-only: this does NOT approve or reject anything."
+            ),
             json!({
                 "type": "object",
                 "properties": {
                     "pending_only": {
                         "type": "boolean",
                         "description": "When true (default), return only proposals still awaiting a decision."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_REMEDIATION_LIMIT,
+                        "description": "Maximum number of records to return (1–500, default 100)."
+                    },
+                    "before": {
+                        "type": "string",
+                        "description": "Proposal UUID cursor; returns records older than this proposal."
                     }
                 },
                 "additionalProperties": false
@@ -408,8 +426,20 @@ async fn list_remediation_proposals(client: &ControlPlaneClient, args: &Value) -
         .get("pending_only")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => DEFAULT_REMEDIATION_LIMIT,
+        Some(v) => match v.as_u64() {
+            Some(n) => n.clamp(1, MAX_REMEDIATION_LIMIT),
+            None => return error_result("`limit` must be an integer"),
+        },
+    };
+    let before = match args.get("before") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return error_result("`before` must be a string"),
+    };
 
-    let raw = match client.list_remediations().await {
+    let raw = match client.list_remediations(pending_only, limit, before).await {
         Ok(v) => v,
         Err(error) => return error_result(format!("{error:#}")),
     };
@@ -454,6 +484,9 @@ async fn mutate(client: &ControlPlaneClient, name: &str, args: &Value) -> CallTo
     relay(result)
 }
 
+/// Most pending pages `confirm_pending` reads: 10,000 proposals.
+const MAX_CONFIRM_PAGES: usize = 20;
+
 /// Check the caller's `confirm` against the pending record `id` before anything
 /// is sent. Every failure refuses, and the refusal never repeats the expected
 /// values. It does not stop a model that echoes them from the proposal list; it
@@ -467,29 +500,49 @@ async fn confirm_pending(
     let (Some(action), Some(host)) = (confirm("/confirm/action"), confirm("/confirm/host")) else {
         return Err("`confirm` with string `action` and `host` is required".to_string());
     };
-    // The raw control-plane values, not the defused copy a read tool returns.
-    let records = client
-        .list_remediations()
-        .await
-        .map_err(|error| format!("not approved, cannot read the proposals: {error:#}"))?;
     let is = |record: &Value, path: &str, want: &str| {
         record.pointer(path).and_then(Value::as_str) == Some(want)
     };
-    let matches = records
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|r| is(r, "/proposal/id", id) && is(r, "/decision/decision", "pending"))
-        .is_some_and(|r| is(r, "/proposal/template_id", action) && is(r, "/proposal/host", host));
-    if matches {
-        Ok(())
-    } else {
-        Err(
-            "not approved: no pending proposal with this id matches `confirm`. \
-             Check list_remediation_proposals."
-                .to_string(),
-        )
+    let mut before: Option<String> = None;
+    // Bounded, so a control plane whose cursors cycle cannot hold the call open.
+    for _ in 0..MAX_CONFIRM_PAGES {
+        // The raw control-plane values, not the defused copy a read tool returns.
+        let records = client
+            .list_remediations(true, MAX_REMEDIATION_LIMIT, before.as_deref())
+            .await
+            .map_err(|error| format!("not approved, cannot read the proposals: {error:#}"))?;
+        let Some(page) = records.as_array() else {
+            break;
+        };
+        if let Some(record) = page
+            .iter()
+            .find(|r| is(r, "/proposal/id", id) && is(r, "/decision/decision", "pending"))
+        {
+            if is(record, "/proposal/template_id", action) && is(record, "/proposal/host", host) {
+                return Ok(());
+            }
+            break;
+        }
+        if page.len() < MAX_REMEDIATION_LIMIT as usize {
+            break;
+        }
+        let Some(next) = page
+            .last()
+            .and_then(|r| r.pointer("/proposal/id"))
+            .and_then(Value::as_str)
+        else {
+            break;
+        };
+        if before.as_deref() == Some(next) {
+            break;
+        }
+        before = Some(next.to_string());
     }
+    Err(
+        "not approved: no pending proposal with this id matches `confirm`. \
+         Check list_remediation_proposals."
+            .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -782,10 +835,147 @@ mod tests {
         assert_eq!(
             *seen.lock().unwrap(),
             [
-                "GET /api/remediations HTTP/1.1".to_string(),
+                "GET /api/remediations?pending=true&limit=500 HTTP/1.1".to_string(),
                 format!("POST /api/remediations/{PROPOSAL_ID}/approve HTTP/1.1"),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn confirm_finds_proposal_on_second_page() {
+        let cursor = "018f0000-0000-7000-8000-000000000500";
+        let page1: Vec<Value> = (1..=500)
+            .map(|i| {
+                let id = format!("018f0000-0000-7000-8000-{i:012}");
+                record(&id, json!({ "decision": "pending" }))
+            })
+            .collect();
+        let page1_body = serde_json::to_string(&page1).unwrap();
+        let page2_body =
+            json!([record(PROPOSAL_ID, json!({ "decision": "pending" }))]).to_string();
+        let (client, seen) = fake_control_plane(move |line| {
+            if line.starts_with("POST ") {
+                (
+                    "200 OK",
+                    r#"{"approved":true,"command_id":"c"}"#.to_string(),
+                )
+            } else if line.contains(&format!("before={cursor}")) {
+                ("200 OK", page2_body.clone())
+            } else {
+                ("200 OK", page1_body.clone())
+            }
+        });
+        let arguments = json!({
+            "id": PROPOSAL_ID,
+            "confirm": { "action": "failed-unit-restart", "host": "node-1" },
+        });
+        let result = dispatch(&client, true, names::APPROVE_REMEDIATION, &arguments)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.structured_content,
+            Some(json!({ "approved": true, "command_id": "c" }))
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "GET /api/remediations?pending=true&limit=500 HTTP/1.1".to_string(),
+                format!("GET /api/remediations?pending=true&limit=500&before={cursor} HTTP/1.1"),
+                format!("POST /api/remediations/{PROPOSAL_ID}/approve HTTP/1.1"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_stops_on_unchanged_cursor_without_post() {
+        let cursor = "018f0000-0000-7000-8000-000000000500";
+        let page: Vec<Value> = (1..=500)
+            .map(|i| {
+                let id = format!("018f0000-0000-7000-8000-{i:012}");
+                record(&id, json!({ "decision": "pending" }))
+            })
+            .collect();
+        let body = serde_json::to_string(&page).unwrap();
+        let (client, seen) = fake_control_plane(move |_| ("200 OK", body.clone()));
+        let arguments = json!({
+            "id": PROPOSAL_ID,
+            "confirm": { "action": "failed-unit-restart", "host": "node-1" },
+        });
+        let result = dispatch(&client, true, names::APPROVE_REMEDIATION, &arguments)
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "GET /api/remediations?pending=true&limit=500 HTTP/1.1".to_string(),
+                format!("GET /api/remediations?pending=true&limit=500&before={cursor} HTTP/1.1"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_stops_on_cycling_cursors_without_post() {
+        let page = |last: u32| {
+            let records: Vec<Value> = (0..500)
+                .map(|i| record(&format!("{last}-{}", 499 - i), json!({ "decision": "pending" })))
+                .collect();
+            serde_json::to_string(&records).unwrap()
+        };
+        let (one, two) = (page(1), page(2));
+        let (client, seen) = fake_control_plane(move |line| {
+            let body = if line.contains("before=1-0") { &two } else { &one };
+            ("200 OK", body.clone())
+        });
+        let arguments = json!({
+            "id": PROPOSAL_ID,
+            "confirm": { "action": "failed-unit-restart", "host": "node-1" },
+        });
+        let result = dispatch(&client, true, names::APPROVE_REMEDIATION, &arguments)
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), MAX_CONFIRM_PAGES);
+        assert!(seen.iter().all(|line| line.starts_with("GET ")));
+    }
+
+    #[tokio::test]
+    async fn list_remediation_proposals_passes_paging_and_validates() {
+        let (client, seen) = always(json!([]));
+        let result = dispatch(&client, false, names::LIST_REMEDIATION_PROPOSALS, &json!({}))
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true));
+
+        let result = dispatch(
+            &client,
+            false,
+            names::LIST_REMEDIATION_PROPOSALS,
+            &json!({ "pending_only": false, "limit": 999, "before": "a/b" }),
+        )
+        .await
+        .unwrap();
+        assert_ne!(result.is_error, Some(true));
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "GET /api/remediations?pending=true&limit=100 HTTP/1.1",
+                "GET /api/remediations?pending=false&limit=500&before=a%2Fb HTTP/1.1",
+            ]
+        );
+
+        for bad in [
+            json!({ "limit": "10" }),
+            json!({ "limit": -1 }),
+            json!({ "before": 123 }),
+        ] {
+            let result = dispatch(&client, false, names::LIST_REMEDIATION_PROPOSALS, &bad)
+                .await
+                .unwrap();
+            assert_eq!(result.is_error, Some(true), "{bad}");
+        }
     }
 
     #[tokio::test]

@@ -242,9 +242,30 @@ async function remediationFetch(input: string, init?: RequestInit): Promise<Resp
 }
 
 /** List remediation records — pending proposals plus decided/executed history. */
-export async function listRemediations(): Promise<RemediationRecord[]> {
-  const res = await remediationFetch("/api/remediations");
+export async function listRemediations(params?: {
+  limit?: number;
+  before?: string;
+  pending?: boolean;
+}): Promise<RemediationRecord[]> {
+  const qs = new URLSearchParams();
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params?.before !== undefined) qs.set("before", params.before);
+  if (params?.pending) qs.set("pending", "true");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const res = await remediationFetch(`/api/remediations${suffix}`);
   return (await res.json()) as RemediationRecord[];
+}
+
+/** `before` cursor for the next history page. Stops on a short page, and on a
+ *  server that ignores `limit`/`before` (pre-#193), which returns more, or the
+ *  same page again. */
+export function nextBefore(
+  page: { proposal: { id: string } }[],
+  size: number,
+  before?: string,
+): string | undefined {
+  const last = page.length === size ? page[size - 1].proposal.id : undefined;
+  return last === before ? undefined : last;
 }
 
 /** Approve a pending remediation: signs a command and enqueues it for the agent. */

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 179
 author: olafkfreund
 ---

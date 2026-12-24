@@ -16,6 +16,7 @@
 //! - `ravn_remediation_proposed_total{decision}` — auto / approve / forbid
 //! - `ravn_circuit_breaker_trips_total` — times the breaker downgraded auto → approve
 //! - `ravn_kill_switch_active` — 1 when auto-remediation is globally disabled
+//! - `ravn_fleet_frozen` — 1 while the fleet is frozen
 //! - `ravn_inference_latency_seconds` — histogram of successful inference calls
 //! - `ravn_inference_timeouts_total` — inference calls that exceeded the deadline
 //! - `ravn_command_channel_errors_total` — failures enqueuing / delivering commands
@@ -52,6 +53,8 @@ pub struct Metrics {
     pub circuit_breaker_trips: IntCounter,
     /// 1 when the global auto-remediation kill switch is active, 0 otherwise.
     pub kill_switch_active: IntGauge,
+    /// 1 while the fleet is frozen (#169), 0 otherwise.
+    pub fleet_frozen: IntGauge,
     /// Latency histogram for successful inference calls (seconds).
     pub inference_latency_seconds: Histogram,
     /// Inference calls that exceeded the configured deadline.
@@ -114,7 +117,12 @@ impl Metrics {
         .expect("valid metric");
         let kill_switch_active = IntGauge::new(
             "ravn_kill_switch_active",
-            "1 when the global auto-remediation kill switch is on (RAVN_REMEDIATION_AUTO=0)",
+            "1 when the global auto-remediation kill switch is on (auto-remediation disabled)",
+        )
+        .expect("valid metric");
+        let fleet_frozen = IntGauge::new(
+            "ravn_fleet_frozen",
+            "1 while the fleet is frozen: no approvals and no command delivery",
         )
         .expect("valid metric");
         let inference_latency_seconds = Histogram::with_opts(
@@ -148,6 +156,7 @@ impl Metrics {
             Box::new(remediation_proposed.clone()),
             Box::new(circuit_breaker_trips.clone()),
             Box::new(kill_switch_active.clone()),
+            Box::new(fleet_frozen.clone()),
             Box::new(inference_latency_seconds.clone()),
             Box::new(inference_timeouts.clone()),
             Box::new(command_channel_errors.clone()),
@@ -167,6 +176,7 @@ impl Metrics {
             remediation_proposed,
             circuit_breaker_trips,
             kill_switch_active,
+            fleet_frozen,
             inference_latency_seconds,
             inference_timeouts,
             command_channel_errors,
@@ -240,6 +250,7 @@ mod tests {
         assert!(out.contains("decision=\"auto\""));
         assert!(out.contains("ravn_circuit_breaker_trips_total"));
         assert!(out.contains("ravn_kill_switch_active"));
+        assert!(out.contains("ravn_fleet_frozen"));
         assert!(out.contains("ravn_inference_latency_seconds"));
         assert!(out.contains("ravn_inference_timeouts_total"));
         assert!(out.contains("ravn_command_channel_errors_total"));

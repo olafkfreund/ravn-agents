@@ -76,7 +76,9 @@ pub struct PolicyConfig {
     /// empty (default-deny) policy where everything requires approval.
     pub file: Option<String>,
     /// Fleet-wide kill switch. `RAVN_REMEDIATION_AUTO`, default **off**: when
-    /// off, every decision is forced to `approve` regardless of policy.
+    /// off, every decision is forced to `approve` regardless of policy. Only
+    /// seeds the stored control state on first start; after that change it with
+    /// `PUT /api/control` (#169).
     pub auto_enabled: bool,
     /// Circuit-breaker cap: max auto-executions per `(host, template)` within
     /// the window. `RAVN_REMEDIATION_AUTO_MAX`, default 5.

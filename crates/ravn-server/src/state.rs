@@ -12,7 +12,7 @@ use crate::db::StoredEvent;
 use crate::inference::InferenceClient;
 use crate::knowledge::KnowledgeBase;
 use crate::metrics::Metrics;
-use crate::policy::PolicyEngine;
+use crate::policy::{ControlSnapshot, PolicyEngine};
 use crate::remediation::{RemediationStore, TemplateRegistry};
 
 /// Public OIDC settings the portal SPA needs to start the auth-code+PKCE flow
@@ -91,6 +91,16 @@ pub struct AppState {
     /// Serialises reads and atomic writes of `settings.json` so concurrent
     /// saves cannot overwrite a secret with a stale copy (#169).
     pub settings_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl AppState {
+    /// Put the stored controls in force (ignored when stale) and show them.
+    pub fn apply_control(&self, snapshot: ControlSnapshot) {
+        self.policy.apply_if_newer(snapshot);
+        let now = self.policy.control();
+        self.metrics.kill_switch_active.set(i64::from(!now.auto_remediation));
+        self.metrics.fleet_frozen.set(i64::from(now.freeze));
+    }
 }
 
 /// A thread-safe token bucket rate-limiter.

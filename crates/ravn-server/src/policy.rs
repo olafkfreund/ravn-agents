@@ -15,8 +15,10 @@
 //! approval. With no policy file set, every match is `approve` — P1 behaviour is
 //! exactly preserved. Three hard guardrails sit on top of the rules:
 //!
-//! 1. **Kill switch** (`RAVN_REMEDIATION_AUTO`, default off): forces every
-//!    decision to `approve`, fleet-wide.
+//! 1. **Kill switch and freeze** (#169): auto-remediation off, or the fleet
+//!    frozen, forces every decision to `approve`, fleet-wide. Both live in the
+//!    `control_state` row (seeded from `RAVN_REMEDIATION_AUTO`, default off),
+//!    mirrored here as a [`ControlSnapshot`].
 //! 2. **Only `safe` auto-executes** — an `auto` rule for `guarded` or
 //!    `dangerous` is downgraded to `approve` and warned about at load (#169).
 //! 3. **Circuit breaker / rate limit**: a per-`(host, template)` cap on
@@ -141,21 +143,44 @@ pub struct EvaluateResult {
     pub breaker_tripped: bool,
 }
 
-/// The full policy engine: the declarative [`Policy`], the global kill switch,
+/// The runtime controls as last read from the database (#169).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlSnapshot {
+    pub auto_remediation: bool,
+    pub freeze: bool,
+    /// Bumped by every change; orders concurrent refreshes and writes.
+    pub version: i64,
+}
+
+/// The full policy engine: the declarative [`Policy`], the runtime controls,
 /// and the per-`(host, template)` circuit breaker. Shared via `Arc` in
 /// `AppState`; [`Self::evaluate`] is the single decision entry point.
 pub struct PolicyEngine {
     policy: Policy,
-    /// Fleet-wide kill switch (`RAVN_REMEDIATION_AUTO`). When `false`, every
-    /// decision is forced to `approve`.
-    pub auto_enabled: bool,
+    control: Mutex<ControlSnapshot>,
     breaker: CircuitBreaker,
 }
 
 impl PolicyEngine {
     /// Build the engine from a policy and the auto/circuit-breaker settings.
+    /// `auto_enabled` holds until the stored control state is applied.
     pub fn new(policy: Policy, auto_enabled: bool, max_auto: u32, window: Duration) -> Self {
-        Self { policy, auto_enabled, breaker: CircuitBreaker::new(max_auto, window) }
+        let control = ControlSnapshot { auto_remediation: auto_enabled, freeze: false, version: 0 };
+        Self { policy, control: Mutex::new(control), breaker: CircuitBreaker::new(max_auto, window) }
+    }
+
+    /// The controls currently in force.
+    pub fn control(&self) -> ControlSnapshot {
+        *self.control.lock().expect("control state poisoned")
+    }
+
+    /// Adopt `next` unless a newer or equal version is already in force, so a
+    /// slow refresh can never undo a later change.
+    pub fn apply_if_newer(&self, next: ControlSnapshot) {
+        let mut control = self.control.lock().expect("control state poisoned");
+        if next.version > control.version {
+            *control = next;
+        }
     }
 
     /// Decide what to do with a matched remediation, applying every guardrail:
@@ -171,8 +196,9 @@ impl PolicyEngine {
         template_id: &str,
         now: DateTime<Utc>,
     ) -> EvaluateResult {
-        // Kill switch forces everything to manual approval.
-        if !self.auto_enabled {
+        // Kill switch and freeze force everything to manual approval.
+        let control = self.control();
+        if !control.auto_remediation || control.freeze {
             let decision = match self.policy.decide(host, tier) {
                 PolicyDecision::Forbid => PolicyDecision::Forbid,
                 _ => PolicyDecision::Approve,
@@ -433,6 +459,28 @@ mod tests {
         assert_eq!(decide(&eng, "host-1", RiskTier::Safe, "t", now), PolicyDecision::Approve);
         // … but `forbid` still forbids (kill switch never widens execution).
         assert_eq!(decide(&eng, "host-1", RiskTier::Guarded, "t", now), PolicyDecision::Forbid);
+    }
+
+    #[test]
+    fn control_snapshot_ignores_older_version() {
+        let eng = engine(
+            r#"[[rule]]
+               tier = "safe"
+               decision = "auto""#,
+            false,
+            5,
+        );
+        let snap = |auto_remediation, freeze, version| ControlSnapshot { auto_remediation, freeze, version };
+        let safe = || decide(&eng, "host-1", RiskTier::Safe, "t", Utc::now());
+
+        eng.apply_if_newer(snap(true, false, 2));
+        assert_eq!(safe(), PolicyDecision::Auto);
+        eng.apply_if_newer(snap(true, true, 3));
+        assert_eq!(safe(), PolicyDecision::Approve, "frozen");
+        // A refresh that read before the freeze arrives late.
+        eng.apply_if_newer(snap(true, false, 2));
+        eng.apply_if_newer(snap(true, false, 3));
+        assert_eq!(eng.control(), snap(true, true, 3));
     }
 
     #[test]

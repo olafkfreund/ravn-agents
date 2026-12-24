@@ -33,9 +33,10 @@ tell him what they saw.
   the wording — never the alerting, never the fix.
 - **Auditable by design.** Default-deny policy with risk tiers, Ed25519-signed
   command envelopes, a privilege-separated actuator that re-verifies every
-  signature, circuit breakers, a fleet kill switch, and an audit record for every
+  signature, circuit breakers, a runtime fleet kill switch and freeze, and an audit record for every
   proposal, approval, and outcome. *(The audit store is now durable in Postgres —
-  append-only, restart-safe — per [#143](https://github.com/olafkfreund/ravn-agents/issues/143).)*
+  restart-safe per [#143](https://github.com/olafkfreund/ravn-agents/issues/143), with an
+  append-only history naming the actor per [#169](https://github.com/olafkfreund/ravn-agents/issues/169).)*
 - **Self-hosted everywhere.** Single static binaries, first-class NixOS modules,
   OCI images, Kubernetes manifests. No SaaS dependency, no vendor lock-in, no
   data leaving your network — air-gapped deployments are a supported target, not

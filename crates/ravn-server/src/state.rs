@@ -91,6 +91,8 @@ pub struct AppState {
     /// Serialises reads and atomic writes of `settings.json` so concurrent
     /// saves cannot overwrite a secret with a stale copy (#169).
     pub settings_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Failed-auth lookup throttle and denied-request warning cap (#181, #174).
+    pub auth_throttle: Arc<std::sync::Mutex<crate::auth::AuthThrottle>>,
 }
 
 impl AppState {

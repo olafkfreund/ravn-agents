@@ -15,5 +15,6 @@ COPY --from=builder /build/target/release/ravn-server /usr/local/bin/ravn-server
 COPY --from=builder /build/target/release/ravnd /usr/local/bin/ravnd
 COPY --from=builder /build/target/release/ravn-controller /usr/local/bin/ravn-controller
 COPY --from=builder /build/target/release/ravn-node-agent /usr/local/bin/ravn-node-agent
+COPY --from=builder /build/target/release/ravn-k8s-executor /usr/local/bin/ravn-k8s-executor
 # Default to the control plane; other services override the command.
 CMD ["ravn-server"]

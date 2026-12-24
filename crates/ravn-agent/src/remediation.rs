@@ -4,13 +4,15 @@
 //! existing outbound connection, verifies each against the public key pinned at
 //! enrollment, dispatches the typed steps to the privileged actuator over a local
 //! socket, and reports an [`ActionResult`]. `ravnd` itself stays unprivileged —
-//! it never executes a capability, it only relays a verified command.
+//! it never executes a capability, it only relays a verified command. The
+//! Kubernetes executor uses the same loop with its own dispatch (#179).
 //!
 //! Idempotency is **at-most-once**: a command id is written to the on-disk ledger
 //! *before* dispatch, so a crash mid-execution never re-runs a remediation
 //! (better to under-run a restart than to double-run a destructive fix).
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -104,21 +106,21 @@ impl Ledger {
 }
 
 /// Decide and (if appropriate) execute one command. Pure with respect to the
-/// injected `send` function — verification, dedupe, and the at-most-once ledger
+/// injected `dispatch` future — verification, dedupe, and the at-most-once ledger
 /// write are exercised in tests without a real actuator.
 ///
 /// Returns `None` when there is nothing to report (already executed, or the
 /// ledger write failed so we conservatively skip), otherwise the result to POST.
-pub fn process_command<F>(
+///
+/// `dispatch` is not polled until the signature check and the ledger write have
+/// both passed, so a lazy future runs nothing before them.
+pub async fn process_command(
     env: &CommandEnvelope,
     ring: &Keyring,
     ledger: &Ledger,
     now: DateTime<Utc>,
-    send: F,
-) -> Option<ActionResult>
-where
-    F: FnOnce(&CommandEnvelope) -> anyhow::Result<ActionResult>,
-{
+    dispatch: impl Future<Output = anyhow::Result<ActionResult>>,
+) -> Option<ActionResult> {
     if ledger.contains(env.command_id) {
         return None; // already handled — at-most-once
     }
@@ -131,10 +133,10 @@ where
         tracing::warn!(command_id = %env.command_id, %e, "ledger write failed; skipping to avoid double-exec");
         return None;
     }
-    match send(env) {
+    match dispatch.await {
         Ok(r) => Some(r),
         Err(e) => {
-            Some(result(env.command_id, ActionStatus::Failed, format!("actuator dispatch failed: {e}")))
+            Some(result(env.command_id, ActionStatus::Failed, format!("dispatch failed: {e}")))
         }
     }
 }
@@ -334,10 +336,12 @@ impl Bearer {
 ///   loop pauses for [`CIRCUIT_OPEN_SECS`] before issuing a single probe.
 /// - The first successful response resets the error count and backoff delay.
 ///
-/// `ravnd` verifies only for its own dispatch decision; the actuator
-/// independently re-verifies, so a momentarily stale keyring is never unsafe.
+/// Each verified command is handed to `dispatch` with the current keyring:
+/// `ravnd` relays it to the actuator, the K8s executor runs it itself. Either
+/// way `handle_command` re-verifies, so a momentarily stale keyring is never
+/// unsafe.
 #[allow(clippy::too_many_arguments)]
-pub async fn run(
+pub async fn run<D, F>(
     http: reqwest::Client,
     base_url: String,
     agent_id: Uuid,
@@ -345,9 +349,12 @@ pub async fn run(
     ring: Keyring,
     cred_dir: PathBuf,
     ledger: std::sync::Arc<Ledger>,
-    socket: PathBuf,
+    dispatch: D,
     poll_secs: u64,
-) {
+) where
+    D: Fn(CommandEnvelope, Keyring) -> F + Send + Sync + 'static,
+    F: Future<Output = anyhow::Result<ActionResult>> + Send + 'static,
+{
     let clamped = poll_secs.max(MIN_POLL_SECS);
     if clamped != poll_secs {
         tracing::info!(
@@ -377,7 +384,7 @@ pub async fn run(
         // pinned now, before any command signed by the new key arrives (#150).
         refresh_keyring(&http, &base_url, &bearer, &ring, &cred_dir).await;
 
-        match poll_once(&http, &base_url, agent_id, &bearer, &ring, &ledger, &socket).await {
+        match poll_once(&http, &base_url, agent_id, &bearer, &ring, &ledger, &dispatch).await {
             Ok(()) => state.record_success(),
             Err(e) => {
                 let (_delay, _opened) = state.record_error(&e);
@@ -435,26 +442,30 @@ async fn refresh_keyring(
     tracing::info!(?kids, "command-signing keyring rotated; new trust set pinned");
 }
 
-async fn poll_once(
+async fn poll_once<D, F>(
     http: &reqwest::Client,
     base_url: &str,
     agent_id: Uuid,
     bearer: &Bearer,
     ring: &RwLock<Keyring>,
     ledger: &Ledger,
-    socket: &Path,
-) -> anyhow::Result<()> {
+    dispatch: &D,
+) -> anyhow::Result<()>
+where
+    D: Fn(CommandEnvelope, Keyring) -> F,
+    F: Future<Output = anyhow::Result<ActionResult>>,
+{
     let base = base_url.trim_end_matches('/');
     let url = format!("{base}/agents/{agent_id}/commands");
     let envelopes: Vec<CommandEnvelope> =
         bearer.send(|| http.get(&url)).await?.error_for_status()?.json().await?;
 
     for env in &envelopes {
-        let result = {
-            let ring = ring.read().expect("keyring lock poisoned");
-            process_command(env, &ring, ledger, Utc::now(), |e| send_to_actuator(socket, e))
-        };
-        let Some(result) = result else {
+        // Cloned so the lock is never held across `.await`.
+        let ring = ring.read().expect("keyring lock poisoned").clone();
+        // `dispatch` is only called once `process_command` polls this, after its checks.
+        let dispatched = async { dispatch(env.clone(), ring.clone()).await };
+        let Some(result) = process_command(env, &ring, ledger, Utc::now(), dispatched).await else {
             continue;
         };
         let post_url = format!("{base}/agents/{agent_id}/commands/{}/result", result.command_id);
@@ -671,8 +682,13 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    #[test]
-    fn valid_command_executes_once_then_is_skipped() {
+    /// A dispatch that must not be reached: every command in the test is rejected.
+    async fn no_dispatch(_: CommandEnvelope, _: Keyring) -> anyhow::Result<ActionResult> {
+        panic!("a rejected command must never be dispatched")
+    }
+
+    #[tokio::test]
+    async fn valid_command_executes_once_then_is_skipped() {
         let key = generate_signing_key();
         let env = signed(&key);
         let ledger = Ledger::load(temp_path("ledger"));
@@ -682,44 +698,47 @@ mod tests {
             *calls.lock().unwrap() += 1;
             ok_result(e)
         };
-        let r = process_command(&env, &ring_of(&key), &ledger, Utc::now(), send);
+        let r = process_command(&env, &ring_of(&key), &ledger, Utc::now(), async { send(&env) }).await;
         assert_eq!(r.unwrap().status, ActionStatus::Succeeded);
         assert_eq!(*calls.lock().unwrap(), 1);
 
         // Re-processing the same command does nothing (at-most-once).
-        let r2 = process_command(&env, &ring_of(&key), &ledger, Utc::now(), |e| {
+        let r2 = process_command(&env, &ring_of(&key), &ledger, Utc::now(), async {
             *calls.lock().unwrap() += 1;
-            ok_result(e)
-        });
+            ok_result(&env)
+        })
+        .await;
         assert!(r2.is_none());
         assert_eq!(*calls.lock().unwrap(), 1, "send must not run again");
     }
 
-    #[test]
-    fn forged_command_is_rejected_and_not_executed() {
+    #[tokio::test]
+    async fn forged_command_is_rejected_and_not_executed() {
         let key = generate_signing_key();
         let attacker = generate_signing_key();
         let env = signed(&attacker); // signed by the wrong key
         let ledger = Ledger::load(temp_path("ledger"));
 
         let mut ran = false;
-        let r = process_command(&env, &ring_of(&key), &ledger, Utc::now(), |e| {
+        let r = process_command(&env, &ring_of(&key), &ledger, Utc::now(), async {
             ran = true;
-            ok_result(e)
-        });
+            ok_result(&env)
+        })
+        .await;
         assert_eq!(r.unwrap().status, ActionStatus::Rejected);
         assert!(!ran, "a forged command must never reach the actuator");
         assert!(!ledger.contains(env.command_id), "rejected commands are not recorded as executed");
     }
 
-    #[test]
-    fn actuator_dispatch_error_reports_failed() {
+    #[tokio::test]
+    async fn actuator_dispatch_error_reports_failed() {
         let key = generate_signing_key();
         let env = signed(&key);
         let ledger = Ledger::load(temp_path("ledger"));
-        let r = process_command(&env, &ring_of(&key), &ledger, Utc::now(), |_| {
+        let r = process_command(&env, &ring_of(&key), &ledger, Utc::now(), async {
             Err(anyhow::anyhow!("connection refused"))
-        });
+        })
+        .await;
         assert_eq!(r.unwrap().status, ActionStatus::Failed);
         // Recorded before dispatch — at-most-once even on dispatch failure.
         assert!(ledger.contains(env.command_id));
@@ -730,12 +749,12 @@ mod tests {
         let key = generate_signing_key();
         let env = signed(&key);
         let sock = temp_path("actuator.sock");
-        let sock_for_server = sock.clone();
+        // Bound before the thread starts, so the connect cannot race it.
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         let expected_id = env.command_id;
 
         // In-process "actuator": read one envelope line, reply with a result.
         let server = std::thread::spawn(move || {
-            let listener = std::os::unix::net::UnixListener::bind(&sock_for_server).unwrap();
             let (stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
@@ -748,8 +767,6 @@ mod tests {
             w.flush().unwrap();
         });
 
-        // Give the listener a moment to bind.
-        std::thread::sleep(std::time::Duration::from_millis(50));
         let res = send_to_actuator(&sock, &env).unwrap();
         server.join().unwrap();
 
@@ -760,8 +777,8 @@ mod tests {
 
     // #150: during a rotation overlap the agent's keyring trusts BOTH the old and
     // the new key, so commands signed by either execute — zero failures.
-    #[test]
-    fn both_keys_execute_during_overlap_window() {
+    #[tokio::test]
+    async fn both_keys_execute_during_overlap_window() {
         let old = generate_signing_key();
         let new = generate_signing_key();
         let mut ring = Keyring::single(old.verifying_key());
@@ -771,10 +788,11 @@ mod tests {
             let env = signed(signing);
             let ledger = Ledger::load(temp_path("ledger"));
             let mut ran = false;
-            let r = process_command(&env, &ring, &ledger, Utc::now(), |e| {
+            let r = process_command(&env, &ring, &ledger, Utc::now(), async {
                 ran = true;
-                ok_result(e)
-            });
+                ok_result(&env)
+            })
+            .await;
             assert_eq!(r.unwrap().status, ActionStatus::Succeeded);
             assert!(ran, "a command signed by a trusted key must execute");
         }
@@ -782,8 +800,8 @@ mod tests {
 
     // After the overlap window the old key is retired; a command it signed is
     // rejected and never reaches the actuator.
-    #[test]
-    fn retired_key_command_is_rejected() {
+    #[tokio::test]
+    async fn retired_key_command_is_rejected() {
         let old = generate_signing_key();
         let new = generate_signing_key();
         let env = signed(&old);
@@ -791,10 +809,11 @@ mod tests {
 
         let ledger = Ledger::load(temp_path("ledger"));
         let mut ran = false;
-        let r = process_command(&env, &ring, &ledger, Utc::now(), |e| {
+        let r = process_command(&env, &ring, &ledger, Utc::now(), async {
             ran = true;
-            ok_result(e)
-        });
+            ok_result(&env)
+        })
+        .await;
         assert_eq!(r.unwrap().status, ActionStatus::Rejected);
         assert!(!ran, "a retired-key command must never reach the actuator");
         assert!(!ledger.contains(env.command_id));
@@ -1005,12 +1024,11 @@ mod tests {
         let ring = RwLock::new(ring_of(&initial_key));
         let cred_dir = temp_path("remediation-creds");
         let ledger = Ledger::load(temp_path("remediation-ledger"));
-        let unused_socket = temp_path("unused.sock");
 
         refresh_keyring(&http, &base, &bearer, &ring, &cred_dir).await;
         assert_eq!(ring.read().unwrap().len(), 2, "refreshed keyring should be swapped in");
 
-        poll_once(&http, &base, agent_id, &bearer, &ring, &ledger, &unused_socket).await.unwrap();
+        poll_once(&http, &base, agent_id, &bearer, &ring, &ledger, &no_dispatch).await.unwrap();
         handle.await.unwrap();
 
         let calls = seen.lock().await;
@@ -1033,6 +1051,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn poll_once_dispatches_and_reports_with_agent_token() {
+        let key = generate_signing_key();
+        let env = signed(&key);
+        let cmd_id = env.command_id;
+        let agent_id = Uuid::now_v7();
+        let pending = serde_json::to_string(&vec![env]).unwrap();
+        // GET commands, POST result, then the same envelope offered again.
+        let (base, seen, handle) =
+            spawn_mock_http(vec![(200, pending.clone()), (200, "{}".into()), (200, pending)]).await;
+
+        let http = reqwest::Client::new();
+        let bearer = Bearer::new(Some("agent-tok".into()), None);
+        let ring = RwLock::new(ring_of(&key));
+        let ledger = Ledger::load(temp_path("dispatch-ledger"));
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatch = |env: CommandEnvelope, _ring: Keyring| {
+            // Counted on the call, not on the poll: a replay must not even call dispatch.
+            ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move { ok_result(&env) }
+        };
+
+        for _ in 0..2 {
+            poll_once(&http, &base, agent_id, &bearer, &ring, &ledger, &dispatch).await.unwrap();
+        }
+        handle.await.unwrap();
+
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1, "dispatch must run once");
+        let calls = seen.lock().await;
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1].0, format!("POST /agents/{agent_id}/commands/{cmd_id}/result HTTP/1.1"));
+        assert_eq!(calls[1].1.as_deref(), Some("Bearer agent-tok"));
+    }
+
+    #[tokio::test]
     async fn remediation_routes_fall_back_to_api_token_without_agent_token() {
         let key = generate_signing_key();
         let ring_json = ring_of(&key).to_json();
@@ -1049,10 +1101,9 @@ mod tests {
         let ring = RwLock::new(ring_of(&key));
         let cred_dir = temp_path("fallback-creds");
         let ledger = Ledger::load(temp_path("fallback-ledger"));
-        let unused_socket = temp_path("unused.sock");
 
         refresh_keyring(&http, &base, &bearer, &ring, &cred_dir).await;
-        poll_once(&http, &base, agent_id, &bearer, &ring, &ledger, &unused_socket).await.unwrap();
+        poll_once(&http, &base, agent_id, &bearer, &ring, &ledger, &no_dispatch).await.unwrap();
         handle.await.unwrap();
 
         let calls = seen.lock().await;

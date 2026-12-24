@@ -9,11 +9,9 @@
 mod buffer;
 mod config;
 mod detection;
-mod enrollment;
-mod remediation;
 mod transport;
 
-use ravn_agent::inference;
+use ravn_agent::{enrollment, inference, remediation};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -63,7 +61,14 @@ async fn main() -> anyhow::Result<()> {
     // Enrollment (#19): obtain/reuse the agent's mTLS identity before
     // connecting. Best-effort — a failure must not stop detection (the mTLS
     // handshake on the transport itself is wired in #26).
-    let identity = match enrollment::ensure_enrolled(&config).await {
+    let params = enrollment::EnrollParams {
+        cred_dir: &config.cred_dir,
+        endpoint: config.enroll_endpoint.as_deref(),
+        bootstrap_token: config.bootstrap_token.as_deref(),
+        agent_id: config.agent_id,
+        host: &config.host,
+    };
+    let identity = match enrollment::ensure_enrolled(&params).await {
         Ok(id) => id,
         Err(error) => {
             tracing::warn!(%error, "enrollment failed; continuing without an mTLS identity");
@@ -178,7 +183,8 @@ fn spawn_remediation(config: &Config, agent_token: Option<String>) {
     };
     let ledger = Arc::new(remediation::Ledger::load(config.cred_dir.join("command-ledger")));
     let bearer = remediation::Bearer::new(agent_token, config.api_token.clone());
-    tracing::info!(socket = %config.actuator_socket.display(), "remediation command pull enabled");
+    let socket = config.actuator_socket.clone();
+    tracing::info!(socket = %socket.display(), "remediation command pull enabled");
     tokio::spawn(remediation::run(
         reqwest::Client::new(),
         base,
@@ -187,7 +193,11 @@ fn spawn_remediation(config: &Config, agent_token: Option<String>) {
         ring,
         config.cred_dir.clone(),
         ledger,
-        config.actuator_socket.clone(),
+        // The actuator holds its own keyring and re-verifies.
+        move |env, _ring| {
+            let socket = socket.clone();
+            async move { remediation::send_to_actuator(&socket, &env) }
+        },
         config.command_poll_secs,
     ));
 }

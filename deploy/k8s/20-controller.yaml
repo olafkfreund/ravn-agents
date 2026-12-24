@@ -41,6 +41,10 @@ spec:
               value: "/var/run/secrets/ravn/token"
             - name: RAVN_CLUSTER
               value: "default"
+            # When using ravn-k8s-executor, set this to the cluster UUID;
+            # it must equal the executor's RAVN_EXECUTOR_ID.
+            # - name: RAVN_CONTROLLER_ID
+            #   value: "REPLACE-WITH-CLUSTER-UUID"
             - name: RAVN_LOG
               value: "info"
           securityContext:

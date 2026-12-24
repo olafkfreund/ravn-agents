@@ -6,6 +6,18 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Kubernetes executor enrollment ([#179](https://github.com/olafkfreund/ravn-agents/issues/179))
+
+The Kubernetes executor now enrolls with the control plane and pulls commands
+over HTTP instead of subscribing to NATS:
+
+- Set `clusterAgentId` (matching `RAVN_CONTROLLER_ID`), `executor.controlPlaneUrl`
+  (`RAVN_ENROLL_ENDPOINT`), and create the `ravn-executor-enroll` Secret with
+  the control plane's `RAVN_ENROLL_TOKEN`.
+- `RAVN_VERIFYING_KEY`, `RAVN_VERIFYING_KEY_FILE`, and `executor.signingKeyFile`
+  (and the old signing-key Secret) are removed; the executor receives its
+  keyring from enrollment.
+
 ## Trust-chain hardening ([#169](https://github.com/olafkfreund/ravn-agents/issues/169))
 
 ### Stop-the-world upgrade: durable commands and audit history

@@ -65,15 +65,15 @@ The loop runs through five phases; here is the honest per-phase status.
 - ✅ **P4 — Knowledge base.** Retrospectives accumulate into per-environment
   markdown with deterministic recall, so the fleet gets better at explaining
   itself over time.
-- ◑ **P5 — Breadth & K8s execution.** The **in-cluster Kubernetes executor** now
-  exists ([#146](https://github.com/olafkfreund/ravn-agents/issues/146)): it pulls
-  signed `CommandEnvelope`s, re-verifies the Ed25519 signature in-cluster, and runs
-  the typed `delete_pod` / `restart_deployment` / `pod_state` capabilities under
-  least-privilege namespaced RBAC, with the same precondition/verify/rollback loop
-  as the host actuator. Landed on the M6 hardening branch; the full **k3d
-  end-to-end** heal (detect → propose → approve → execute → verify) is pending
-  verification on a real cluster before release. Approval via alert sinks
-  (Slack/ntfy actionable buttons) remains future work.
+- ◑ **P5 — Breadth & K8s execution.** The **in-cluster Kubernetes executor**
+  ([#146](https://github.com/olafkfreund/ravn-agents/issues/146),
+  [#179](https://github.com/olafkfreund/ravn-agents/issues/179)) enrolls and
+  pulls signed `CommandEnvelope`s over HTTP, re-verifies the Ed25519 signature
+  in-cluster, and runs the typed `delete_pod` / `restart_deployment` /
+  `pod_state` capabilities under least-privilege RBAC, with the same
+  precondition/verify/rollback loop as the host actuator. The full **k3d
+  end-to-end** heal (detect → propose → approve → execute → verify) runs in CI.
+  Approval via alert sinks (Slack/ntfy actionable buttons) remains future work.
 
 > **Durability.** The remediation audit trail is now persisted to Postgres
 > ([#143](https://github.com/olafkfreund/ravn-agents/issues/143)) — every state

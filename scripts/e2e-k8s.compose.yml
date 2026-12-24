@@ -1,0 +1,19 @@
+# Override for scripts/e2e-k8s.sh (#179): real API auth and enrollment, so the
+# Kubernetes executor gets its own agent token. Relative paths resolve from the
+# repository root, where the base docker-compose.yml lives.
+services:
+  control-plane:
+    # E2E_API_PORT moves the host port when 18090 is taken.
+    ports: !override
+      - "${E2E_API_PORT:-18090}:8080"
+    environment:
+      RAVN_INSECURE_NO_AUTH: ""
+      RAVN_ADMIN_TOKEN: ${E2E_ADMIN_TOKEN}
+      RAVN_ENROLL_TOKEN: ${E2E_ENROLL_TOKEN}
+      RAVN_CA_CERT: /pki/ca.crt
+      RAVN_CA_KEY: /pki/ca.key
+      RAVN_TEMPLATES_DIR: /templates
+    volumes:
+      - ${E2E_PKI}:/pki:ro
+      # The image does not ship the remediation templates.
+      - ./templates:/templates:ro

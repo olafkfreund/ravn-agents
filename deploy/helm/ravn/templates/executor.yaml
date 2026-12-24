@@ -1,32 +1,35 @@
 {{/*
-ravn-executor — Deployment for supervised K8s pod healing (FUTURE — issue #146).
+ravn-k8s-executor — opt-in Deployment and state PVC for supervised K8s healing.
 
-This template is DISABLED by default (executor.enabled=false). It is present
-and validated by `helm lint` so the chart stays correct as the binary is built.
+Disabled by default (executor.enabled=false). To activate, set
+executor.enabled=true together with clusterAgentId (shared with
+ravn-controller) and executor.controlPlaneUrl, and create the
+executor.enrollTokenSecret Secret (key `token`) in the release namespace for
+initial enrollment.
 
-To activate: set executor.enabled=true in your values override. This requires:
-  1. The ravn-k8s image (or a separate executor.image) to ship the
-     `ravn-executor` binary — tracked in #146.
-  2. A Kubernetes Secret named `ravn-executor-signing-key` in the release
-     namespace containing the Ed25519 verifying key at the key `signing.key`.
-     The executor re-verifies every CommandEnvelope signature independently
-     (defence-in-depth identical to the host actuator — see ravn-actuator).
-  3. The control plane's remediation approval endpoint to be available and
-     configured — the signing call on the server side is part of #146.
-
-Architecture note: the executor watches pending remediation proposals from the
-control plane (polled via RAVN_INGEST_URL or a separate RAVN_EXECUTOR_API_URL),
-verifies the Ed25519-signed CommandEnvelope, and drives typed pod-healing actions
-(restart via eviction, force-delete, annotation update). It never takes action
-without a valid signed envelope — the same guarantee the host actuator provides.
+The executor enrolls with the control plane over HTTP, stores its per-agent
+token, pinned keyring, and command ledger on the PVC at /var/lib/ravn-executor,
+and polls for signed remediation commands.
 */}}
 {{- if .Values.executor.enabled }}
+{{- $clusterAgentId := required "clusterAgentId is required when executor.enabled=true" .Values.clusterAgentId }}
+{{- $controlPlaneUrl := required "executor.controlPlaneUrl is required when executor.enabled=true" .Values.executor.controlPlaneUrl }}
 ---
-# ── NOTE (#146) ──────────────────────────────────────────────────────────────
-# This Deployment is a pre-built scaffold. The ravn-executor binary, its exact
-# environment variables, and the signing-key Secret name/key are all defined by
-# issue #146. Update the env block below when #146 is merged.
-# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ravn-executor-state
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ravn.labels" . | nindent 4 }}
+    app.kubernetes.io/component: executor
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 100Mi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -35,9 +38,6 @@ metadata:
   labels:
     {{- include "ravn.labels" . | nindent 4 }}
     app.kubernetes.io/component: executor
-  annotations:
-    ravn.io/issue: "#146"
-    ravn.io/status: "gated — requires #146 binary and signing-key Secret"
 spec:
   replicas: 1
   strategy:
@@ -61,7 +61,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
-        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        {{- toYaml (merge (deepCopy .Values.podSecurityContext) (dict "fsGroup" 65532)) | nindent 8 }}
       containers:
         - name: executor
           # Use executor.image override if provided; else fall back to the
@@ -72,14 +72,24 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           {{- end }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          # TODO (#146): replace with the actual executor binary name.
-          command: ["ravn-executor"]
+          command: ["ravn-k8s-executor"]
           env:
-            {{- include "ravn.commonEnv" . | nindent 12 }}
-            # Path to the Ed25519 verifying key. The executor independently
-            # re-verifies every CommandEnvelope before taking action.
-            - name: RAVN_EXECUTOR_SIGNING_KEY_FILE
-              value: {{ .Values.executor.signingKeyFile | quote }}
+            - name: RAVN_EXECUTOR_ID
+              value: {{ $clusterAgentId | quote }}
+            - name: RAVN_ENROLL_ENDPOINT
+              value: {{ $controlPlaneUrl | quote }}
+            - name: RAVN_BOOTSTRAP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.executor.enrollTokenSecret | quote }}
+                  key: token
+                  optional: true
+            - name: RAVN_CRED_DIR
+              value: "/var/lib/ravn-executor"
+            - name: RAVN_CLUSTER
+              value: {{ .Values.cluster | quote }}
+            - name: RAVN_LOG
+              value: {{ .Values.logLevel | quote }}
             {{- with .Values.executor.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -88,21 +98,12 @@ spec:
           resources:
             {{- toYaml .Values.executor.resources | nindent 12 }}
           volumeMounts:
-            {{- include "ravn.tokenVolumeMount" . | nindent 12 }}
-            # Mount the signing key Secret projected by #146.
-            - name: executor-signing-key
-              mountPath: {{ dir .Values.executor.signingKeyFile | quote }}
-              readOnly: true
+            - name: state
+              mountPath: /var/lib/ravn-executor
       volumes:
-        {{- include "ravn.tokenVolume" . | nindent 8 }}
-        # Secret: create this before enabling the executor.
-        # kubectl create secret generic ravn-executor-signing-key \
-        #   --from-file=signing.key=/path/to/verifying.key \
-        #   -n ravn-system
-        - name: executor-signing-key
-          secret:
-            secretName: ravn-executor-signing-key
-            defaultMode: 0400
+        - name: state
+          persistentVolumeClaim:
+            claimName: ravn-executor-state
       {{- with .Values.executor.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

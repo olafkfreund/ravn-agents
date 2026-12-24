@@ -14,8 +14,6 @@ use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use ravn_core::{AgentId, EnrollRequest, EnrollResponse};
 use uuid::Uuid;
 
-use crate::config::Config;
-
 /// On-disk locations of the agent's mTLS and control-plane credentials.
 #[derive(Debug, Clone)]
 pub struct Identity {
@@ -49,43 +47,52 @@ impl Identity {
     }
 }
 
+/// What enrollment needs, from `ravnd`'s config or the K8s executor's
+/// environment.
+#[derive(Clone, Copy)]
+pub struct EnrollParams<'a> {
+    pub cred_dir: &'a Path,
+    pub endpoint: Option<&'a str>,
+    pub bootstrap_token: Option<&'a str>,
+    pub agent_id: Uuid,
+    pub host: &'a str,
+}
+
 /// Ensure the agent holds an mTLS identity (and per-agent token when issued),
 /// enrolling if necessary.
 ///
 /// Returns `Some` when an identity is available (reused or freshly issued) and
 /// `None` when enrollment isn't configured.
-pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
-    let id = Identity::in_dir(&config.cred_dir);
+pub async fn ensure_enrolled(params: &EnrollParams<'_>) -> Result<Option<Identity>> {
+    let id = Identity::in_dir(params.cred_dir);
     let existing_token = id.agent_token();
 
     if id.complete() {
         if existing_token.is_some()
-            || config.enroll_endpoint.is_none()
-            || config.bootstrap_token.is_none()
+            || params.endpoint.is_none()
+            || params.bootstrap_token.is_none()
         {
-            tracing::info!(dir = %config.cred_dir.display(), "agent credentials present; reusing");
+            tracing::info!(dir = %params.cred_dir.display(), "agent credentials present; reusing");
             return Ok(Some(id));
         }
         tracing::info!(
-            dir = %config.cred_dir.display(),
+            dir = %params.cred_dir.display(),
             "agent credentials present without agent token; re-enrolling"
         );
     }
 
-    let (Some(endpoint), Some(token)) =
-        (config.enroll_endpoint.as_deref(), config.bootstrap_token.as_deref())
-    else {
+    let (Some(endpoint), Some(token)) = (params.endpoint, params.bootstrap_token) else {
         tracing::info!("enrollment not configured; continuing without an mTLS identity");
         return Ok(None);
     };
 
-    let (csr_pem, key_pem) = generate_csr(config.agent_id)?;
+    let (csr_pem, key_pem) = generate_csr(params.agent_id)?;
 
     let url = format!("{}/enroll", endpoint.trim_end_matches('/'));
     let request = EnrollRequest {
         bootstrap_token: token.to_string(),
-        agent_id: AgentId(config.agent_id),
-        host: config.host.clone(),
+        agent_id: AgentId(params.agent_id),
+        host: params.host.to_string(),
         csr_pem,
     };
     let http = reqwest::Client::builder()
@@ -104,8 +111,8 @@ pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
     }
     let enrolled: EnrollResponse = resp.json().await.context("decoding enrollment response")?;
 
-    std::fs::create_dir_all(&config.cred_dir)
-        .with_context(|| format!("creating credential dir {}", config.cred_dir.display()))?;
+    std::fs::create_dir_all(params.cred_dir)
+        .with_context(|| format!("creating credential dir {}", params.cred_dir.display()))?;
     write_private(&id.key_path, &key_pem)?;
     std::fs::write(&id.cert_path, &enrolled.certificate_pem)
         .with_context(|| format!("writing {}", id.cert_path.display()))?;
@@ -122,22 +129,22 @@ pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
     // Pin the control plane's command-signing public key (#114): the agent
     // rejects any remediation command that does not verify against it. Kept for
     // backward compatibility / as the rotation fallback.
-    std::fs::write(config.cred_dir.join("command_pubkey.b64"), &enrolled.command_signing_pubkey)
-        .with_context(|| format!("writing command_pubkey.b64 in {}", config.cred_dir.display()))?;
+    std::fs::write(params.cred_dir.join("command_pubkey.b64"), &enrolled.command_signing_pubkey)
+        .with_context(|| format!("writing command_pubkey.b64 in {}", params.cred_dir.display()))?;
     // Pin the full command-signing keyring (#150) when the control plane provides
     // one: the active key plus any previous keys inside a rotation overlap window.
     // The remediation pull loop refreshes this on each check-in, so a key rotates
     // with no re-enrollment. An older control plane sends an empty string here —
     // the agent then relies on the single pinned key above.
     if !enrolled.command_keyring.is_empty() {
-        std::fs::write(config.cred_dir.join("command_keyring.json"), &enrolled.command_keyring)
-            .with_context(|| format!("writing command_keyring.json in {}", config.cred_dir.display()))?;
+        std::fs::write(params.cred_dir.join("command_keyring.json"), &enrolled.command_keyring)
+            .with_context(|| format!("writing command_keyring.json in {}", params.cred_dir.display()))?;
     }
 
     tracing::info!(
-        agent_id = %config.agent_id,
+        agent_id = %params.agent_id,
         not_after = %enrolled.not_after,
-        dir = %config.cred_dir.display(),
+        dir = %params.cred_dir.display(),
         has_agent_token,
         "enrolled; stored mTLS credentials"
     );
@@ -199,46 +206,32 @@ mod tests {
         dir
     }
 
+    /// Owned [`EnrollParams`].
+    struct TestConfig {
+        cred_dir: PathBuf,
+        agent_id: Uuid,
+        enroll_endpoint: Option<String>,
+        bootstrap_token: Option<String>,
+    }
+
+    impl TestConfig {
+        fn params(&self) -> EnrollParams<'_> {
+            EnrollParams {
+                cred_dir: &self.cred_dir,
+                endpoint: self.enroll_endpoint.as_deref(),
+                bootstrap_token: self.bootstrap_token.as_deref(),
+                agent_id: self.agent_id,
+                host: "test-host",
+            }
+        }
+    }
+
     fn test_config(
         cred_dir: PathBuf,
         enroll_endpoint: Option<String>,
         bootstrap_token: Option<String>,
-    ) -> Config {
-        Config {
-            server_url: "nats://127.0.0.1:14222".into(),
-            agent_id: Uuid::now_v7(),
-            host: "test-host".into(),
-            log: "info".into(),
-            journald_enable: false,
-            journald_min_priority: 4,
-            journald_skip_kernel: false,
-            auth_enable: false,
-            config_drift_paths: vec![],
-            failed_units_enable: false,
-            failed_units_grace_secs: 15,
-            systemd_user_bus: false,
-            updates_enable: false,
-            nix_profile: PathBuf::from("/nix/var/nix/profiles/system"),
-            update_poll_secs: 30,
-            inference_enable: false,
-            inference_endpoint: "http://127.0.0.1:18181".into(),
-            inference_model: "test".into(),
-            inference_timeout_secs: 15,
-            digest_enable: false,
-            digest_interval_secs: 3600,
-            digest_max_events: 100,
-            digest_min_severity: ravn_core::Severity::Info,
-            heartbeat_interval_secs: 15,
-            buffer_path: "outbox.db".into(),
-            buffer_max: 100,
-            enroll_endpoint,
-            bootstrap_token,
-            cred_dir,
-            remediation_enable: false,
-            actuator_socket: PathBuf::from("/run/ravn/actuator.sock"),
-            command_poll_secs: 10,
-            api_token: None,
-        }
+    ) -> TestConfig {
+        TestConfig { cred_dir, agent_id: Uuid::now_v7(), enroll_endpoint, bootstrap_token }
     }
 
     async fn read_request(
@@ -348,7 +341,7 @@ mod tests {
                 .await;
         cfg.enroll_endpoint = Some(endpoint);
 
-        let id = ensure_enrolled(&cfg).await.unwrap().expect("enrolled");
+        let id = ensure_enrolled(&cfg.params()).await.unwrap().expect("enrolled");
         handle.await.unwrap();
 
         assert!(id.token_path.exists(), "agent-token file must be written");
@@ -370,7 +363,7 @@ mod tests {
             spawn_enroll_server(vec![(200, enroll_response_json(cfg.agent_id, None))]).await;
         cfg.enroll_endpoint = Some(endpoint);
 
-        let id = ensure_enrolled(&cfg).await.unwrap().expect("enrolled");
+        let id = ensure_enrolled(&cfg.params()).await.unwrap().expect("enrolled");
         handle.await.unwrap();
 
         assert!(id.complete());
@@ -397,7 +390,7 @@ mod tests {
         .await;
         cfg.enroll_endpoint = Some(endpoint);
 
-        let id = ensure_enrolled(&cfg).await.unwrap().expect("re-enrolled");
+        let id = ensure_enrolled(&cfg.params()).await.unwrap().expect("re-enrolled");
         handle.await.unwrap();
         assert_eq!(id.agent_token().as_deref(), Some("upgraded-tok"));
         let mode = std::fs::metadata(&id.token_path).unwrap().permissions().mode() & 0o777;
@@ -406,7 +399,7 @@ mod tests {
         assert!(!seen.lock().await[0].contains_key("x-ravn-agent-token"));
 
         // Second call has both complete cert and agent token — must reuse without HTTP.
-        let id2 = ensure_enrolled(&cfg).await.unwrap().expect("reused");
+        let id2 = ensure_enrolled(&cfg.params()).await.unwrap().expect("reused");
         assert_eq!(id2.agent_token().as_deref(), Some("upgraded-tok"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -420,7 +413,7 @@ mod tests {
         std::fs::write(&existing.ca_path, "a").unwrap();
 
         let cfg = test_config(dir.clone(), Some("http://127.0.0.1:1".into()), None);
-        let id = ensure_enrolled(&cfg).await.unwrap().expect("reused");
+        let id = ensure_enrolled(&cfg.params()).await.unwrap().expect("reused");
         assert!(id.complete());
         assert_eq!(id.agent_token(), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -430,7 +423,7 @@ mod tests {
     async fn unconfigured_enrollment_without_creds_returns_none() {
         let dir = test_dir("unconfigured");
         let cfg = test_config(dir.clone(), None, None);
-        assert!(ensure_enrolled(&cfg).await.unwrap().is_none());
+        assert!(ensure_enrolled(&cfg.params()).await.unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -449,7 +442,7 @@ mod tests {
         .await;
         cfg.enroll_endpoint = Some(endpoint);
 
-        let id = ensure_enrolled(&cfg).await.unwrap().expect("re-enrolled");
+        let id = ensure_enrolled(&cfg.params()).await.unwrap().expect("re-enrolled");
         handle.await.unwrap();
 
         let headers = seen.lock().await;

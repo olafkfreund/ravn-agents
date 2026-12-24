@@ -53,6 +53,10 @@ spec:
           command: ["ravn-controller"]
           env:
             {{- include "ravn.commonEnv" . | nindent 12 }}
+            {{- if .Values.clusterAgentId }}
+            - name: RAVN_CONTROLLER_ID
+              value: {{ .Values.clusterAgentId | quote }}
+            {{- end }}
             {{- if .Values.controller.watchNamespace }}
             - name: RAVN_K8S_NAMESPACE
               value: {{ .Values.controller.watchNamespace | quote }}

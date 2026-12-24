@@ -1,20 +1,28 @@
-# Deployment for ravn-k8s-executor (#146)
+# Deployment and state PVC for ravn-k8s-executor
 #
-# Runs the executor as a separate Deployment in `ravn-system`. An alternative
-# is to run it as a sidecar alongside the controller, but a separate Deployment
-# keeps the privilege boundary clear: only the executor pod holds the
-# pod-delete / deployment-patch RBAC grants.
+# Runs the executor as a separate Deployment in `ravn-system`. Keeping it
+# separate from the controller preserves the privilege boundary: only the
+# executor pod holds pod-delete and deployment-patch RBAC grants.
 #
-# Before applying, create the Secret with the Ed25519 public key:
-#
-#   kubectl create secret generic ravn-verifying-key \
-#     --namespace ravn-system \
-#     --from-literal=key="<base64-encoded Ed25519 public key>"
-#
-# The key is the control plane's *public* verifying key — it contains no
-# secret material and could equally live in a ConfigMap, but a Secret keeps
-# the manifest consistent with how the host actuator is provisioned.
+# The executor enrolls with the control plane using the optional
+# `ravn-executor-enroll` Secret (key `token`) and persists its agent token,
+# keyring, and command ledger on the `ravn-k8s-executor-state` PVC.
 
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ravn-k8s-executor-state
+  namespace: ravn-system
+  labels:
+    app.kubernetes.io/name: ravn-k8s-executor
+    app.kubernetes.io/part-of: ravn
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 100Mi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -25,6 +33,8 @@ metadata:
     app.kubernetes.io/part-of: ravn
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: ravn-k8s-executor
@@ -40,29 +50,34 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534        # nobody
+        fsGroup: 65534
         seccompProfile:
           type: RuntimeDefault
       containers:
         - name: executor
-          image: ghcr.io/olafkfreund/ravn-k8s-executor:latest  # replace with actual image
-          args: []
+          image: ravn-k8s:latest
+          imagePullPolicy: IfNotPresent
+          command: ["ravn-k8s-executor"]
           env:
             - name: RAVN_EXECUTOR_ID
+              value: "REPLACE-WITH-CLUSTER-UUID"
+            - name: RAVN_ENROLL_ENDPOINT
+              value: "http://REPLACE-WITH-CONTROL-PLANE:8080"
+            - name: RAVN_BOOTSTRAP_TOKEN
               valueFrom:
-                fieldRef:
-                  fieldPath: metadata.uid     # stable pod UID as agent identity
+                secretKeyRef:
+                  name: ravn-executor-enroll
+                  key: token
+                  optional: true
+            - name: RAVN_CRED_DIR
+              value: "/var/lib/ravn-executor"
             - name: RAVN_CLUSTER
               value: "ravn-dev"               # override per environment
-            - name: NATS_URL
-              value: "nats://nats.ravn-system.svc.cluster.local:4222"
-            - name: RAVN_VERIFYING_KEY_FILE
-              value: "/etc/ravn/verifying-key"
             - name: RAVN_LOG
               value: "info"
           volumeMounts:
-            - name: verifying-key
-              mountPath: /etc/ravn
-              readOnly: true
+            - name: state
+              mountPath: /var/lib/ravn-executor
           resources:
             requests:
               cpu: 10m
@@ -76,10 +91,7 @@ spec:
             capabilities:
               drop: ["ALL"]
       volumes:
-        - name: verifying-key
-          secret:
-            secretName: ravn-verifying-key
-            items:
-              - key: key
-                path: verifying-key
+        - name: state
+          persistentVolumeClaim:
+            claimName: ravn-k8s-executor-state
       restartPolicy: Always

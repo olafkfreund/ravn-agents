@@ -1,5 +1,7 @@
 //! NATS ingestion: subscribe, validate against the shared schema, persist.
 
+use std::sync::atomic::Ordering;
+
 use futures_util::StreamExt;
 use ravn_core::{Heartbeat, Message};
 use serde::de::DeserializeOwned;
@@ -34,7 +36,7 @@ pub async fn run(state: AppState) {
     let mut sub = match state.nats.subscribe(SUBJECT).await {
         Ok(sub) => sub,
         Err(error) => {
-            tracing::error!(%error, subject = SUBJECT, "failed to subscribe; ingestion disabled");
+            tracing::error!(%error, subject = SUBJECT, "failed to subscribe");
             return;
         }
     };
@@ -42,7 +44,11 @@ pub async fn run(state: AppState) {
     // Ensure the SUBSCRIBE reaches the broker before we report ready, so we
     // don't miss messages published immediately after startup (core NATS has
     // no replay).
-    let _ = state.nats.flush().await;
+    if let Err(error) = state.nats.flush().await {
+        tracing::error!(%error, subject = SUBJECT, "failed to flush the subscription");
+        return;
+    }
+    state.tasks.ingest.store(true, Ordering::SeqCst);
 
     tracing::info!(subject = SUBJECT, "ingestion subscribed");
 
@@ -156,7 +162,11 @@ pub async fn run_heartbeats(state: AppState) {
             return;
         }
     };
-    let _ = state.nats.flush().await;
+    if let Err(error) = state.nats.flush().await {
+        tracing::error!(%error, subject = HEARTBEAT_SUBJECT, "failed to flush the heartbeat subscription");
+        return;
+    }
+    state.tasks.heartbeats.store(true, Ordering::SeqCst);
     tracing::info!(subject = HEARTBEAT_SUBJECT, "heartbeat ingestion subscribed");
 
     while let Some(nats_msg) = sub.next().await {

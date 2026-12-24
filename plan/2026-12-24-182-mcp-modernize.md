@@ -157,9 +157,48 @@ moved to `--token-file` switch back to `RAVN_MCP_TOKEN` or `--token`.
 
 ## Deviations
 
-None yet.
+- Step 6: the direct `serde` dependency left crates/ravn-mcp/Cargo.toml with
+  `protocol.rs`, its only user.
+- Step 8: approve and reject results go through the same `relay` as reads, so
+  they are defused too (no effect on their values).
+- Review r1 F2: a committed Postgres test (`event_by_id_reads_a_stored_event`)
+  was added beyond step 4's no-database test.
+- Review r1 F3: D4's 50-entry cut now appends a `…[truncated]` entry (51 in
+  all); the `get_event` description and docs/mcp-server.md say so.
+- Review r1 F4: error results are defused too (step 8 covered read results);
+  they are not wrapped as untrusted.
 
 ## Evidence
+
+- 1: `cargo test -p ravn-mcp client` → test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out (lib)
+- 2: `cargo test -p ravn-mcp annot` → test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out
+- 3 red: `cargo test -p ravn-mcp config` → test result: FAILED. 7 passed; 3 failed (`token_flag_is_rejected_without_echoing_the_value`, `token_file_is_trimmed_and_wins_over_env`, `unreadable_or_empty_token_file_is_an_error`)
+- 3: `cargo test -p ravn-mcp config` → test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out
+- 4: `nix develop -c cargo test -p ravn-server event_by_id` → test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 102 filtered out
+- 5: `cargo test -p ravn-mcp get_event` → test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 28 filtered out; `cargo test -p ravn-mcp --test schema` → test result: ok. 6 passed; 0 failed
+- 6 red: `cargo test -p ravn-mcp --test protocol` (old loop) → `method not found: server/discover`; test result: FAILED. 2 passed; 3 failed
+- 6: `cargo test -p ravn-mcp` → 29 + 5 + 6 passed, 0 failed; `cargo clippy -p ravn-mcp --all-targets -- -D warnings` → Finished (no warnings)
+- 7: `cargo test -p ravn-mcp structured` → test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 28 filtered out
+- 8 red: `cargo test -p ravn-mcp untrusted` → test result: FAILED. 0 passed; 2 failed (`untrusted_text_is_marked_and_capped`, `instructions_mark_untrusted_text`)
+- 8: `cargo test -p ravn-mcp untrusted` → test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 27 filtered out
+- 9 red: `cargo test -p ravn-mcp confirm` → `missing confirm`: left `Some(false)`, right `Some(true)`; POST sent with no GET; test result: FAILED. 0 passed; 2 failed
+- 9: `cargo test -p ravn-mcp confirm` → test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 27 filtered out
+- 10: `./scripts/techdocs-sync.sh && git status --short docs-techdocs` → only mcp-server.md and upgrading.md; `grep -n -- '--token ' docs/mcp-server.md` → no output; printf hand check against target/debug/ravn-mcp returned both responses 30 of 30 runs
+- O1: `cargo test -p ravn-mcp client` → 6 passed (lib), includes `truncate_backs_off_to_a_char_boundary` and `silent_control_plane_times_out`
+- O2: `cargo test -p ravn-mcp --test protocol` → test result: ok. 5 passed; 0 failed
+- O3: `cargo test -p ravn-mcp --test protocol` → `protocol_errors_carry_the_right_codes` ok
+- O4: `cargo test -p ravn-mcp annot` → 3 passed, 0 failed
+- O5: `cargo test -p ravn-mcp untrusted` → 2 passed, 0 failed
+- O6: `cargo test -p ravn-mcp confirm` → 2 passed, 0 failed
+- O7: `cargo test -p ravn-mcp structured` → 1 passed, 0 failed
+- O8: `cargo test -p ravn-mcp config` → 10 passed, 0 failed
+- O9: `cargo test -p ravn-server event_by_id` → 1 passed; `cargo test -p ravn-mcp get_event` → 1 passed
+- all: `nix develop -c cargo clippy --workspace --all-targets -- -D warnings` → Finished, rc 0; `nix develop -c cargo test --workspace` → 318 passed, 0 failed, 17 ignored
+- all: `cargo test -p ravn-server -- --ignored` (throwaway Postgres 17) → test result: ok. 17 passed; 0 failed; plus a temporary, uncommitted test of `db::get_event` (known id found, nil id `None`) → 1 passed
+- all: `nix flake check -L` (on a copy of the worktree, so the untracked `tests/protocol.rs` is included) → rc 0; x86_64-linux only
+- review r1: `cargo test -p ravn-mcp` → 31 + 5 + 6 passed, 0 failed; with the `/proposal/id` match removed, `confirm_mismatch_sends_no_post` fails on `unknown id`
+- review r1: `cargo test -p ravn-server -- --ignored` (throwaway Postgres 17) → test result: ok. 18 passed; 0 failed
+- review r1: `nix develop -c cargo clippy --workspace --all-targets -- -D warnings` → Finished, rc 0; `cargo test --workspace` → 320 passed, 0 failed, 18 ignored; `cargo fmt -p ravn-mcp --check` clean; `nix flake check -L` (copy of the worktree) → rc 0
 
 ## Review triage
 
@@ -169,3 +208,11 @@ None yet.
 - agy-plan r1 F3 no successful tools/call in the stdio protocol test => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/182/plan/2026-12-24-182-mcp-modernize.md)
 - agy-plan r1 F4 no test on the server instructions for O5 => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/182/plan/2026-12-24-182-mcp-modernize.md)
 - agy-plan r1 F5 list_remediation_proposals has three return paths, not two => fixed (/mnt/code/Source-home/GitHub/ravn-agents-wt/182/plan/2026-12-24-182-mcp-modernize.md)
+- claude-diff r1: 7 findings
+- claude-diff r1 F1 no test for the id binding of the approve gate => fixed (crates/ravn-mcp/src/tools.rs)
+- claude-diff r1 F2 no committed test runs the `get_event` SQL => fixed (crates/ravn-server/src/api.rs)
+- claude-diff r1 F3 arrays cut to 50 with no marker => fixed (crates/ravn-mcp/src/tools.rs, docs/mcp-server.md)
+- claude-diff r1 F4 error bodies relayed without defuse => fixed (crates/ravn-mcp/src/tools.rs)
+- claude-diff r1 F5 `limit` cast to u32 wraps (pre-existing) => fixed (crates/ravn-mcp/src/tools.rs)
+- claude-diff r1 F6 Evidence step 3 filtered count differs from the rerun => rejected: snapshot from before step 6 removed a test; the pass count matches
+- claude-diff r1 F7 crates/ravn-mcp/tests/protocol.rs is untracked => rejected: not a code defect; the manager adds it at commit (workers never stage)

@@ -120,6 +120,18 @@ async fn list_events(
     Ok(Json(events))
 }
 
+/// Fetch a single event.
+#[utoipa::path(get, path = "/api/events/{id}", tag = "events",
+    params(("id" = Uuid, Path, description = "Event id")),
+    responses((status = 200, body = StoredEvent), (status = 404, description = "Unknown event")))]
+async fn get_event(State(state): State<AppState>, Path(id): Path<Uuid>) -> Response {
+    match db::get_event(&state.pool, id).await {
+        Ok(Some(event)) => Json(event).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "event not found").into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
 /// List all registered agents with status and labels.
 #[utoipa::path(get, path = "/api/agents", tag = "agents",
     responses((status = 200, description = "Registered agents", body = [Agent])))]
@@ -231,7 +243,7 @@ async fn stream_events(mut socket: WebSocket, state: AppState) {
 /// The OpenAPI specification for the control plane.
 #[derive(OpenApi)]
 #[openapi(
-    paths(health, ready, list_events, list_agents, get_agent, put_labels, delete_agent, list_categories, topology),
+    paths(health, ready, list_events, get_event, list_agents, get_agent, put_labels, delete_agent, list_categories, topology),
     components(schemas(Health, Readiness, StoredEvent, Agent, CategoryDimension, crate::db::CategoryValue,
         Topology, crate::db::TopologyGroup, crate::db::TopologyNode)),
     info(
@@ -862,6 +874,7 @@ pub fn router(state: AppState) -> Router {
     let stateful = Router::new()
         .route("/ready", get(ready))
         .route("/api/events", get(list_events))
+        .route("/api/events/{id}", get(get_event))
         .route("/api/agents", get(list_agents))
         .route("/api/agents/{id}", get(get_agent).delete(delete_agent))
         .route("/api/agents/{id}/labels", axum::routing::put(put_labels))
@@ -1419,10 +1432,60 @@ mod tests {
         assert_eq!(call(&insecure, "/api/me", "", None).await, StatusCode::OK);
     }
 
+    #[tokio::test]
+    async fn event_by_id_route_exists() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+        let mut state = test_state(pool).await;
+        state.agent_lookup = |_, hash| Box::pin(async move {
+            Ok((hash == ravn_crypto::agent_token_hash("test-agent")).then_some(Uuid::nil()))
+        });
+        let app = router(state);
+        assert_eq!(call(&app, "/api/events/not-a-uuid", "test-viewer", None).await, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&app, "/api/events/not-a-uuid", "unknown", None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app, "/api/events/not-a-uuid", "test-agent", None).await, StatusCode::FORBIDDEN);
+
+        let (status, body) = get_json("/openapi.json").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["paths"]["/api/events/{id}"]["get"].is_object());
+    }
+
     fn result_body(command_id: Uuid) -> serde_json::Value {
         serde_json::json!({
             "command_id": command_id, "status": "succeeded", "finished_at": chrono::Utc::now()
         })
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn event_by_id_reads_a_stored_event() {
+        let pool = live_pool().await;
+        let msg = ravn_core::Message::new(ravn_core::Event {
+            id: Uuid::now_v7(),
+            occurred_at: chrono::Utc::now(),
+            observed_at: chrono::Utc::now(),
+            agent_id: ravn_core::AgentId(Uuid::now_v7()),
+            host: "node-1".into(),
+            severity: ravn_core::Severity::Warning,
+            title: "stored".into(),
+            category_hints: vec![],
+            payload: ravn_core::Payload::Journald(ravn_core::JournaldPayload {
+                message: "m".into(),
+                ..Default::default()
+            }),
+        });
+        db::insert_message(&pool, &msg).await.unwrap();
+        let app = router(test_state(pool).await);
+        let get = |id: Uuid| {
+            app.clone().oneshot(Request::get(format!("/api/events/{id}"))
+                .header(AUTHORIZATION, "Bearer test-viewer").body(Body::empty()).unwrap())
+        };
+        let found = get(msg.event.id).await.unwrap();
+        assert_eq!(found.status(), StatusCode::OK);
+        let body = found.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["title"], "stored");
+        assert_eq!(get(Uuid::now_v7()).await.unwrap().status(), StatusCode::NOT_FOUND);
     }
 
     async fn live_pool() -> sqlx::PgPool {

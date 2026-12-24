@@ -40,17 +40,17 @@ the action path):
 
 | Tool | What it does |
 | --- | --- |
-| `list_agents` | All registered agents with status (`online`/`stale`/`offline`), host, labels, and last-seen time. |
-| `list_recent_events` | Recent deterministic detection events, newest first. Optional `limit` (1–500, default 50). |
+| `list_agents` | All registered agents with status (`online`/`stale`/`offline`), host, labels, and last-seen time. Returns `{"agents": [...]}`. |
+| `list_recent_events` | Recent deterministic detection events, newest first. Optional `limit` (1–500, default 50). Returns `{"events": [...]}`. |
 | `get_event` | A single event by `id` (UUID), including payload and any LLM explanation. |
 | `get_topology` | The fleet shaped for the topology diagram, optionally grouped by a label key (`group_by`, e.g. `env`). |
-| `list_remediation_proposals` | Remediation records, by default only those awaiting a decision (`pending_only`, default `true`). Read-only — does **not** approve or reject. |
+| `list_remediation_proposals` | Remediation records, by default only those awaiting a decision (`pending_only`, default `true`). Read-only — does **not** approve or reject. Returns `{"proposals": [...]}`. |
 
 ### Mutating (gated behind `--allow-mutations` + admin token)
 
 | Tool | What it does |
 | --- | --- |
-| `approve_remediation` | Approve a **pending** proposal by `id`: the control plane signs and enqueues the command, attributed to the supplied admin token. |
+| `approve_remediation` | Approve a **pending** proposal by `id` with `confirm` (`{"action": "...", "host": "..."}`) matching the pending proposal: the control plane signs and enqueues the command, attributed to the supplied admin token. |
 | `reject_remediation` | Reject a pending proposal by `id`. Records the rejection in the audit trail; no command is issued. |
 
 Each tool carries honest MCP annotations (`readOnlyHint`, `destructiveHint`,
@@ -66,7 +66,7 @@ env var, which wins over the default):
 | Flag | Env var | Default | Meaning |
 | --- | --- | --- | --- |
 | `--url URL` | `RAVN_MCP_URL` | `http://127.0.0.1:8080` | Control-plane base URL. |
-| `--token TOKEN` | `RAVN_MCP_TOKEN` | *(none)* | Bearer token for the control plane. A viewer token is enough for the read tools; mutations need an admin token. |
+| `--token-file PATH` | `RAVN_MCP_TOKEN` | *(none)* | Bearer token for the control plane (`--token-file` reads and trims a file; `--token` was removed so tokens never appear in the process list). A viewer token is enough for the read tools; mutations need an admin token. |
 | `--allow-mutations` | `RAVN_MCP_ALLOW_MUTATIONS` | off | Expose the approve/reject tools. Requires an admin token. |
 | *(n/a)* | `RAVN_MCP_LOG` / `RUST_LOG` | `warn` | Tracing filter. Logs go to **stderr** so stdout stays clean for the protocol. |
 
@@ -137,8 +137,9 @@ point at the container image entrypoint.
 
 Any MCP host that launches a stdio server works the same way: run `ravn-mcp` as
 the server command, pass configuration through the environment, and let the host
-drive the `initialize` → `tools/list` → `tools/call` handshake. The server
-advertises protocol version `2025-06-18`.
+drive the protocol. The server speaks MCP `2026-07-28` (stateless,
+`server/discover`) and still serves the `initialize` handshake of `2025-11-25`
+and earlier, answering with the version the client asked for.
 
 You can sanity-check it by hand:
 
@@ -181,3 +182,16 @@ container's stdin/stdout.
   There is no generic "run this" tool, by design — the only state changes
   possible are approve/reject of pre-authored, deterministic remediation
   proposals, and only when explicitly enabled.
+- **Relayed text is untrusted.** In read results, text from monitored hosts (event
+  titles, payloads, explanations, proposal parameters and rationales, action
+  output) is wrapped in `<<untrusted>>…<</untrusted>>`, and the server
+  instructions tell the model it is data. Every relayed string is capped at 1000
+  characters and every list under those keys at 50 entries, both marked
+  `…[truncated]`; host names, labels and ids are capped but not wrapped.
+- **This lowers the risk of prompt injection; it does not remove it.** A model
+  that obeys injected text can read the action and host from
+  `list_remediation_proposals` and echo them in `confirm`. What `confirm` buys is
+  that a wrong or invented id approves nothing, and your client's permission
+  prompt shows the action and host (`params`, such as the unit name, are not
+  echoed). The controls remain the human at that prompt, the read-only default
+  and the actuator's own checks.

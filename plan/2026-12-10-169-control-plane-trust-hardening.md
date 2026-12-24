@@ -486,6 +486,27 @@ fault will produce a new proposal.
   used `wget`, absent from the runtime image; now bash `/dev/tcp`), NATS 4222
   published with a firewall warning (#175 tracks NATS auth), and step 1 clones
   the repository because the compose file builds from source.
+- Step 7: the backfill takes decision times from `decision_json`
+  (`approved_at` / `at`), not from `updated_at`, which a later result
+  overwrites and which would order an approval after its own result. A policy
+  approval records no time and uses `inserted_at`. `pending_faults` is
+  backfilled in SQL (it matches Rust's encoding, asserted by
+  `migration_0007_backfill`), so there is no startup backfill; `DedupKey`
+  became that single string (`remediation.rs`) so the test compares against
+  the code's own encoding.
+- Step 8: the `unverifiable` transition written at startup has actor `system`.
+  No principal or policy causes it, and the decided actor strings have none for
+  the server itself.
+- Step 8: `GET /agents/{id}/commands` now reads Postgres, so the database-free
+  router test `agent_routes_permissions` asserts "passed the guard" as 500 from
+  an unreachable pool instead of 200. The 200 path is covered by the live tests.
+- Step 9: the seeded `control_state` row has `updated_by = 'system'`, the same
+  server-itself actor as step 8's `unverifiable` transition. Seeding writes no
+  audit row (only `PUT /api/control` does).
+- Step 11: the rollback notes go beyond the plan's Rollback section. A proposal
+  decided by a reverted server leaves its `pending_faults` row, which would
+  suppress that fault after a second upgrade, so `docs/upgrading.md` gives the
+  SQL that removes stale claims before upgrading again (not rehearsed).
 
 ## Evidence
 
@@ -523,6 +544,27 @@ fault will produce a new proposal.
 - 3 red: `cargo test -p ravn-server policy::` → `guarded_never_auto_executes` FAILED (left: Auto, right: Approve)
 - 3: `cargo test -p ravn-server policy::` → 12 passed; 0 failed
 
+- 8 red (pre-step code, throwaway Postgres): `concurrent_approve` → 8 approvals all 200 and 8 commands queued (left: 8, right: 1); `transitions_approve_then_reject_conflicts` → reject after approve returned 200 (right: 409)
+- 8: `cargo test -p ravn-server -- --ignored` (throwaway Postgres 17) → 15 passed; `cargo test --workspace` → 306 passed, 0 failed, 15 ignored; `cargo clippy --workspace --all-targets -- -D warnings` → clean
+- 8: `nix build .#remediation-e2e` (from a copy of the worktree, because 0007 was still untracked) → test script finished in 113s, passed
+
+- 7 red (pre-step code, throwaway Postgres): `cargo test -p ravn-server -- --ignored migration_0007` → FAILED, 0 passed; 2 failed (`relation "remediation_transitions" does not exist`)
+- 7: `cargo test -p ravn-server -- --ignored migration_0007` (manager, Postgres 17) → ok. 2 passed; 0 failed
+- 7: crates/ravn-server/migrations/0007_commands_control_audit.sql
+- 8: `cargo test -p ravn-server -- --ignored concurrent` (manager) → ok. 3 passed; 0 failed
+- 9: `cargo test -p ravn-server -- --include-ignored control` (manager) → ok. 3 passed; 0 failed
+- 9 red (worker, pre-change code): `cargo test -p ravn-server control_` → test api::tests::control_viewer_cannot_write ... FAILED; 0 passed; 1 failed
+- 10: `tsc --noEmit && vite build` in portal/ (manager) → ✓ built in 2.39s
+- 10: manual authenticated portal check (worker, devenv stack, admin + viewer tokens) → viewer controls disabled, freeze confirm shown, 409/423 messages shown
+- 11: docs/upgrading.md
+- 7-11: `cargo clippy --workspace --all-targets -- -D warnings` (manager) → clean
+- 7-11: `cargo test --workspace` (manager) → 308 passed, 0 failed, 17 ignored
+- 7-11: `cargo test -p ravn-server -- --include-ignored` (manager, Postgres 17) → ok. 102 passed; 0 failed
+- O3: `cargo test -p ravn-server -- --ignored concurrent` → ok. 3 passed; 0 failed
+- O4: `cargo test -p ravn-server -- --ignored dedup_` → ok. 3 passed; 0 failed
+- O7: `cargo test -p ravn-server -- --include-ignored control` → ok. 3 passed; 0 failed
+- O8: `cargo test -p ravn-server -- --ignored migration_0007` → ok. 2 passed; 0 failed
+
 ## Review triage
 
 - codex r1: 12 findings
@@ -551,3 +593,14 @@ fault will produce a new proposal.
 - claude-diff r2 F2 token committed before the agent saves it; lost response, failed write or a pre-#169 ravnd enrolling against the new server leaves the agent locked out => fixed (docs/upgrading.md lost-in-transit note)
 - claude-diff r2 F3 failed bearer causes an unthrottled DB lookup and WARN on /agents/<uuid> => deferred: #174
 - claude-diff r2 F4 quickstart pre-existing: /healthz probe, NATS 4222 not published, tarball download but compose builds from source => fixed (docs/host-quickstart.md, dist/docker-compose/docker-compose.quickstart.yml); NATS has no auth, deferred: #175
+- claude-diff r3: 10 findings
+- claude-diff r3 F1 [blocker] no evidence for the manual portal check, portal build, PR C rollback rehearsal or `nix flake check` => fixed (all run on the fixed tree: headless Chromium against a local server on Postgres 17.10 and NATS showed viewer approve/reject/freeze disabled, admin freeze confirm, "the fleet is frozen" (423) and "this remediation was already decided" (409), with screenshots; `tsc` + `vite build` pass; rehearsal with the pre-PR C server plus migration 0007 started on the migrated database, its reject left a stale claim, the documented DELETE removed 1 and the new server restarted; `nix flake check` passed on a copy that includes 0007, x86_64-linux only)
+- claude-diff r3 F2 auto path trusted the replica's stale control snapshot => fixed (crates/ravn-server/src/db.rs reads the controls `FOR SHARE` and leaves the proposal pending; remediation.rs test; docs/upgrading.md)
+- claude-diff r3 F3 unbounded `duplicate_result` rows => fixed (db.rs keeps one per command; api.rs test; narrows O8: later repeats are not appended)
+- claude-diff r3 F4 each replica auto-ran the same event => fixed (db.rs `claim_fault` allows one record per event and template; index in migration 0007; remediation.rs concurrent test; extends O4)
+- claude-diff r3 F5 missing reject rollback, reject-then-approve, frozen auto insert and transitions role tests => fixed (crates/ravn-server/src/remediation.rs, api.rs)
+- claude-diff r3 F6 reject held one pool connection while taking a second => fixed (db.rs rolls back first; one-connection test in remediation.rs)
+- claude-diff r3 F7 no-op `PUT /api/control` bumped the version and audited => fixed (db.rs; api.rs test)
+- claude-diff r3 F8 pending proposal's `proposed` actor was `policy:auto` => fixed (db.rs uses `system`; api.rs test)
+- claude-diff r3 F9 stale kill-switch comment and dangling docs fragment => fixed (policy/example.toml, docs/architecture.md, docs-techdocs/architecture.md)
+- claude-diff r3 F10 migration 0007 is untracked => rejected: no code change needed; the manager must `git add` it with the commit

@@ -4,9 +4,10 @@
 //! auth routes are added by their own issues (#24, #25, #26).
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
@@ -117,6 +118,18 @@ async fn list_events(
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let events = db::recent_events(&state.pool, limit).await?;
     Ok(Json(events))
+}
+
+/// Fetch a single event.
+#[utoipa::path(get, path = "/api/events/{id}", tag = "events",
+    params(("id" = Uuid, Path, description = "Event id")),
+    responses((status = 200, body = StoredEvent), (status = 404, description = "Unknown event")))]
+async fn get_event(State(state): State<AppState>, Path(id): Path<Uuid>) -> Response {
+    match db::get_event(&state.pool, id).await {
+        Ok(Some(event)) => Json(event).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "event not found").into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
 }
 
 /// List all registered agents with status and labels.
@@ -230,7 +243,7 @@ async fn stream_events(mut socket: WebSocket, state: AppState) {
 /// The OpenAPI specification for the control plane.
 #[derive(OpenApi)]
 #[openapi(
-    paths(health, ready, list_events, list_agents, get_agent, put_labels, delete_agent, list_categories, topology),
+    paths(health, ready, list_events, get_event, list_agents, get_agent, put_labels, delete_agent, list_categories, topology),
     components(schemas(Health, Readiness, StoredEvent, Agent, CategoryDimension, crate::db::CategoryValue,
         Topology, crate::db::TopologyGroup, crate::db::TopologyNode)),
     info(
@@ -326,7 +339,8 @@ async fn metrics(State(state): State<AppState>) -> Response {
 
 /// Agent enrollment (#19): exchange a bootstrap token + CSR for a signed
 /// client certificate. Authenticated by the bootstrap token itself (so it is
-/// exempt from bearer auth). Re-enrollment also requires the current agent token.
+/// exempt from bearer auth). Re-enrollment also requires the current agent token,
+/// or the pending `X-Ravn-Next-Agent-Token` it was already rotated to (#181).
 async fn enroll(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -351,13 +365,21 @@ async fn enroll_agent(
     req: ravn_core::EnrollRequest,
 ) -> Result<Response, ApiError> {
     let id = req.agent_id.0;
+    // The token the agent stored before asking, so a lost response can be retried (#181).
+    let next = match headers.get("X-Ravn-Next-Agent-Token") {
+        None => None,
+        Some(value) => match value.to_str() {
+            Ok(token) if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) => Some(token),
+            _ => return Ok((StatusCode::BAD_REQUEST, "invalid next agent token").into_response()),
+        },
+    };
     let mut tx = pool.begin().await?;
     // The upsert locks even a newly created row until token issuance commits.
     db::touch_agent(&mut *tx, id, &req.host).await?;
     if let Some(expected) = db::agent_token_hash_for(&mut *tx, id).await? {
-        let matches = headers.get("X-Ravn-Agent-Token")
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|token| constant_time_eq(&ravn_crypto::agent_token_hash(token), &expected));
+        let current = headers.get("X-Ravn-Agent-Token").and_then(|value| value.to_str().ok());
+        let matches = [current, next].into_iter().flatten()
+            .any(|token| constant_time_eq(&ravn_crypto::agent_token_hash(token), &expected));
         if !matches {
             return Ok((StatusCode::UNAUTHORIZED, "invalid agent token").into_response());
         }
@@ -374,7 +396,7 @@ async fn enroll_agent(
     let not_after = chrono::DateTime::from_timestamp(not_after.unix_timestamp(), 0)
         .unwrap_or_else(chrono::Utc::now);
 
-    let agent_token = ravn_crypto::new_agent_token();
+    let agent_token = next.map_or_else(ravn_crypto::new_agent_token, str::to_owned);
     db::record_enrollment(&mut *tx, id, not_after).await?;
     db::set_agent_token_hash(&mut *tx, id, &ravn_crypto::agent_token_hash(&agent_token)).await?;
     tx.commit().await?;
@@ -600,15 +622,6 @@ async fn ingest(
     headers: axum::http::HeaderMap,
     Json(message): Json<ravn_core::Message>,
 ) -> Response {
-    let allowed = {
-        let mut limiter = state.ingest_rate_limiter.lock().unwrap();
-        limiter.consume(1.0)
-    };
-    if !allowed {
-        tracing::warn!("ingest rate limit exceeded");
-        return (StatusCode::TOO_MANY_REQUESTS, "too many requests").into_response();
-    }
-
     if state.ingest_auth.is_none() && state.ingest_token_review.is_none() {
         return (StatusCode::NOT_FOUND, "authenticated ingest is not enabled").into_response();
     }
@@ -625,6 +638,9 @@ async fn ingest(
     let mut identity = state.ingest_auth.as_ref().and_then(|a| a.validate(token).ok());
     if identity.is_none() {
         if let Some(tr) = state.ingest_token_review.as_ref() {
+            if !state.token_review_limiter.lock().unwrap().consume(1.0) {
+                return rate_limited("token-review");
+            }
             match tr.validate(token).await {
                 Ok(claims) => identity = Some(claims),
                 Err(error) => tracing::debug!(%error, "TokenReview rejected token"),
@@ -634,8 +650,36 @@ async fn ingest(
 
     match identity {
         Some(claims) => {
-            tracing::debug!(sub = %claims.sub, event_id = %message.event.id, "authenticated ingest");
-            crate::ingest::persist_message(&state, &message).await;
+            let event = &message.event;
+            let (sub, agent_id, host) = (&claims.sub, event.agent_id.0, &event.host);
+            let listed = state.ingest_allow.get(sub)
+                .is_some_and(|hosts| hosts.contains("*") || hosts.contains(host));
+            // After the allowlist, so only configured identities get a bucket.
+            let sender = format!("sa:{sub}");
+            if listed && !state.ingest_rate_limiter.lock().unwrap().consume(&sender) {
+                return rate_limited(&sender);
+            }
+            // An enrolled agent publishes with its own token, never through here.
+            let enrolled = if listed && !agent_id.is_nil() {
+                crate::db::agent_token_hash_for(&state.pool, agent_id).await.map(|h| h.is_some())
+            } else {
+                Ok(true)
+            };
+            match enrolled {
+                Ok(false) => {}
+                Ok(true) => {
+                    tracing::warn!(%sub, %agent_id, %host, "ingest refused");
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                Err(error) => {
+                    tracing::error!(%error, %sub, %agent_id, %host, "ingest check failed");
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            }
+            tracing::debug!(%sub, event_id = %event.id, "authenticated ingest");
+            if !crate::ingest::persist_message(&state, &message).await {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             (StatusCode::ACCEPTED, "accepted").into_response()
         }
         None => {
@@ -643,6 +687,75 @@ async fn ingest(
             (StatusCode::UNAUTHORIZED, "invalid token").into_response()
         }
     }
+}
+
+/// Lets `ravnd` tell a 400/413/422 from this server, which it may drop, from a
+/// proxy's, which it must not (#178).
+async fn mark_publish(mut response: Response) -> Response {
+    let value = axum::http::HeaderValue::from_static("1");
+    response.headers_mut().insert("x-ravn-publish", value);
+    response
+}
+
+/// Guard, per-agent rate limit and body binding shared by the publish routes.
+fn check_publish(
+    state: &AppState,
+    principal: &Principal,
+    id: Uuid,
+    body_id: Uuid,
+    body_host: &str,
+) -> Result<(), StatusCode> {
+    let host = principal.publisher_host(id)?;
+    let sender = format!("agent:{id}");
+    if !state.ingest_rate_limiter.lock().unwrap().consume(&sender) {
+        tracing::warn!(%sender, "ingest rate limit exceeded");
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    if body_id != id || host.is_some_and(|host| host != body_host) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}
+
+/// A host agent publishes a detection with its own token (#178).
+async fn post_agent_event(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(message): Json<ravn_core::Message>,
+) -> StatusCode {
+    let (agent_id, host) = (message.event.agent_id.0, &message.event.host);
+    if let Err(refused) = check_publish(&state, &principal, id, agent_id, host) {
+        return refused;
+    }
+    if !crate::ingest::persist_message(&state, &message).await {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    StatusCode::ACCEPTED
+}
+
+/// A host agent's heartbeat, bound like its events (#178).
+async fn post_agent_heartbeat(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(heartbeat): Json<ravn_core::Heartbeat>,
+) -> StatusCode {
+    if let Err(refused) = check_publish(&state, &principal, id, heartbeat.agent_id.0, &heartbeat.host)
+    {
+        return refused;
+    }
+    state.metrics.heartbeats.inc();
+    if let Err(error) = crate::db::record_heartbeat(&state.pool, &heartbeat).await {
+        tracing::warn!(%error, agent_id = %id, "failed to record heartbeat");
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    StatusCode::ACCEPTED
+}
+
+fn rate_limited(sender: &str) -> Response {
+    tracing::warn!(%sender, "ingest rate limit exceeded");
+    (StatusCode::TOO_MANY_REQUESTS, "too many requests").into_response()
 }
 
 /// Look up a key in a URL query string. Values are returned as-is — JWT bearer
@@ -702,7 +815,7 @@ use crate::auth::Role;
 enum Principal {
     User { subject: String, role: Role },
     Token { name: &'static str, role: Role },
-    Agent { id: Uuid },
+    Agent { id: Uuid, host: String },
     Insecure,
 }
 
@@ -719,7 +832,7 @@ impl Principal {
         match self {
             Self::User { subject, .. } => format!("user:{subject}"),
             Self::Token { name, .. } => format!("token:{name}"),
-            Self::Agent { id } => format!("agent:{id}"),
+            Self::Agent { id, .. } => format!("agent:{id}"),
             Self::Insecure => "insecure".into(),
         }
     }
@@ -727,7 +840,7 @@ impl Principal {
     fn require_agent(&self, state: &AppState, agent_id: Uuid) -> Result<(), StatusCode> {
         match self {
             Self::Insecure => Ok(()),
-            Self::Agent { id } if *id == agent_id => Ok(()),
+            Self::Agent { id, .. } if *id == agent_id => Ok(()),
             Self::Token { role: Role::Admin, .. } if state.legacy_agent_auth => {
                 let mut warnings = state.legacy_warnings.lock().expect("legacy warning lock poisoned");
                 let hour = std::time::Duration::from_secs(3600);
@@ -741,13 +854,24 @@ impl Principal {
             _ => Err(StatusCode::FORBIDDEN),
         }
     }
+
+    /// Who may publish as `agent_id` (#178): that agent, bound to the returned
+    /// host, or anyone when no auth is configured. No legacy admin fallback.
+    fn publisher_host(&self, agent_id: Uuid) -> Result<Option<&str>, StatusCode> {
+        match self {
+            Self::Insecure => Ok(None),
+            Self::Agent { id, host } if *id == agent_id => Ok(Some(host)),
+            _ => Err(StatusCode::FORBIDDEN),
+        }
+    }
 }
 
 /// Resolve a static bearer token to a role (dev/bootstrap path).
 fn role_for(token: &str, admin: Option<&str>, viewer: Option<&str>) -> Option<Role> {
-    if admin == Some(token) {
+    let is = |expected: Option<&str>| expected.is_some_and(|e| constant_time_eq(token.as_bytes(), e.as_bytes()));
+    if is(admin) {
         Some(Role::Admin)
-    } else if viewer == Some(token) {
+    } else if is(viewer) {
         Some(Role::Viewer)
     } else {
         None
@@ -766,12 +890,17 @@ async fn auth_mw(State(state): State<AppState>, mut req: Request, next: Next) ->
     }
     let agent_id = req.uri().path().strip_prefix("/agents/")
         .and_then(|path| path.split_once('/')).and_then(|(id, _)| id.parse::<Uuid>().ok());
-    let response = match authenticate(&state, req.headers(), req.uri()).await {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>()
+        .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |info| info.0.ip());
+    let has_bearer = req.headers().get(AUTHORIZATION)
+        .and_then(|h| h.to_str().ok()).is_some_and(|h| h.starts_with("Bearer "));
+    let response = match authenticate(&state, req.headers(), req.uri(), peer).await {
         Ok(principal) => {
             let allowed = match principal.role() {
                 Some(role) => authorized(req.method(), role),
                 None => matches!(req.extensions().get::<axum::extract::MatchedPath>().map(|p| p.as_str()),
-                    Some("/agents/{id}/commands" | "/agents/{id}/commands/{cmd}/result" | "/command-keys")),
+                    Some("/agents/{id}/commands" | "/agents/{id}/commands/{cmd}/result" | "/command-keys"
+                        | "/agents/{id}/events" | "/agents/{id}/heartbeat")),
             };
             if allowed {
                 req.extensions_mut().insert(principal);
@@ -783,25 +912,33 @@ async fn auth_mw(State(state): State<AppState>, mut req: Request, next: Next) ->
         Err(status) => status.into_response(),
     };
     if let Some(agent_id) = agent_id {
-        if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+            && state.auth_throttle.lock().expect("auth throttle lock poisoned").warn_denied(agent_id, has_bearer)
+        {
             tracing::warn!(%agent_id, status = %response.status(), "agent request denied");
         }
     }
     response
 }
 
-async fn authenticate(state: &AppState, headers: &axum::http::HeaderMap, uri: &axum::http::Uri) -> Result<Principal, StatusCode> {
+async fn authenticate(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+    peer: IpAddr,
+) -> Result<Principal, StatusCode> {
     if state.admin_token.is_none() && state.viewer_token.is_none() && state.user_auth.is_none() {
         return Ok(Principal::Insecure);
     }
-    // Prefer the Authorization header; fall back to the `access_token` query
-    // param. Browsers cannot set headers on a WebSocket upgrade, so the live
-    // feed (/ws/events) presents its bearer in the query (#101).
+    // Prefer the Authorization header. Browsers cannot set headers on a WebSocket
+    // upgrade, so the live feed (/ws/events), and only it, may present its bearer
+    // in the `access_token` query param (#101, #174).
     let header_token = headers
         .get(AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "));
-    let token = header_token.or_else(|| query_param(uri.query(), "access_token"))
+    let query_token = || query_param(uri.query(), "access_token").filter(|_| uri.path() == "/ws/events");
+    let token = header_token.or_else(query_token)
         .ok_or(StatusCode::UNAUTHORIZED)?;
     if let Some(role) = role_for(token, state.admin_token.as_deref(), state.viewer_token.as_deref()) {
         let name = match role { Role::Admin => "admin-token", Role::Viewer => "viewer-token" };
@@ -814,12 +951,17 @@ async fn authenticate(state: &AppState, headers: &axum::http::HeaderMap, uri: &a
             Err(_) => {}
         }
     }
-    let id = (state.agent_lookup)(&state.pool, ravn_crypto::agent_token_hash(token)).await
+    // Only the database lookup is throttled; a match gives the token back (#174).
+    if !state.auth_throttle.lock().expect("auth throttle lock poisoned").take(peer) {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let (id, host) = (state.agent_lookup)(&state.pool, ravn_crypto::agent_token_hash(token)).await
         .map_err(|error| {
             tracing::error!(%error, "agent credential lookup failed");
             StatusCode::INTERNAL_SERVER_ERROR
         })?.ok_or(StatusCode::UNAUTHORIZED)?;
-    Ok(Principal::Agent { id })
+    state.auth_throttle.lock().expect("auth throttle lock poisoned").refund(peer);
+    Ok(Principal::Agent { id, host })
 }
 
 /// Stateless system routes (liveness + the OpenAPI document).
@@ -834,6 +976,7 @@ pub fn router(state: AppState) -> Router {
     let stateful = Router::new()
         .route("/ready", get(ready))
         .route("/api/events", get(list_events))
+        .route("/api/events/{id}", get(get_event))
         .route("/api/agents", get(list_agents))
         .route("/api/agents/{id}", get(get_agent).delete(delete_agent))
         .route("/api/agents/{id}/labels", axum::routing::put(put_labels))
@@ -843,6 +986,14 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/enroll", axum::routing::post(enroll))
         .route("/ingest", axum::routing::post(ingest))
+        .route(
+            "/agents/{id}/events",
+            axum::routing::post(post_agent_event).layer(middleware::map_response(mark_publish)),
+        )
+        .route(
+            "/agents/{id}/heartbeat",
+            axum::routing::post(post_agent_heartbeat).layer(middleware::map_response(mark_publish)),
+        )
         .route("/agents/{id}/commands", get(get_commands))
         .route("/agents/{id}/commands/{cmd}/result", axum::routing::post(post_command_result))
         .route("/command-keys", get(get_command_keys))
@@ -1130,14 +1281,17 @@ mod tests {
             viewer_token: Some("test-viewer".into()),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             ca: None, enroll_token: None, ingest_auth: None, ingest_token_review: None,
+            ingest_allow: Default::default(),
             inference: None, user_auth: None, oidc_public: None,
             command_signer: Arc::new(crate::command::CommandSigner::load_or_generate(None).unwrap()),
             templates: Default::default(),
             knowledge: Arc::new(crate::knowledge::KnowledgeBase::open(None).unwrap()),
             policy: Arc::new(crate::policy::PolicyEngine::new(Default::default(), false, 0, Default::default())),
             command_ttl_secs: 60,
-            ingest_rate_limiter: Arc::new(std::sync::Mutex::new(crate::state::TokenBucket::new(1., 1.))),
+            ingest_rate_limiter: Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(1., 1.))),
+            token_review_limiter: Arc::new(std::sync::Mutex::new(crate::state::TokenBucket::new(1., 1.))),
             settings_lock: Default::default(),
+            auth_throttle: Default::default(),
         }
     }
 
@@ -1174,6 +1328,59 @@ mod tests {
         // A misspelt field must not pass for a successful no-op.
         let typo = serde_json::json!({ "frozen": true });
         assert_eq!(put(&app, "/api/control", "test-admin", typo).await, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn failed_auth_is_throttled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+        let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+        let mut state = test_state(pool).await;
+        state.agent_lookup = |_, _| Box::pin(async {
+            LOOKUPS.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        });
+        let app = router(state.clone());
+        let mut last = StatusCode::OK;
+        for _ in 0..30 {
+            last = call(&app, "/api/me", "bad", None).await;
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+        assert!(LOOKUPS.load(Ordering::SeqCst) <= 21);
+        assert_eq!(call(&app, "/api/me", "test-admin", None).await, StatusCode::OK);
+        // Another source address has its own budget, and its denial is logged once.
+        let id = Uuid::now_v7();
+        let peer: SocketAddr = "192.0.2.1:4000".parse().unwrap();
+        let request = Request::get(format!("/agents/{id}/commands"))
+            .header(AUTHORIZATION, "Bearer bad")
+            .extension(ConnectInfo(peer))
+            .body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert!(!state.auth_throttle.lock().unwrap().warn_denied(id, true));
+    }
+
+    #[tokio::test]
+    async fn matched_agent_lookups_are_refunded() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+        let mut state = test_state(pool).await;
+        state.agent_lookup = |_, _| Box::pin(async { Ok(Some((Uuid::nil(), "h".into()))) });
+        let app = router(state);
+        // Past the burst of 20; an agent gets 403 on /api/me, never 429.
+        for _ in 0..30 {
+            assert_eq!(call(&app, "/api/me", "agent", None).await, StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn query_token_only_on_event_stream() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+        let app = router(test_state(pool).await);
+        let status = |uri: &'static str| {
+            let app = app.clone();
+            async move { app.oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap().status() }
+        };
+        assert_eq!(status("/api/me?access_token=test-admin").await, StatusCode::UNAUTHORIZED);
+        assert_ne!(status("/ws/events?access_token=test-admin").await, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -1243,7 +1450,7 @@ mod tests {
         // Transitions are for viewers, not agents; a rejected proposal stays so.
         let history = format!("/api/remediations/{}/transitions", waiting.id);
         assert_eq!(call(&app, &history, "test-viewer", None).await, StatusCode::OK);
-        state.agent_lookup = |_, _| Box::pin(async { Ok(Some(Uuid::nil())) });
+        state.agent_lookup = |_, _| Box::pin(async { Ok(Some((Uuid::nil(), "h".into()))) });
         assert_eq!(call(&router(state.clone()), &history, "an-agent", None).await, StatusCode::FORBIDDEN);
         let gone = rem::fault();
         let gone = ravn_core::RemediationProposal { params: [("unit".into(), "gone.service".into())].into(), ..gone };
@@ -1296,6 +1503,249 @@ mod tests {
         rem::drop_scratch_db(admin, pool, name).await;
     }
 
+    /// A pool with no database behind it: every query fails fast.
+    fn dead_pool() -> sqlx::PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy("postgres://127.0.0.1:1/test").unwrap()
+    }
+
+    /// A signed ServiceAccount token for `sub`.
+    fn sa_token(sub: &str) -> String {
+        use crate::auth::tests::{claims, sign};
+        let mut claims = claims("https://kube.test", "ravn", 600);
+        claims.sub = sub.into();
+        sign(&claims)
+    }
+
+    fn ingest_body(agent_id: Uuid, host: &str) -> Option<serde_json::Value> {
+        Some(serde_json::to_value(crate::ingest::tests::message(agent_id, host)).unwrap())
+    }
+
+    #[tokio::test]
+    async fn ingest_rate_limit_is_per_sender_and_after_auth() {
+        let mut state = test_state(dead_pool()).await;
+        state.ingest_auth = Some(std::sync::Arc::new(crate::auth::tests::auth()));
+        state.ingest_rate_limiter =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(1., 0.)));
+        state.token_review_limiter =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::state::TokenBucket::new(1., 0.)));
+        let allow = ["a", "b", "c"].map(|sub| (sub.to_string(), ["*".to_string()].into()));
+        state.ingest_allow = std::sync::Arc::new(allow.into());
+        let limited = StatusCode::TOO_MANY_REQUESTS;
+        let body = ingest_body(Uuid::now_v7(), "prod");
+        let [a, b, c] = ["a", "b", "c"].map(sa_token);
+
+        let app = router(state.clone());
+        assert_ne!(call(&app, "/ingest", &a, body.clone()).await, limited);
+        assert_eq!(call(&app, "/ingest", &a, body.clone()).await, limited);
+        assert_ne!(call(&app, "/ingest", &b, body.clone()).await, limited, "sub B has its own bucket");
+        let unlisted = sa_token("d");
+        for _ in 0..2 {
+            let got = call(&app, "/ingest", &unlisted, body.clone()).await;
+            assert_eq!(got, StatusCode::FORBIDDEN, "an unlisted sub gets no bucket");
+        }
+
+        state.ingest_token_review = Some(std::sync::Arc::new(crate::auth::TokenReviewValidator::new(
+            "http://127.0.0.1:1", "reviewer".into(), None, "ravn".into(),
+        ).unwrap()));
+        let app = router(state);
+        assert_eq!(call(&app, "/ingest", "garbage", body.clone()).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app, "/ingest", "garbage", body.clone()).await, limited);
+        assert_ne!(call(&app, "/ingest", &c, body).await, limited, "JWKS tokens bypass TokenReview");
+    }
+
+    /// Ingest auth on, `sa-prod` bound to host `prod`, `sa-any` to any host.
+    async fn ingest_state(pool: sqlx::PgPool) -> AppState {
+        let mut state = test_state(pool).await;
+        state.ingest_auth = Some(std::sync::Arc::new(crate::auth::tests::auth()));
+        state.ingest_rate_limiter =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(100., 0.)));
+        let allow = [("sa-prod", "prod"), ("sa-any", "*")]
+            .map(|(sub, host)| (sub.to_string(), [host.to_string()].into()));
+        state.ingest_allow = std::sync::Arc::new(allow.into());
+        state
+    }
+
+    #[tokio::test]
+    async fn ingest_allow_binds_the_serviceaccount_to_its_hosts() {
+        // No database: an allowed event ends in 503, a refused one in 403.
+        let app = router(ingest_state(dead_pool()).await);
+        let id = Uuid::now_v7();
+        for (sub, agent_id, host, want) in [
+            ("sa-prod", id, "other", StatusCode::FORBIDDEN),
+            ("sa-unknown", id, "prod", StatusCode::FORBIDDEN),
+            ("sa-prod", Uuid::nil(), "prod", StatusCode::FORBIDDEN),
+            ("sa-prod", id, "prod", StatusCode::SERVICE_UNAVAILABLE),
+            ("sa-any", id, "other", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let got = call(&app, "/ingest", &sa_token(sub), ingest_body(agent_id, host)).await;
+            assert_eq!(got, want, "{sub} {agent_id} {host}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn ingest_enrolled_agent_id_is_refused() {
+        let pool = live_pool().await;
+        let app = router(ingest_state(pool.clone()).await);
+        let enrolled = Uuid::now_v7();
+        db::touch_agent(&pool, enrolled, "prod").await.unwrap();
+        db::set_agent_token_hash(&pool, enrolled, &ravn_crypto::agent_token_hash(&enrolled.to_string()))
+            .await.unwrap();
+        let token = sa_token("sa-prod");
+        let post = |id| call(&app, "/ingest", &token, ingest_body(id, "prod"));
+        assert_eq!(post(enrolled).await, StatusCode::FORBIDDEN);
+        let fresh = Uuid::now_v7();
+        assert_eq!(post(fresh).await, StatusCode::ACCEPTED);
+        sqlx::query("DELETE FROM agents WHERE agent_id = ANY($1)")
+            .bind(vec![enrolled, fresh]).execute(&pool).await.unwrap();
+    }
+
+    fn publish_body(route: &str, agent_id: Uuid, host: &str) -> Option<serde_json::Value> {
+        match route {
+            "events" => ingest_body(agent_id, host),
+            _ => Some(serde_json::to_value(crate::ingest::tests::heartbeat(agent_id, host)).unwrap()),
+        }
+    }
+
+    /// Just enough of a NATS server: on each `SUB`, deliver that subject's frames.
+    async fn fake_nats(frames: Vec<(&'static str, Uuid, Vec<u8>)>) -> async_nats::Client {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(b"INFO {\"max_payload\":1048576}\r\n").await.unwrap();
+            let (read, mut write) = sock.into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line == "PING" {
+                    write.write_all(b"PONG\r\n").await.unwrap();
+                } else if let Some(rest) = line.strip_prefix("SUB ") {
+                    let (subject, sid) = rest.split_once(' ').unwrap();
+                    let prefix = subject.trim_end_matches('*');
+                    for (of, id, payload) in frames.iter().filter(|f| f.0 == prefix) {
+                        let head = format!("MSG {of}{id} {sid} {}\r\n", payload.len());
+                        write.write_all(head.as_bytes()).await.unwrap();
+                        write.write_all(payload).await.unwrap();
+                        write.write_all(b"\r\n").await.unwrap();
+                    }
+                }
+            }
+        });
+        async_nats::connect(addr).await.unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn nats_subject_is_enforced_by_both_loops() {
+        let pool = live_pool().await;
+        let [bad_msg, good_msg, bad_hb, good_hb] = [(); 4].map(|_| Uuid::now_v7());
+        let message = |id| serde_json::to_vec(&ingest_body(id, "prod")).unwrap();
+        let beat = |id| serde_json::to_vec(&publish_body("heartbeat", id, "prod")).unwrap();
+        // Each loop gets a payload on another id's subject first, then a good one.
+        let mut state = test_state(pool.clone()).await;
+        state.nats = fake_nats(vec![
+            ("ravn.messages.", Uuid::now_v7(), message(bad_msg)),
+            ("ravn.messages.", good_msg, message(good_msg)),
+            ("ravn.heartbeat.", Uuid::now_v7(), beat(bad_hb)),
+            ("ravn.heartbeat.", good_hb, beat(good_hb)),
+        ])
+        .await;
+        let loops = [
+            tokio::spawn(crate::ingest::run(state.clone())),
+            tokio::spawn(crate::ingest::run_heartbeats(state.clone())),
+        ];
+        let stored = || async {
+            sqlx::query_scalar::<_, Uuid>("SELECT agent_id FROM agents WHERE agent_id = ANY($1)")
+                .bind(vec![bad_msg, good_msg, bad_hb, good_hb])
+                .fetch_all(&pool).await.unwrap()
+        };
+        // Frames are handled in order: once the good ones are in, the bad ones are done.
+        for _ in 0..100 {
+            let got = stored().await;
+            if got.contains(&good_msg) && got.contains(&good_hb) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let got = stored().await;
+        loops.iter().for_each(|task| task.abort());
+        sqlx::query("DELETE FROM agents WHERE agent_id = ANY($1)")
+            .bind(vec![bad_msg, good_msg, bad_hb, good_hb]).execute(&pool).await.unwrap();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got.contains(&good_msg) && got.contains(&good_hb));
+    }
+
+    #[tokio::test]
+    async fn publish_rejections_are_marked_as_ravns() {
+        let app = router(test_state(dead_pool()).await);
+        for route in ["events", "heartbeat"] {
+            let request = Request::builder().method("POST")
+                .uri(format!("/agents/{}/{route}", Uuid::now_v7()))
+                .header(AUTHORIZATION, "Bearer test-admin")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert!(response.headers().contains_key("x-ravn-publish"), "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_publish_is_bound_to_the_token_and_host() {
+        // No database: a publish that passes the checks ends in 503.
+        let mut state = test_state(dead_pool()).await;
+        state.ingest_rate_limiter =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(100., 0.)));
+        state.agent_lookup = |_, hash| Box::pin(async move {
+            Ok((hash == ravn_crypto::agent_token_hash("test-agent")).then(|| (Uuid::nil(), "h".into())))
+        });
+        let (own, other) = (Uuid::nil(), Uuid::now_v7());
+        let (forbidden, stored) = (StatusCode::FORBIDDEN, StatusCode::SERVICE_UNAVAILABLE);
+        for legacy in [false, true] {
+            state.legacy_agent_auth = legacy;
+            let app = router(state.clone());
+            for route in ["events", "heartbeat"] {
+                for (path, token, body_id, host, want) in [
+                    (own, "test-agent", own, "h", stored),
+                    (other, "test-agent", other, "h", forbidden),
+                    (own, "test-agent", other, "h", forbidden),
+                    (own, "test-agent", own, "other", forbidden),
+                    (own, "test-admin", own, "h", forbidden),
+                    (own, "test-viewer", own, "h", forbidden),
+                    (own, "unknown", own, "h", StatusCode::UNAUTHORIZED),
+                ] {
+                    let uri = format!("/agents/{path}/{route}");
+                    let got = call(&app, &uri, token, publish_body(route, body_id, host)).await;
+                    assert_eq!(got, want, "{route} {token} {path} {body_id} {host} legacy={legacy}");
+                }
+            }
+        }
+
+        // One bucket per agent, shared by both routes.
+        state.ingest_rate_limiter =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(1., 0.)));
+        let app = router(state.clone());
+        for (route, want) in [("events", stored), ("heartbeat", StatusCode::TOO_MANY_REQUESTS)] {
+            let uri = format!("/agents/{own}/{route}");
+            assert_eq!(call(&app, &uri, "test-agent", publish_body(route, own, "h")).await, want);
+        }
+
+        // Development mode (no auth configured) is accepted.
+        state.admin_token = None;
+        state.viewer_token = None;
+        state.ingest_rate_limiter =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(100., 0.)));
+        let app = router(state);
+        for route in ["events", "heartbeat"] {
+            let uri = format!("/agents/{other}/{route}");
+            assert_eq!(call(&app, &uri, "", publish_body(route, other, "any")).await, stored);
+        }
+    }
+
     #[tokio::test]
     async fn agent_routes_permissions() {
         // No database behind this pool: a command pull that passes the guard ends in 500.
@@ -1305,7 +1755,7 @@ mod tests {
         let mut state = test_state(pool).await;
         let id = Uuid::nil();
         state.agent_lookup = |_, hash| Box::pin(async move {
-            Ok((hash == ravn_crypto::agent_token_hash("test-agent")).then_some(Uuid::nil()))
+            Ok((hash == ravn_crypto::agent_token_hash("test-agent")).then(|| (Uuid::nil(), "h".into())))
         });
         let uri = format!("/agents/{id}/commands");
         let app = router(state.clone());
@@ -1337,10 +1787,60 @@ mod tests {
         assert_eq!(call(&insecure, "/api/me", "", None).await, StatusCode::OK);
     }
 
+    #[tokio::test]
+    async fn event_by_id_route_exists() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+        let mut state = test_state(pool).await;
+        state.agent_lookup = |_, hash| Box::pin(async move {
+            Ok((hash == ravn_crypto::agent_token_hash("test-agent")).then_some((Uuid::nil(), "h".into())))
+        });
+        let app = router(state);
+        assert_eq!(call(&app, "/api/events/not-a-uuid", "test-viewer", None).await, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&app, "/api/events/not-a-uuid", "unknown", None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app, "/api/events/not-a-uuid", "test-agent", None).await, StatusCode::FORBIDDEN);
+
+        let (status, body) = get_json("/openapi.json").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["paths"]["/api/events/{id}"]["get"].is_object());
+    }
+
     fn result_body(command_id: Uuid) -> serde_json::Value {
         serde_json::json!({
             "command_id": command_id, "status": "succeeded", "finished_at": chrono::Utc::now()
         })
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn event_by_id_reads_a_stored_event() {
+        let pool = live_pool().await;
+        let msg = ravn_core::Message::new(ravn_core::Event {
+            id: Uuid::now_v7(),
+            occurred_at: chrono::Utc::now(),
+            observed_at: chrono::Utc::now(),
+            agent_id: ravn_core::AgentId(Uuid::now_v7()),
+            host: "node-1".into(),
+            severity: ravn_core::Severity::Warning,
+            title: "stored".into(),
+            category_hints: vec![],
+            payload: ravn_core::Payload::Journald(ravn_core::JournaldPayload {
+                message: "m".into(),
+                ..Default::default()
+            }),
+        });
+        db::insert_message(&pool, &msg).await.unwrap();
+        let app = router(test_state(pool).await);
+        let get = |id: Uuid| {
+            app.clone().oneshot(Request::get(format!("/api/events/{id}"))
+                .header(AUTHORIZATION, "Bearer test-viewer").body(Body::empty()).unwrap())
+        };
+        let found = get(msg.event.id).await.unwrap();
+        assert_eq!(found.status(), StatusCode::OK);
+        let body = found.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["title"], "stored");
+        assert_eq!(get(Uuid::now_v7()).await.unwrap().status(), StatusCode::NOT_FOUND);
     }
 
     async fn live_pool() -> sqlx::PgPool {
@@ -1384,7 +1884,9 @@ mod tests {
         issuer.ca = Some(test_ca().into());
         issuer.enroll_token = Some("test".into());
         let issuer = router(issuer);
-        let handler = test_state(pool.clone()).await;
+        let mut handler = test_state(pool.clone()).await;
+        handler.ingest_rate_limiter =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(100., 0.)));
         let req = enroll_request();
         let enroll = |req: &ravn_core::EnrollRequest, current: Option<&str>| {
             let mut request = Request::post("/enroll").header("content-type", "application/json");
@@ -1427,6 +1929,12 @@ mod tests {
         let new = issued_token(enroll(&req, Some(&old)).await.unwrap()).await;
         assert_eq!(call(&handler, &uri, &old, None).await, StatusCode::UNAUTHORIZED);
         assert_eq!(call(&handler, &uri, &new, None).await, StatusCode::OK);
+        for route in ["events", "heartbeat"] {
+            let publish = format!("/agents/{}/{route}", req.agent_id.0);
+            let body = publish_body(route, req.agent_id.0, &req.host);
+            assert_eq!(call(&handler, &publish, &new, body.clone()).await, StatusCode::ACCEPTED, "{route}");
+            assert_eq!(call(&handler, &publish, &other_token, body).await, StatusCode::FORBIDDEN, "{route}");
+        }
         for id in [req.agent_id, other.agent_id] {
             assert!(db::delete_agent(&pool, id.0).await.unwrap());
         }
@@ -1457,9 +1965,49 @@ mod tests {
         assert!(old != new);
         assert!(db::agent_for_token_hash(&pool, &old_hash).await.unwrap().is_none());
         let new_hash = ravn_crypto::agent_token_hash(&new);
-        assert_eq!(db::agent_for_token_hash(&pool, &new_hash).await.unwrap(), Some(id.to_string()));
+        assert_eq!(
+            db::agent_for_token_hash(&pool, &new_hash).await.unwrap(),
+            Some((id.to_string(), req.host.clone()))
+        );
         assert!(db::delete_agent(&pool, id).await.unwrap());
         assert!(db::agent_for_token_hash(&pool, &new_hash).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn agent_tokens_retry_after_lost_response() {
+        let pool = live_pool().await;
+        let ca = test_ca();
+        let signer = crate::command::CommandSigner::load_or_generate(None).unwrap();
+        let req = enroll_request();
+        let enroll = |current: Option<&str>, next: Option<&str>| {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(token) = current {
+                headers.insert("X-Ravn-Agent-Token", token.parse().unwrap());
+            }
+            if let Some(token) = next {
+                headers.insert("X-Ravn-Next-Agent-Token", token.parse().unwrap());
+            }
+            let (pool, ca, signer, req) = (&pool, &ca, &signer, req.clone());
+            async move { enroll_agent(pool, ca, signer, &headers, req).await.into_response() }
+        };
+        let (n, m) = (ravn_crypto::new_agent_token(), ravn_crypto::new_agent_token());
+
+        // A first enrollment whose response was lost, then retried.
+        assert_eq!(issued_token(enroll(None, Some(&n)).await).await, n);
+        assert_eq!(issued_token(enroll(None, Some(&n)).await).await, n);
+        // The bootstrap token alone, or with a next token of the caller's choice, is not enough.
+        assert_eq!(enroll(None, None).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(enroll(None, Some(&m)).await.status(), StatusCode::UNAUTHORIZED);
+        // A rotation whose response was lost, then retried.
+        assert_eq!(issued_token(enroll(Some(&n), Some(&m)).await).await, m);
+        assert_eq!(issued_token(enroll(Some(&n), Some(&m)).await).await, m);
+        assert_eq!(enroll(Some(&m), Some("abc")).await.status(), StatusCode::BAD_REQUEST);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("X-Ravn-Next-Agent-Token", axum::http::HeaderValue::from_bytes(&[0xff; 64]).unwrap());
+        let response = enroll_agent(&pool, &ca, &signer, &headers, req.clone()).await.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(db::delete_agent(&pool, req.agent_id.0).await.unwrap());
     }
 
     // ── Remediation store over the handlers (#169) ──────────────────────────
@@ -1503,7 +2051,7 @@ mod tests {
     }
 
     async fn pull(state: &AppState, agent: Uuid) -> Vec<ravn_core::CommandEnvelope> {
-        get_commands(State(state.clone()), Path(agent), Extension(Principal::Agent { id: agent }))
+        get_commands(State(state.clone()), Path(agent), Extension(Principal::Agent { id: agent, host: String::new() }))
             .await
             .expect("pull commands")
             .0
@@ -1580,7 +2128,7 @@ mod tests {
         .unwrap();
         post_command_result(
             State(state.clone()),
-            Extension(Principal::Agent { id: agent }),
+            Extension(Principal::Agent { id: agent, host: String::new() }),
             Path((agent, command)),
             Json(result),
         )

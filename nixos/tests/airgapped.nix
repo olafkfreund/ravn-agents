@@ -118,6 +118,8 @@ pkgs.testers.runNixOSTest {
         path = modelPath;
       };
 
+      agentId = "018f0000-0000-7000-8000-000000000002";
+
       remediation = {
         enable = true;
         actuatorPackage = self.packages.${pkgs.stdenv.hostPlatform.system}.ravn-actuator;

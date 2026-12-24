@@ -10,6 +10,8 @@
 //! from already-decided ones for the read-only `list_remediation_proposals`
 //! tool.
 
+use std::time::Duration;
+
 use anyhow::{anyhow, Context, Result};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, StatusCode};
@@ -33,6 +35,8 @@ impl ControlPlaneClient {
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Result<Self> {
         let http = Client::builder()
             .user_agent(concat!("ravn-mcp/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(30))
             .build()
             .context("building HTTP client")?;
         let base_url = base_url.into();
@@ -91,7 +95,8 @@ impl ControlPlaneClient {
         let body = resp.text().await.unwrap_or_default();
         let hint = match status {
             StatusCode::UNAUTHORIZED => {
-                " (missing or invalid token — set RAVN_MCP_TOKEN to a control-plane bearer token)"
+                " (missing or invalid token — set RAVN_MCP_TOKEN or --token-file to a \
+                 control-plane bearer token)"
             }
             StatusCode::FORBIDDEN => {
                 " (token lacks the required role — mutations need an admin-scoped token)"
@@ -114,6 +119,11 @@ impl ControlPlaneClient {
     /// `GET /api/events?limit=N` — recent events, newest first.
     pub async fn list_events(&self, limit: u32) -> Result<Value> {
         self.get(&format!("/api/events?limit={limit}")).await
+    }
+
+    /// `GET /api/events/{id}` — one stored event.
+    pub async fn get_event(&self, id: &str) -> Result<Value> {
+        self.get(&format!("/api/events/{}", urlencode(id))).await
     }
 
     /// `GET /api/topology[?group_by=KEY]` — the fleet shaped for the diagram.
@@ -168,10 +178,13 @@ fn urlencode(s: &str) -> String {
 /// Truncate a string to `max` bytes for error messages, appending an ellipsis.
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("{}…", &s[..max])
+        return s.to_string();
     }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
 }
 
 #[cfg(test)]
@@ -199,5 +212,26 @@ mod tests {
     fn truncate_keeps_short_strings() {
         assert_eq!(truncate("abc", 10), "abc");
         assert!(truncate("abcdefghij", 3).starts_with("abc"));
+    }
+
+    #[test]
+    fn truncate_backs_off_to_a_char_boundary() {
+        assert_eq!(truncate("é€é€", 3), "é…");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_control_plane_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Accept and never reply, keeping the sockets open.
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let client = ControlPlaneClient::new(url, None).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(120), client.list_agents()).await;
+        assert!(outcome.expect("client never gave up").is_err());
     }
 }

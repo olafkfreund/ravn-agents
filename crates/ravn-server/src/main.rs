@@ -57,7 +57,12 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("database connected and migrated");
 
     // NATS: connect for ingestion.
-    let nats = async_nats::connect(&config.nats_url)
+    let mut options = async_nats::ConnectOptions::new();
+    if let Some((user, password)) = &config.nats_auth {
+        options = options.user_and_password(user.clone(), password.clone());
+    }
+    let nats = options
+        .connect(&config.nats_url)
         .await
         .with_context(|| format!("connecting to NATS at {}", config.nats_url))?;
     tracing::info!(url = %config.nats_url, "NATS connected");
@@ -246,6 +251,7 @@ async fn main() -> anyhow::Result<()> {
         enroll_token,
         ingest_auth,
         ingest_token_review,
+        ingest_allow: std::sync::Arc::new(config.ingest_allow.clone()),
         inference,
         user_auth,
         oidc_public,
@@ -257,9 +263,13 @@ async fn main() -> anyhow::Result<()> {
         policy,
         command_ttl_secs: config.command_ttl_secs,
         ingest_rate_limiter: std::sync::Arc::new(std::sync::Mutex::new(
+            state::RateLimiter::new(config.rate_limit_capacity, config.rate_limit_refill_rate)
+        )),
+        token_review_limiter: std::sync::Arc::new(std::sync::Mutex::new(
             state::TokenBucket::new(config.rate_limit_capacity, config.rate_limit_refill_rate)
         )),
         settings_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        auth_throttle: Default::default(),
     };
 
     // In force (and on the gauges) before anything is ingested; then follow
@@ -277,7 +287,7 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!(addr = %config.bind, version = VERSION, "ravn-server listening");
 
-    axum::serve(listener, api::router(app_state))
+    axum::serve(listener, api::router(app_state).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("server error")?;

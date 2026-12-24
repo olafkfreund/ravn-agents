@@ -76,6 +76,8 @@ RAVN_K8S_NAMESPACE=ravn-test RAVN_CLUSTER=ravn-dev cargo run -p ravn-k8s
 | Env var | Purpose | Default |
 | --- | --- | --- |
 | `NATS_URL` | Control-plane NATS | `nats://127.0.0.1:4222` |
+| `NATS_USER` | NATS username (must be paired with `NATS_PASSWORD` or `NATS_PASSWORD_FILE`) | none |
+| `NATS_PASSWORD` / `NATS_PASSWORD_FILE` | NATS password or path to a file containing it (must be paired with `NATS_USER`) | none |
 | `RAVN_CONTROLLER_ID` | Stable identity (UUID); publish subject + event `agent_id` | generated |
 | `RAVN_CLUSTER` | Cluster name recorded as event `host` | `$HOSTNAME` / `kubernetes` |
 | `RAVN_K8S_NAMESPACE` | Restrict the watch to one namespace | all namespaces |
@@ -103,7 +105,7 @@ RAVN_CLUSTER=ravn-dev cargo run -p ravn-k8s --bin ravn-node-agent
 | Env var | Purpose | Default |
 | --- | --- | --- |
 | `NODE_NAME` | The node to watch + record as `host` (downward API in the DaemonSet) | all nodes |
-| `NATS_URL` / `RAVN_CONTROLLER_ID` / `RAVN_CLUSTER` | As for the controller above | — |
+| `NATS_URL` / `NATS_USER` / `NATS_PASSWORD[_FILE]` / `RAVN_CONTROLLER_ID` / `RAVN_CLUSTER` | As for the controller above | — |
 
 The container-stdout and node-OS journald (read-only hostPath) taps named in
 #56 are deferred to the manifest work (#59), where the hostPath and
@@ -141,6 +143,7 @@ per-request API-server call). Enable it on the server with:
 | `RAVN_INGEST_OIDC_JWKS_URL` | Fetch the JWKS over HTTPS at startup | — |
 | `RAVN_INGEST_OIDC_JWKS_FILE` | …or read the JWKS from a file (mounted ConfigMap) | — |
 | `RAVN_INGEST_AUDIENCE` | Required token audience | `ravn` |
+| `RAVN_INGEST_ALLOW` | Required with `/ingest` auth: `<sub>=<host>[,<host>];<sub>=*`, the hosts each ServiceAccount may report for | — |
 
 Verified live against this k3d cluster: a token minted with
 `kubectl create token default -n ravn-test --audience=ravn` is accepted

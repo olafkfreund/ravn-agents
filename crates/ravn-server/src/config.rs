@@ -1,5 +1,6 @@
 //! Runtime configuration for the control plane, sourced from the environment.
 
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 
 use anyhow::Context;
@@ -15,6 +16,9 @@ pub struct Config {
     pub database_url: String,
     /// NATS server URL. `NATS_URL`, default `nats://127.0.0.1:4222`.
     pub nats_url: String,
+    /// NATS user and password (#178). `NATS_USER` with `NATS_PASSWORD` or
+    /// `NATS_PASSWORD_FILE`; `None` connects without credentials.
+    pub nats_auth: Option<(String, String)>,
     /// Bearer token granting full (admin) API access. `RAVN_ADMIN_TOKEN`.
     pub admin_token: Option<String>,
     /// Bearer token granting read-only API access. `RAVN_VIEWER_TOKEN`.
@@ -33,6 +37,9 @@ pub struct Config {
     /// control plane validate agent SA tokens via the cluster API when JWKS
     /// validation is unavailable.
     pub ingest_token_review: Option<TokenReviewConfig>,
+    /// Hosts each ingest ServiceAccount may report for (#178).
+    /// `RAVN_INGEST_ALLOW`, required when ingest auth is configured.
+    pub ingest_allow: IngestAllow,
     /// Shared inference endpoint for explaining K8s events (#58). `Some`
     /// enables async explanation generation.
     pub inference: Option<InferenceConfig>,
@@ -159,6 +166,38 @@ pub struct TokenReviewConfig {
     pub audience: String,
 }
 
+/// ServiceAccount `sub` → hosts it may report for; `*` means any host.
+pub type IngestAllow = HashMap<String, HashSet<String>>;
+
+/// Parse `<sub>=<host>[,<host>];<sub>=*`. Missing is an error while ingest
+/// auth is on, so the endpoint never fails open.
+fn ingest_allow_from_env(
+    token: &impl Fn(&str) -> Option<String>,
+    ingest_enabled: bool,
+) -> anyhow::Result<IngestAllow> {
+    let mut allow = IngestAllow::new();
+    for entry in token("RAVN_INGEST_ALLOW").unwrap_or_default().split(';') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (sub, hosts) = entry.split_once('=').unwrap_or((entry, ""));
+        let sub = sub.trim();
+        let hosts: Vec<&str> = hosts.split(',').map(str::trim).collect();
+        anyhow::ensure!(
+            !sub.is_empty() && hosts.iter().all(|h| !h.is_empty()),
+            "RAVN_INGEST_ALLOW: bad entry {entry:?}, expected <sub>=<host>[,<host>] or <sub>=*"
+        );
+        allow.entry(sub.to_string()).or_default().extend(hosts.into_iter().map(String::from));
+    }
+    anyhow::ensure!(
+        !ingest_enabled || !allow.is_empty(),
+        "ingest auth is configured, so RAVN_INGEST_ALLOW must list the allowed \
+         ServiceAccounts and hosts: <sub>=<host>[,<host>];<sub>=*"
+    );
+    Ok(allow)
+}
+
 /// Source of the OIDC JWKS document.
 #[derive(Debug, Clone)]
 pub enum JwksSource {
@@ -198,6 +237,19 @@ fn auth_token(
     Ok(Some(value.to_owned()))
 }
 
+/// Both `NATS_USER` and a password, or neither.
+fn nats_auth_from_env(
+    token: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Option<(String, String)>> {
+    match (token("NATS_USER"), auth_token("NATS_PASSWORD", token)?) {
+        (Some(user), Some(password)) => Ok(Some((user, password))),
+        (None, None) => Ok(None),
+        _ => anyhow::bail!(
+            "set both NATS_USER and NATS_PASSWORD (or NATS_PASSWORD_FILE), or neither"
+        ),
+    }
+}
+
 fn validate_auth(
     bind: SocketAddr,
     has_admin: bool,
@@ -231,6 +283,7 @@ impl Config {
             std::env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".to_string());
 
         let token = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let nats_auth = nats_auth_from_env(&token)?;
         let admin_token = auth_token("RAVN_ADMIN_TOKEN", &token)?;
         let viewer_token = auth_token("RAVN_VIEWER_TOKEN", &token)?;
         let insecure_no_auth = token("RAVN_INSECURE_NO_AUTH").as_deref() == Some("1");
@@ -238,6 +291,10 @@ impl Config {
         let enroll = Self::enroll_from_env(&token)?;
         let ingest_auth = Self::ingest_auth_from_env(&token)?;
         let ingest_token_review = Self::token_review_from_env(&token)?;
+        let ingest_allow = ingest_allow_from_env(
+            &token,
+            ingest_auth.is_some() || ingest_token_review.is_some(),
+        )?;
         let inference = Self::inference_from_env(&token)?;
         let oidc = Self::oidc_from_env(&token)?;
         let command_key_path = token("RAVN_COMMAND_KEY");
@@ -292,6 +349,7 @@ impl Config {
             log,
             database_url,
             nats_url,
+            nats_auth,
             admin_token,
             viewer_token,
             insecure_no_auth,
@@ -299,6 +357,7 @@ impl Config {
             enroll,
             ingest_auth,
             ingest_token_review,
+            ingest_allow,
             inference,
             oidc,
             command_key_path,
@@ -509,6 +568,46 @@ mod tests {
     fn loopback_allows_no_auth() {
         for bind in ["127.0.0.1:8080", "[::1]:8080"] {
             assert!(validate_auth(bind.parse().unwrap(), false, false, false, false).is_ok());
+        }
+    }
+
+    #[test]
+    fn ingest_allow_parses_and_fails_closed() {
+        let parse = |value: &str, enabled| {
+            let value = value.to_string();
+            ingest_allow_from_env(&|_: &str| Some(value.clone()).filter(|v| !v.is_empty()), enabled)
+        };
+        let allow = parse("system:serviceaccount:ravn:c=prod, dr ;sa:n=*;", true).unwrap();
+        assert_eq!(allow.len(), 2);
+        assert_eq!(allow["system:serviceaccount:ravn:c"], ["prod", "dr"].map(String::from).into());
+        assert_eq!(allow["sa:n"], ["*"].map(String::from).into());
+        // Split at the first `=` only.
+        assert!(parse("a=b=c", true).unwrap()["a"].contains("b=c"));
+        for bad in ["sa", "=prod", "sa=", "sa=a,", "ok=x;broken"] {
+            assert!(parse(bad, true).is_err(), "{bad}");
+        }
+        assert!(parse("", true).is_err(), "required while ingest auth is on");
+        assert!(parse("", false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn nats_auth_needs_both_or_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("password");
+        std::fs::write(&path, " from-file\n").unwrap();
+        let file = path.display().to_string();
+        let auth = |vars: &[(&str, &str)]| {
+            nats_auth_from_env(&|k: &str| {
+                vars.iter().find(|(name, _)| *name == k).map(|(_, v)| v.to_string())
+            })
+        };
+        assert_eq!(auth(&[]).unwrap(), None);
+        let plain = auth(&[("NATS_USER", "u"), ("NATS_PASSWORD", "p")]).unwrap();
+        assert_eq!(plain, Some(("u".into(), "p".into())));
+        let from_file = auth(&[("NATS_USER", "u"), ("NATS_PASSWORD_FILE", &file)]).unwrap();
+        assert_eq!(from_file, Some(("u".into(), "from-file".into())));
+        for one in [("NATS_USER", "u"), ("NATS_PASSWORD", "p"), ("NATS_PASSWORD_FILE", &file)] {
+            assert!(auth(&[one]).is_err(), "{}", one.0);
         }
     }
 

@@ -18,6 +18,96 @@ over HTTP instead of subscribing to NATS:
   (and the old signing-key Secret) are removed; the executor receives its
   keyring from enrollment.
 
+## Event identity binding and authenticated publishing ([#178](https://github.com/olafkfreund/ravn-agents/issues/178))
+
+### Upgrade order
+
+Upgrade the **server first, then the agents**:
+
+- Old `ravnd` binaries reject `http://` and `https://` in `server.url`.
+- A server with `/ingest` auth (`RAVN_INGEST_OIDC_ISSUER` or
+  `RAVN_INGEST_TOKENREVIEW_URL`) refuses to start without `RAVN_INGEST_ALLOW`.
+
+### `RAVN_INGEST_ALLOW` for `/ingest`
+
+Set `RAVN_INGEST_ALLOW` whenever Kubernetes ingest auth is configured:
+
+```bash
+RAVN_INGEST_ALLOW="system:serviceaccount:ravn-system:ravn-controller=prod;system:serviceaccount:ravn-system:ravn-node-agent=*"
+```
+
+Entries are separated by `;`, and each entry is split at the first `=` into a
+ServiceAccount `sub` and a comma-separated list of allowed hosts (`*` allows any
+host). Events for an unlisted `sub` or host, a nil `agent_id`, or an
+already-enrolled `agent_id` are refused with `403`.
+
+### NATS password
+
+`ravn-server` and `ravn-k8s` now read `NATS_USER` together with `NATS_PASSWORD`
+or `NATS_PASSWORD_FILE` (both or neither; one without the other is a startup
+error). `ravnd` has no NATS password option.
+
+- The quickstart compose file no longer publishes ports `4222` or `18222` and
+  requires `NATS_PASSWORD` in the environment.
+- Host agents using the quickstart must switch `server.url` from `nats://` to
+  `http://` or `https://` (the final URL, without redirects).
+
+### One-time agent re-enrollment and hostname changes
+
+`ravnd` now persists its enrolled UUID in `<cred_dir>/agent-id` and uses it when
+`RAVN_AGENT_ID` is unset.
+
+- **One-time re-enrollment:** agents enrolled before this release have no
+  `agent-id` file, so they re-enroll once on upgrade. Keep the bootstrap token
+  configured during the upgrade. An agent without `RAVN_AGENT_ID` enrolls under
+  a new ID and leaves a stale entry in the agent registry; delete it
+  (`DELETE /api/agents/{id}` with the admin token). If the bootstrap token was
+  already removed, the agent cannot re-enroll and HTTP publishing gets `403`
+  (events stay buffered).
+- **Hostname change:** HTTP publishing checks that the event `host` matches
+  the enrolled agent's registered host. If a host agent changes hostname, it
+  receives `403` until you remove `<cred_dir>/agent-id` so it can re-enroll.
+
+## Command trust chain ([#177](https://github.com/olafkfreund/ravn-agents/issues/177), [#180](https://github.com/olafkfreund/ravn-agents/issues/180))
+
+### Wire compatibility
+
+| Mix | Behaviour |
+| --- | --- |
+| old agent, new server | Ignores the new fields; works as before. |
+| new agent, old server | Commands verify as before; a changed keyring is refused with a warning. |
+| new actuator, old agent | Works, given `RAVN_AGENT_ID` and a trusted keyring source. |
+
+### Upgrade order
+
+1. On each host, set a stable `RAVN_AGENT_ID` (UUID) on both `ravnd` and
+   `ravn-actuator`, and make sure any `RAVN_COMMAND_KEYRING` file is root-owned
+   (`uid 0`, mode `0644` or `0600`).
+2. Upgrade the control plane.
+3. Upgrade `ravnd` and `ravn-actuator`. A hand-installed
+   `ravn-actuator.service` must be updated too: it needs
+   `StateDirectory=ravn-actuator` and `StateDirectoryMode=0700` for the replay
+   ledger, or the actuator exits at start.
+4. Only then rotate keys, using the pre-publish → cut over → retire procedure in
+   [Key Rotation Runbook](./key-rotation-runbook.md).
+
+A host that previously enrolled under a different, generated id must have
+`agent-token` and `agent.crt` removed so that it enrolls again.
+
+## MCP server modernization ([#182](https://github.com/olafkfreund/ravn-agents/issues/182))
+
+- **Upgrade the control plane before `ravn-mcp`.** A new `ravn-mcp` talking to
+  an older control plane gets `404` from `get_event`.
+- **`--token` removed.** Pass `--token-file PATH` or set `RAVN_MCP_TOKEN`
+  instead. Passing `--token` on the command line exposed the bearer token in
+  the process list and now exits with a usage error.
+- **`approve_remediation` requires `confirm`.** Callers must pass
+  `confirm: {"action": "...", "host": "..."}` matching the pending proposal's
+  action and host.
+- **Wrapped array tool results.** `list_agents`, `list_recent_events`, and
+  `list_remediation_proposals` now return JSON objects (`{"agents": [...]}`,
+  `{"events": [...]}`, `{"proposals": [...]}`) instead of bare arrays.
+
 ## Trust-chain hardening ([#169](https://github.com/olafkfreund/ravn-agents/issues/169))
 
 ### Stop-the-world upgrade: durable commands and audit history

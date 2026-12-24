@@ -69,7 +69,11 @@ fn read_only_tools_map_to_declared_endpoints() {
     );
     assert!(
         has("GET", "/api/events"),
-        "list_recent_events/get_event → GET /api/events must exist"
+        "list_recent_events → GET /api/events must exist"
+    );
+    assert!(
+        has("GET", "/api/events/{id}"),
+        "get_event → GET /api/events/{{id}} must exist"
     );
     assert!(
         has("GET", "/api/topology"),

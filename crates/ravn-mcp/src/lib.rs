@@ -3,8 +3,8 @@
 //! This crate replaces the two divergent `scripts/ravn-mcp.js` /
 //! `scripts/ravn_mcp_server.py` prototypes with one versioned, tested component
 //! that ships with releases. It exposes the Ravn control plane to MCP clients
-//! (Claude Code and others) as a small set of tools, speaking JSON-RPC 2.0 over
-//! stdio.
+//! (Claude Code and others) as a small set of tools, speaking MCP over stdio
+//! through the official SDK (`rmcp`).
 //!
 //! # Doctrine: read-only by default
 //!
@@ -29,15 +29,13 @@
 //!
 //! - [`config`] — flag/env parsing
 //! - [`client`] — the control-plane HTTP client
-//! - [`protocol`] — JSON-RPC 2.0 + MCP wire types
 //! - [`tools`] — tool definitions, the read-only/gated split, and dispatch
-//! - [`server`] — the request [`server::Handler`] and the stdio loop
+//! - [`server`] — the [`server::Handler`] and the stdio server
 //!
 //! [mcp]: https://modelcontextprotocol.io
 
 pub mod client;
 pub mod config;
-pub mod protocol;
 pub mod server;
 pub mod tools;
 

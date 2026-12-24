@@ -16,6 +16,13 @@ let
   # `cargo run --example keygen -p ravn-crypto`). Not used anywhere real.
   testPrivKey = "WCWrfmrlz7rYVC9I2zivG6CfCKamHqvnqmIYCNMAgZA=";
   testPubKey = "QIaLVa9mLXuRqvDLHaNdxN9g+zB9JArRAKuKrNUwWXk=";
+  # A valid key nobody signs with, and the keyring that really holds testPubKey.
+  otherPubKey = "MnBLsIYcCBZ0C5L0sYpbupAf5A5vOjsTkjgIeJ+t8Zw=";
+  testKid = builtins.substring 0 16 testPubKey;
+  keyringFile = pkgs.writeText "command-keyring.json" (builtins.toJSON {
+    active_kid = testKid;
+    keys.${testKid} = testPubKey;
+  });
 in
 pkgs.testers.runNixOSTest {
   name = "ravn-remediation";
@@ -50,6 +57,7 @@ pkgs.testers.runNixOSTest {
       # Base URL for command pull; with no bootstrap token the agent skips
       # enrollment but still uses this endpoint to pull commands.
       enrollment.endpoint = "http://127.0.0.1:8080";
+      agentId = "018f0000-0000-7000-8000-000000000001";
       inference.enable = false;
       remediation = {
         enable = true;
@@ -57,6 +65,13 @@ pkgs.testers.runNixOSTest {
         commandSigningPublicKey = testPubKey;
         pollSecs = 2;
       };
+    };
+
+    # The actuator starts on the wrong key, so the heal below only succeeds if it
+    # accepts the root-owned keyring (a symlink into the store) and swaps it in.
+    systemd.services.ravn-actuator.environment = {
+      RAVN_COMMAND_KEYRING = "/etc/ravn/command-keyring.json";
+      RAVN_COMMAND_PUBKEY = lib.mkForce otherPubKey;
     };
 
     # The server loads its templates and a fixed signing key from known paths.
@@ -130,6 +145,9 @@ pkgs.testers.runNixOSTest {
         raise Exception("no pending proposal for dummy.service")
 
     rid = pending_id()
+
+    # Written after the actuator started, as a key rotation would.
+    machine.succeed("ln -s ${keyringFile} /etc/ravn/command-keyring.json")
 
     # Approve: the server signs + enqueues, ravnd pulls + verifies, the actuator heals.
     machine.succeed(f"curl -sf -X POST http://127.0.0.1:8080/api/remediations/{rid}/approve")

@@ -325,6 +325,10 @@ id and token (the old `agent-id` file is ignored).
   evicts it.
 - Diff review F4: the `/ingest` allowlist is checked before the rate limiter, so
   an unlisted ServiceAccount gets 403 and no bucket.
+- D6 (#181 interaction): `agent-id` is written before the enrollment POST, not
+  after success. The token-hash index is unique (`agents_token_hash_idx`,
+  migration 0006) and #181 reuses `agent-token.next`, so a lost response followed
+  by a restart under a new generated id would fail every retry.
 
 ## Evidence
 
@@ -372,6 +376,8 @@ id and token (the old `agent-id` file is ignored).
   `Authorization Violation`, no published ports, no password in
   `/proc/1/cmdline`; containers and volumes removed. The full stack and real
   `ravnd` run were not repeated.
+- D1 red: `cargo test -p ravn-agent lost_response_restart` → `restart must keep the id of the pending enrollment` ... `test result: FAILED. 0 passed; 1 failed`
+- D1: `cargo test -p ravn-agent lost_response_restart` → `test result: ok. 1 passed; 0 failed`; `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` → exit clean
 
 ## Review triage
 

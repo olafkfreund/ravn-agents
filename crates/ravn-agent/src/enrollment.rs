@@ -102,6 +102,10 @@ pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
 
     std::fs::create_dir_all(&config.cred_dir)
         .with_context(|| format!("creating credential dir {}", config.cred_dir.display()))?;
+    // Before the POST: a retry after a lost response must present the same id with
+    // the same next token. A pending next token still forces re-enrollment.
+    std::fs::write(&id.agent_id_path, config.agent_id.to_string())
+        .with_context(|| format!("writing {}", id.agent_id_path.display()))?;
     let next_token = match std::fs::read_to_string(&next_token_path)
         .ok()
         .map(|s| s.trim().to_string())
@@ -149,8 +153,6 @@ pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
         enrolled.agent_token.as_deref().map(str::trim).filter(|t| !t.is_empty())
     {
         write_private(&id.token_path, agent_token)?;
-        std::fs::write(&id.agent_id_path, config.agent_id.to_string())
-            .with_context(|| format!("writing {}", id.agent_id_path.display()))?;
         true
     } else {
         false
@@ -671,6 +673,36 @@ mod tests {
         assert!(id.token_path.exists(), "agent-token must exist after recovery");
         assert_eq!(id.agent_token().as_deref(), Some("recovered-agent-tok"));
         assert!(!next_path.exists(), "agent-token.next must be removed after success");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The server may commit an enrollment whose response never arrives. The
+    /// retry reuses the next token, which is unique per agent server-side, so it
+    /// must also reuse the agent id.
+    #[tokio::test]
+    async fn lost_response_restart_reuses_agent_id() {
+        let dir = test_dir("lost-response-restart");
+        let mut cfg = test_config(dir.clone(), None, Some("boot-tok".into()));
+        let (endpoint, seen, handle) = spawn_enroll_server(vec![
+            (500, serde_json::json!({"error": "lost"})),
+            (200, enroll_response_json(cfg.agent_id, Some("tok"))),
+        ])
+        .await;
+        cfg.enroll_endpoint = Some(endpoint);
+        let first_id = cfg.agent_id;
+
+        assert!(ensure_enrolled(&cfg).await.is_err());
+        // Restart with RAVN_AGENT_ID unset: a fresh id is generated, then resolved.
+        cfg.agent_id = resolve_agent_id(&dir, Uuid::now_v7(), false);
+        assert_eq!(cfg.agent_id, first_id, "restart must keep the id of the pending enrollment");
+        ensure_enrolled(&cfg).await.unwrap().expect("enrolled on retry");
+        handle.await.unwrap();
+
+        let headers = seen.lock().await;
+        assert_eq!(
+            headers[0].get("x-ravn-next-agent-token"),
+            headers[1].get("x-ravn-next-agent-token")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

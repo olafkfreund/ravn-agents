@@ -272,16 +272,21 @@ async fn main() -> anyhow::Result<()> {
         )),
         settings_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         auth_throttle: Default::default(),
+        tasks: Default::default(),
     };
 
     // In force (and on the gauges) before anything is ingested; then follow
     // changes made through other replicas.
     app_state.apply_control(control.snapshot());
-    tokio::spawn(refresh_control(app_state.clone()));
+    let tasks = app_state.tasks.clone();
+    let state = app_state.clone();
+    state::supervise("control_refresh", tasks.control_refresh, move || refresh_control(state.clone()));
 
-    // Spawn the ingestion loops (events + heartbeats).
-    tokio::spawn(ingest::run(app_state.clone()));
-    tokio::spawn(ingest::run_heartbeats(app_state.clone()));
+    // The ingestion loops (events + heartbeats), restarted if they stop (#191).
+    let state = app_state.clone();
+    state::supervise("ingest", tasks.ingest, move || ingest::run(state.clone()));
+    let state = app_state.clone();
+    state::supervise("heartbeats", tasks.heartbeats, move || ingest::run_heartbeats(state.clone()));
 
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
@@ -300,6 +305,7 @@ async fn main() -> anyhow::Result<()> {
 /// Re-read the runtime controls every 5 s. A failed read keeps the last ones.
 async fn refresh_control(state: AppState) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    state.tasks.control_refresh.store(true, std::sync::atomic::Ordering::SeqCst);
     loop {
         tick.tick().await;
         match db::load_control_state(&state.pool).await {

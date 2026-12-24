@@ -64,9 +64,12 @@ async fn health() -> Json<Health> {
     get,
     path = "/ready",
     tag = "system",
-    responses((status = 200, description = "Service is ready", body = Readiness))
+    responses(
+        (status = 200, description = "Service is ready", body = Readiness),
+        (status = 503, description = "A check failed; checks names it", body = Readiness)
+    )
 )]
-async fn ready(State(state): State<AppState>) -> Json<Readiness> {
+async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Readiness>) {
     let database = db::ping(&state.pool).await;
     let nats = matches!(
         state.nats.connection_state(),
@@ -76,8 +79,22 @@ async fn ready(State(state): State<AppState>) -> Json<Readiness> {
     let mut checks = BTreeMap::new();
     checks.insert("database".to_string(), database);
     checks.insert("nats".to_string(), nats);
+    for (name, up) in [
+        ("ingest", &state.tasks.ingest),
+        ("heartbeats", &state.tasks.heartbeats),
+        ("control_refresh", &state.tasks.control_refresh),
+    ] {
+        checks.insert(name.to_string(), up.load(std::sync::atomic::Ordering::SeqCst));
+    }
 
-    Json(Readiness { ready: database && nats, checks })
+    readiness(checks)
+}
+
+/// Ready only when every check passes.
+fn readiness(checks: BTreeMap<String, bool>) -> (StatusCode, Json<Readiness>) {
+    let ready = checks.values().all(|ok| *ok);
+    let status = if ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    (status, Json(Readiness { ready, checks }))
 }
 
 /// Query parameters for listing events.
@@ -1320,6 +1337,7 @@ mod tests {
             auth_throttle: Default::default(),
             prepare_slots: Arc::new(tokio::sync::Semaphore::new(crate::state::PREPARE_CONCURRENCY)),
             explain_slots: Arc::new(tokio::sync::Semaphore::new(crate::state::EXPLAIN_CONCURRENCY)),
+            tasks: Default::default(),
         }
     }
 
@@ -2304,8 +2322,8 @@ mod tests {
     }
 
     // Exercises only the stateless system routes — no DB/NATS required, so
-    // these run in the hermetic Nix build. `/ready` is covered by an ignored
-    // live integration test (see tests below) that needs real services.
+    // these run in the hermetic Nix build. `/ready` is covered by the
+    // `ready_*` tests below; the healthy case needs a live database.
     #[test]
     fn query_param_extracts_access_token() {
         assert_eq!(query_param(Some("a=1&access_token=abc.def.ghi&b=2"), "access_token"), Some("abc.def.ghi"));
@@ -2315,7 +2333,11 @@ mod tests {
     }
 
     async fn get_json(path: &str) -> (StatusCode, serde_json::Value) {
-        let resp = system_router()
+        json_from(system_router(), path).await
+    }
+
+    async fn json_from(app: Router, path: &str) -> (StatusCode, serde_json::Value) {
+        let resp = app
             .oneshot(Request::get(path).body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -2323,6 +2345,69 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, json)
+    }
+
+    #[tokio::test]
+    async fn ready_reports_failing_checks() {
+        // Nothing listens on port 1; the default acquire timeout is 30 s.
+        let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+        let app = router(test_state(pool).await);
+        let started = std::time::Instant::now();
+        let (status, body) = json_from(app, "/ready").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["ready"], false);
+        assert_eq!(body["checks"]["database"], false);
+        assert_eq!(body["checks"]["nats"], false);
+        for task in ["ingest", "heartbeats", "control_refresh"] {
+            assert!(body["checks"][task].is_boolean(), "{task} missing");
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn ready_needs_every_check() {
+        let names = ["database", "nats", "ingest", "heartbeats", "control_refresh"];
+        let checks: BTreeMap<String, bool> = names.map(|n| (n.to_string(), true)).into();
+        assert_eq!(readiness(checks.clone()).0, StatusCode::OK);
+        for name in names {
+            let mut checks = checks.clone();
+            checks.insert(name.to_string(), false);
+            let (status, body) = readiness(checks);
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{name}");
+            assert!(!body.0.ready, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn ready_status_follows_checks() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut state = test_state(live_pool().await).await;
+        state.nats = fake_nats(vec![]).await;
+        let tasks = state.tasks.clone();
+        // The real tasks must raise their own flags.
+        tokio::spawn(crate::ingest::run(state.clone()));
+        tokio::spawn(crate::ingest::run_heartbeats(state.clone()));
+        tokio::spawn(crate::refresh_control(state.clone()));
+        let app = router(state);
+        let (mut status, mut body) = json_from(app.clone(), "/ready").await;
+        for _ in 0..100 {
+            if status == StatusCode::OK {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            (status, body) = json_from(app.clone(), "/ready").await;
+        }
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ready"], true);
+
+        tasks.ingest.store(false, SeqCst);
+        let (status, body) = json_from(app, "/ready").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["checks"], serde_json::json!({
+            "database": true, "nats": true,
+            "ingest": false, "heartbeats": true, "control_refresh": true,
+        }));
     }
 
     #[tokio::test]
@@ -2623,7 +2708,14 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
     async fn remediation_list_pages() {
-        let state = test_state(live_pool().await).await;
+        // Own schema: the assertions read the whole table, which other live tests share.
+        let schema = format!("list_pages_{}", Uuid::now_v7().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema}")).execute(&live_pool().await).await.unwrap();
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL required");
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let pool = db::connect(&format!("{url}{separator}options[search_path]={schema}")).await.unwrap();
+        db::migrate(&pool).await.unwrap();
+        let state = test_state(pool).await;
         let now = chrono::Utc::now();
         let older = now - chrono::Duration::milliseconds(1);
         let mut ids = Vec::new();

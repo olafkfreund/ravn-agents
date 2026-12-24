@@ -63,7 +63,9 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
 
 /// Lightweight readiness ping.
 pub async fn ping(pool: &PgPool) -> bool {
-    sqlx::query("SELECT 1").execute(pool).await.is_ok()
+    // Bounded: a dead database must not hold a probe for the acquire timeout.
+    let query = sqlx::query("SELECT 1").execute(pool);
+    matches!(tokio::time::timeout(std::time::Duration::from_secs(2), query).await, Ok(Ok(_)))
 }
 
 /// Persist a message. Idempotent: a duplicate `(id, occurred_at)` is ignored.

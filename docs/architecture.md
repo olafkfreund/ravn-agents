@@ -164,7 +164,8 @@ backend endpoint or portal configuration for them yet.
 ## Cross-cutting
 
 - Cargo workspace; shared `ravn-core` types across agent and server.
-- `tracing` + OpenTelemetry + Prometheus metrics (Ravn can watch its own control plane).
+- `tracing` logs and Prometheus metrics (Ravn can watch its own control plane);
+  OpenTelemetry export is planned and not yet wired.
 - Nix flake with `services.ravn.agent` and `services.ravn.controlPlane` modules; OCI
   images + docker-compose for non-Nix hosts.
 - Model-eval harness (tokens/sec + quality on target CPUs) and prompt-regression tests

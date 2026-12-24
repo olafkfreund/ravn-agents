@@ -1,7 +1,10 @@
 //! Shared application state handed to HTTP handlers and the ingestion task.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use sqlx::PgPool;
 use tokio::sync::{broadcast, Semaphore};
@@ -39,6 +42,41 @@ pub fn lookup_agent(pool: &PgPool, hash: [u8; 32]) -> futures_util::future::BoxF
 pub const PREPARE_CONCURRENCY: usize = 8;
 /// Most explanation tasks in flight; further events are not explained (#193).
 pub const EXPLAIN_CONCURRENCY: usize = 4;
+
+/// Which long-running tasks currently work, as reported by `/ready` (#191).
+#[derive(Clone, Default)]
+pub struct TaskHealth {
+    pub ingest: Arc<AtomicBool>,
+    pub heartbeats: Arc<AtomicBool>,
+    pub control_refresh: Arc<AtomicBool>,
+}
+
+/// Rerun `task` whenever it returns or panics. The task raises `up` itself once
+/// it works; this only lowers it.
+pub fn supervise<F>(name: &'static str, up: Arc<AtomicBool>, task: impl Fn() -> F + Send + 'static)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            let started = Instant::now();
+            let outcome = tokio::spawn(task()).await;
+            up.store(false, Ordering::SeqCst);
+            let (delay, next) = restart_delay(backoff, started.elapsed());
+            backoff = next;
+            tracing::error!(task = name, error = ?outcome.err(), ?delay, "task stopped; restarting");
+            tokio::time::sleep(delay).await;
+        }
+    });
+}
+
+/// (wait before this restart, backoff for the next one): doubles up to 30 s,
+/// and a run of 30 s or more starts over at 1 s.
+fn restart_delay(backoff: Duration, ran: Duration) -> (Duration, Duration) {
+    let delay = if ran >= Duration::from_secs(30) { Duration::from_secs(1) } else { backoff };
+    (delay, (delay * 2).min(Duration::from_secs(30)))
+}
 
 /// Cloneable handle to the control plane's runtime dependencies.
 #[derive(Clone)]
@@ -110,6 +148,9 @@ pub struct AppState {
     pub prepare_slots: Arc<Semaphore>,
     /// Caps the per-event explanation tasks (#193).
     pub explain_slots: Arc<Semaphore>,
+
+    /// Health of the supervised tasks (#191).
+    pub tasks: TaskHealth,
 }
 
 impl AppState {
@@ -177,3 +218,51 @@ impl TokenBucket {
     }
 }
 
+
+#[cfg(test)]
+mod supervise_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Bounded, so that a task which is never restarted fails instead of hanging.
+    async fn until(condition: impl Fn() -> bool) -> bool {
+        for _ in 0..500 {
+            if condition() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn supervise_restarts() {
+        let up = Arc::new(AtomicBool::new(false));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (flag, count) = (up.clone(), runs.clone());
+        supervise("test", up.clone(), move || {
+            let (flag, count) = (flag.clone(), count.clone());
+            async move {
+                flag.store(true, Ordering::SeqCst);
+                match count.fetch_add(1, Ordering::SeqCst) {
+                    0 => {}
+                    1 => panic!("second run"),
+                    _ => std::future::pending().await,
+                }
+            }
+        });
+        let at = |run, raised| runs.load(Ordering::SeqCst) == run && up.load(Ordering::SeqCst) == raised;
+        assert!(until(|| at(1, false)).await, "flag stayed up after a return");
+        assert!(until(|| at(2, false)).await, "not restarted, or flag stayed up after a panic");
+        assert!(until(|| at(3, true)).await, "not restarted after a panic");
+    }
+
+    #[test]
+    fn supervise_delay_resets() {
+        let secs = Duration::from_secs;
+        assert_eq!(restart_delay(secs(1), secs(0)), (secs(1), secs(2)));
+        assert_eq!(restart_delay(secs(16), secs(29)), (secs(16), secs(30)));
+        assert_eq!(restart_delay(secs(30), secs(0)), (secs(30), secs(30)));
+        assert_eq!(restart_delay(secs(30), secs(30)), (secs(1), secs(2)));
+    }
+}

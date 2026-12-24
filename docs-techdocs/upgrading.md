@@ -25,6 +25,24 @@ Changes that need action when you upgrade. Newest first.
   for a free slot) and `explain` is capped at 4 concurrent tasks (skipping when
   saturated and incrementing `ravn_explanation_errors_total`).
 
+## Readiness probe status and checks ([#191](https://github.com/olafkfreund/ravn-agents/issues/191))
+
+`GET /ready` now returns HTTP `503` (previously `200` with `ready: false`)
+when any check fails. The five checks reported in `checks` are:
+
+- `database` (`SELECT 1` within 2 s)
+- `nats` (connected)
+- `ingest` (NATS ingest subscriber running)
+- `heartbeats` (NATS heartbeat subscriber running)
+- `control_refresh` (control-plane refresh loop running)
+
+Because `nats` is required, a NATS outage makes every replica unready. Use
+`/health` for liveness and restarts, and `/ready` only to route traffic.
+
+Expect a short `503` right after start, until both NATS subscriptions are in
+place. The `database` check uses the server's connection pool, so a pool with
+every connection busy for more than 2 s also reports `database: false`.
+
 ## Kubernetes executor enrollment ([#179](https://github.com/olafkfreund/ravn-agents/issues/179))
 
 The Kubernetes executor now enrolls with the control plane and pulls commands

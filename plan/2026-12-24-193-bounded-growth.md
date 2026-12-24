@@ -266,6 +266,7 @@ From the diff review (claude-diff r1):
   (steps 1 and 2); the two metrics carry the signal.
 - F6: `confirm_pending` also stops after 20 pages (step 5).
 - F7: `GET /api/remediations` answers 500 on a database error instead of `[]`.
+- Stack merge with #191 (2026-12-24): the live test `remediation_list_pages` asserted on the newest rows of a table that parallel live tests also write, so it failed in the full `--include-ignored` run that the #195 CI job uses (3/3). It now uses its own schema via `search_path` on the test database. Test-only change; 4 full live runs passed (140/140).
 
 ## Evidence
 

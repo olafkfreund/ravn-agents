@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { listEvents, type StoredEvent } from "../lib/api";
+import { keepPreviousData, useInfiniteQuery } from "@tanstack/react-query";
+import { listEvents, nextEventCursor, type EventCursor, type StoredEvent } from "../lib/api";
 import { type SeverityKey } from "../lib/format";
 import { useEventStream } from "../lib/useEventStream";
 import { StatStrip } from "../components/StatStrip";
@@ -8,8 +8,11 @@ import { Filters } from "../components/Filters";
 import { EventsTable } from "../components/EventsTable";
 import { EventDrawer } from "../components/EventDrawer";
 
+const PAGE = 200;
+
 export function Events() {
   const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
   const [active, setActive] = useState<Set<SeverityKey>>(new Set());
   const [selected, setSelected] = useState<StoredEvent | null>(null);
   const [paused, setPaused] = useState(false);
@@ -17,11 +20,25 @@ export function Events() {
 
   const live = useEventStream(!paused);
 
-  const { data, isLoading, isError, refetch, isFetching } = useQuery({
-    queryKey: ["events"],
-    queryFn: () => listEvents(200),
-    refetchInterval: 10_000,
-  });
+  // The server searches what was typed 300 ms ago, cut to its 200-character limit.
+  useEffect(() => {
+    const t = setTimeout(() => setQuery(search.trim().slice(0, 200)), 300);
+    return () => clearTimeout(t);
+  }, [search]);
+  const severity = [...active].sort().join(",");
+
+  // shortcut: the 10 s refetch re-reads every loaded page in turn; revisit if users page far back.
+  const { data, isLoading, isError, refetch, isFetching, hasNextPage, fetchNextPage, isFetchingNextPage } =
+    useInfiniteQuery({
+      queryKey: ["events", "search", severity, query],
+      initialPageParam: undefined as EventCursor | undefined,
+      queryFn: ({ pageParam }) =>
+        listEvents(PAGE, { severity: severity || undefined, q: query || undefined, ...pageParam }),
+      getNextPageParam: (last, _pages, prev) => nextEventCursor(last, PAGE, prev),
+      refetchInterval: 10_000,
+      // Keep the old rows on screen while a new filter loads, not the skeleton.
+      placeholderData: keepPreviousData,
+    });
 
   // `/` focuses search (unless already typing).
   useEffect(() => {
@@ -47,7 +64,7 @@ export function Events() {
   // Merge the live WebSocket stream with the polled query, newest-first, deduped.
   const events = useMemo(() => {
     const byId = new Map<string, StoredEvent>();
-    for (const e of [...live, ...(data ?? [])]) byId.set(e.id, e);
+    for (const e of [...live, ...(data?.pages.flat() ?? [])]) byId.set(e.id, e);
     return [...byId.values()].sort((a, b) => (a.occurred_at < b.occurred_at ? 1 : -1));
   }, [live, data]);
 
@@ -121,6 +138,19 @@ export function Events() {
 
       {filtered.length > 0 && (
         <EventsTable events={filtered} selectedId={selected?.id} onSelect={setSelected} />
+      )}
+
+      {hasNextPage && (
+        <div className="flex justify-center pt-2">
+          <button
+            type="button"
+            onClick={() => fetchNextPage()}
+            disabled={isFetchingNextPage}
+            className="rounded-lg border border-line bg-surface-2 px-4 py-2 font-mono text-xs text-fg hover:bg-surface disabled:opacity-50 transition-colors"
+          >
+            {isFetchingNextPage ? "Loading…" : "Load older"}
+          </button>
+        </div>
       )}
 
       <EventDrawer event={selected} onClose={() => setSelected(null)} />

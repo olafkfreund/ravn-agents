@@ -69,9 +69,10 @@ pub async fn ping(pool: &PgPool) -> bool {
 }
 
 /// Persist a message. Idempotent: a duplicate `(id, occurred_at)` is ignored.
-pub async fn insert_message(pool: &PgPool, msg: &Message) -> anyhow::Result<()> {
+/// `true` when the row is new.
+pub async fn insert_message(pool: &PgPool, msg: &Message) -> anyhow::Result<bool> {
     let ev = &msg.event;
-    sqlx::query(
+    let result = sqlx::query(
         r#"
         INSERT INTO events
             (id, occurred_at, observed_at, agent_id, host, severity, source,
@@ -95,26 +96,30 @@ pub async fn insert_message(pool: &PgPool, msg: &Message) -> anyhow::Result<()> 
     .await
     .context("inserting event")?;
 
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 
-/// Attach (or replace) an event's LLM explanation, generated asynchronously by
-/// the control plane for K8s events (#58). The partition key `occurred_at` is
-/// in the WHERE so the UPDATE targets a single partition.
+/// Attach an event's LLM explanation: the control plane's for K8s events (#58),
+/// or an agent's follow-up publish (#192). Only the event's own agent, and only
+/// once; `true` when it wrote. The partition key `occurred_at` is in the WHERE
+/// so the UPDATE targets a single partition.
 pub async fn update_explanation(
     pool: &PgPool,
-    id: Uuid,
-    occurred_at: DateTime<Utc>,
+    event: &ravn_core::Event,
     explanation: &ravn_core::Explanation,
-) -> anyhow::Result<()> {
-    sqlx::query("UPDATE events SET explanation = $3 WHERE id = $1 AND occurred_at = $2")
-        .bind(id)
-        .bind(occurred_at)
-        .bind(sqlx::types::Json(explanation))
-        .execute(pool)
-        .await
-        .context("updating event explanation")?;
-    Ok(())
+) -> anyhow::Result<bool> {
+    let result = sqlx::query(
+        "UPDATE events SET explanation = $4 \
+         WHERE id = $1 AND occurred_at = $2 AND agent_id = $3 AND explanation IS NULL",
+    )
+    .bind(event.id)
+    .bind(event.occurred_at)
+    .bind(event.agent_id.0)
+    .bind(sqlx::types::Json(explanation))
+    .execute(pool)
+    .await
+    .context("updating event explanation")?;
+    Ok(result.rows_affected() == 1)
 }
 
 /// Build the API/wire `StoredEvent` shape from a `Message` (for live fan-out).

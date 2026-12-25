@@ -6,6 +6,20 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Outbox-first event delivery ([#190](https://github.com/olafkfreund/ravn-agents/issues/190))
+
+Upgrade the **server before the agents**:
+
+- `ravnd` now writes every event to its SQLite outbox first, sends alerts before
+  running local inference, and re-publishes the same message when an explanation
+  is ready. An old server ignores the follow-up and repeats side effects.
+- HTTP publishing is acknowledged after storage and retried; `nats://` and
+  `ws://` remain at-most-once (the flush, or the socket write, is the only
+  signal, and a failed insert drops the event), and `ravn-k8s` publishers do
+  not retry.
+- When the outbox exceeds `RAVN_BUFFER_MAX` (10000), the oldest entries are
+  dropped with a warning.
+
 ## Bounded remediation list, circuit breaker, and task concurrency ([#193](https://github.com/olafkfreund/ravn-agents/issues/193))
 
 - **`GET /api/remediations` paging:** now returns at most 100 records by default

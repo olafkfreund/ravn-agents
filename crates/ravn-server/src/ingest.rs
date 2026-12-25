@@ -70,13 +70,32 @@ pub async fn run(state: AppState) {
 
 /// Persist a validated [`Message`]: insert it, refresh the agent registry,
 /// count it, and fan it out to live WebSocket subscribers. Shared by the NATS
-/// loop and the authenticated HTTP endpoints (#57, #178). `false` when the
-/// event was not stored.
+/// loop and the authenticated HTTP endpoints (#57, #178). A repeated publish has
+/// no side effects beyond attaching a late explanation (#190, #192). `false`
+/// when the message was not stored.
 pub async fn persist_message(state: &AppState, message: &Message) -> bool {
-    if let Err(error) = db::insert_message(&state.pool, message).await {
-        tracing::error!(%error, event_id = %message.event.id, "failed to persist message");
-        state.metrics.ingest_errors.inc();
-        return false;
+    let inserted = match db::insert_message(&state.pool, message).await {
+        Ok(inserted) => inserted,
+        Err(error) => {
+            tracing::error!(%error, event_id = %message.event.id, "failed to persist message");
+            state.metrics.ingest_errors.inc();
+            return false;
+        }
+    };
+    if !inserted {
+        let Some(explanation) = &message.explanation else { return true };
+        match db::update_explanation(&state.pool, &message.event, explanation).await {
+            Ok(true) => {
+                let _ = state.events_tx.send(db::message_to_stored(message));
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(%error, event_id = %message.event.id, "failed to store explanation");
+                state.metrics.ingest_errors.inc();
+                return false;
+            }
+        }
+        return true;
     }
     if let Err(error) =
         db::touch_agent(&state.pool, message.event.agent_id.0, &message.event.host).await
@@ -135,11 +154,13 @@ pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
                 let elapsed = start.elapsed().as_secs_f64();
                 metrics.inference_latency_seconds.observe(elapsed);
 
-                if let Err(error) =
-                    db::update_explanation(&pool, event.id, event.occurred_at, &explanation).await
-                {
-                    tracing::warn!(%error, event_id = %event.id, "failed to store explanation");
-                    return;
+                match db::update_explanation(&pool, &event, &explanation).await {
+                    Ok(true) => {}
+                    Ok(false) => return, // already explained
+                    Err(error) => {
+                        tracing::warn!(%error, event_id = %event.id, "failed to store explanation");
+                        return;
+                    }
                 }
                 metrics.explanations_generated.inc();
                 // Re-broadcast the now-explained event to live subscribers.

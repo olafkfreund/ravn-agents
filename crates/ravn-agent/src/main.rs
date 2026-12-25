@@ -13,11 +13,14 @@ mod transport;
 
 use ravn_agent::{enrollment, inference, remediation};
 
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use tokio::sync::Notify;
+use tokio::time::MissedTickBehavior;
 use ravn_core::{AgentId, Event, Heartbeat, JournaldPayload, Message, Payload, Severity};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 use uuid::Uuid;
@@ -42,6 +45,9 @@ impl Health {
         }
     }
 }
+
+/// Digest mode's window: the accumulator, its minimum severity and its cap.
+type Digest = (Arc<Mutex<Vec<Event>>>, Severity, usize);
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -85,6 +91,22 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| enrollment::Identity::in_dir(&config.cred_dir))
         .agent_token();
 
+    // Outbox (#21, #190): every message is stored here before it is published,
+    // so it is opened before the transport connects.
+    let buffer = Arc::new(match buffer::Buffer::open(&config.buffer_path, config.buffer_max) {
+        Ok(buffer) => buffer,
+        Err(error) => {
+            tracing::warn!(%error, path = %config.buffer_path, "outbox unavailable; using memory");
+            buffer::Buffer::open(":memory:", config.buffer_max)?
+        }
+    });
+    if let Ok(n) = buffer.len() {
+        if n > 0 {
+            tracing::info!(buffered = n, "outbox has pending events");
+        }
+    }
+    let wake = Arc::new(Notify::new());
+
     let transport = Arc::new(
         Transport::connect(&config.server_url, config.agent_id, &config.host, transport_token)
             .await?,
@@ -93,33 +115,8 @@ async fn main() -> anyhow::Result<()> {
 
     let health = Health::new();
 
-    // Local offline buffer: durably queue events when the control plane is
-    // unreachable; a flush task drains it on reconnect (#21).
-    let buffer = match buffer::Buffer::open(&config.buffer_path, config.buffer_max) {
-        Ok(b) => {
-            if let Ok(n) = b.len() {
-                if n > 0 {
-                    tracing::info!(buffered = n, "offline buffer has pending events");
-                }
-            }
-            Some(Arc::new(b))
-        }
-        Err(error) => {
-            tracing::warn!(%error, path = %config.buffer_path, "offline buffer disabled");
-            None
-        }
-    };
-
     // Announce the agent is online (a journald-style "ravnd started" line).
-    let startup = startup_message(&config);
-    if let Err(error) = transport.publish(&startup).await {
-        tracing::warn!(%error, "buffering startup event");
-        if let Some(b) = &buffer {
-            let _ = b.enqueue(&startup);
-        }
-    } else {
-        tracing::info!(event_id = %startup.event.id, "published startup event");
-    }
+    queue(&buffer, &wake, &transport, &startup_message(&config)).await;
 
     // Heartbeat task: keeps the control plane's liveness fresh even when quiet.
     spawn_heartbeat(&config, transport.clone(), health.clone());
@@ -131,17 +128,14 @@ async fn main() -> anyhow::Result<()> {
         spawn_remediation(&config, agent_token);
     }
 
-    // Flush task: drain the offline buffer to the control plane.
-    if let Some(b) = &buffer {
-        spawn_flush(transport.clone(), b.clone());
-    }
+    spawn_drain(transport.clone(), buffer.clone(), wake.clone());
 
     let any_tap = config.journald_enable
         || !config.config_drift_paths.is_empty()
         || config.failed_units_enable
         || config.updates_enable;
     if any_tap {
-        run_detection(&config, transport, health, buffer).await;
+        run_detection(&config, transport, health, buffer, wake).await;
     } else {
         tracing::info!("no detection taps enabled; idling (heartbeat only)");
         shutdown_signal().await;
@@ -208,38 +202,102 @@ fn spawn_remediation(config: &Config, agent_token: Option<String>) {
     ));
 }
 
-/// Periodically drain the offline buffer to the control plane.
-fn spawn_flush(transport: Arc<Transport>, buffer: Arc<buffer::Buffer>) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(10));
-        loop {
-            tick.tick().await;
-            match buffer.drain_batch(100) {
-                Ok(batch) if !batch.is_empty() => {
-                    for (id, message) in batch {
-                        match transport.publish(&message).await {
-                            Ok(()) => {
-                                let _ = buffer.delete(&id);
-                            }
-                            Err(_) => break, // still unreachable; retry next tick
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(error) => tracing::warn!(%error, "buffer drain failed"),
+/// Put a message in the outbox and wake the drain. If the write itself fails
+/// (full disk), publish it directly, once. That publish is awaited, so a broken
+/// outbox slows the caller instead of piling up tasks.
+async fn queue(buffer: &buffer::Buffer, wake: &Notify, transport: &Transport, message: &Message) {
+    match buffer.enqueue(message) {
+        Ok(()) => wake.notify_one(),
+        Err(error) => {
+            tracing::error!(%error, event_id = %message.event.id, "outbox write failed; publishing directly");
+            if let Err(error) = transport.publish(message).await {
+                tracing::error!(%error, event_id = %message.event.id, "direct publish failed; event lost");
             }
         }
+    }
+}
+
+/// Publish the outbox, continuing after the first `skip` entries, so a refused
+/// entry never blocks the queue. An entry is removed only once published.
+/// A refused entry is passed over; an unreachable server ends the pass. Returns
+/// `false` when the caller should back off: unreachable, or nothing delivered.
+async fn drain<F, Fut>(buffer: &buffer::Buffer, skip: &mut usize, mut publish: F) -> bool
+where
+    F: FnMut(Message) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    let (mut delivered, mut failed) = (false, false);
+    loop {
+        let batch = match buffer.drain_batch(*skip, 100) {
+            Ok(batch) if batch.is_empty() => return delivered || !failed,
+            Ok(batch) => batch,
+            Err(error) => {
+                tracing::warn!(%error, "outbox read failed");
+                return false;
+            }
+        };
+        for (id, stored, message) in batch {
+            if let Err(error) = publish(message).await {
+                *skip += 1;
+                failed = true;
+                tracing::warn!(%error, event_id = %id, "publish failed; kept in outbox");
+                if error.is::<transport::Refused>() {
+                    continue;
+                }
+                return false;
+            }
+            delivered = true;
+            // Skip it too, or a delete that keeps failing resends it every second.
+            if let Err(error) = buffer.delete(&id, &stored) {
+                *skip += 1;
+                tracing::warn!(%error, event_id = %id, "outbox delete failed");
+            }
+        }
+    }
+}
+
+/// The only publish path: drain on every wake-up; the tick retries the skipped
+/// entries.
+async fn drain_loop<F, Fut>(buffer: &buffer::Buffer, wake: &Notify, retry_every: Duration, mut publish: F)
+where
+    F: FnMut(Message) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    let mut tick = tokio::time::interval(retry_every);
+    // Ticks missed during an outage must not fire back to back.
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut skip = 0;
+    loop {
+        if drain(buffer, &mut skip, &mut publish).await {
+            tokio::select! {
+                _ = wake.notified() => {}
+                _ = tick.tick() => skip = 0,
+            }
+        } else {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+fn spawn_drain(transport: Arc<Transport>, buffer: Arc<buffer::Buffer>, wake: Arc<Notify>) {
+    tokio::spawn(async move {
+        drain_loop(&buffer, &wake, Duration::from_secs(10), |message| {
+            let transport = transport.clone();
+            async move { transport.publish(&message).await }
+        })
+        .await;
     });
 }
 
-/// Run the detection taps, publishing each emitted event until shutdown.
+/// Run the detection taps, queueing each emitted event until shutdown.
 async fn run_detection(
     config: &Config,
     transport: Arc<Transport>,
     health: Health,
-    buffer: Option<Arc<buffer::Buffer>>,
+    buffer: Arc<buffer::Buffer>,
+    wake: Arc<Notify>,
 ) {
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(256);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Message>(256);
 
     if config.journald_enable {
         let tap = detection::journald::JournaldTap {
@@ -301,9 +359,9 @@ async fn run_detection(
     // Close the original sender so the loop ends once all taps stop.
     drop(tx);
 
-    // Optional local inference: enrich events with an explanation before
-    // publishing. Best-effort with a timeout — a slow/down model never blocks
-    // the alarm, only its wording.
+    // Optional local inference: the alert is queued first and the explanation
+    // follows as the same message (#192). Best-effort with a timeout — a
+    // slow/down model never delays the alarm, only its wording.
     let inference = config.inference_enable.then(|| {
         tracing::info!(endpoint = %config.inference_endpoint, "inference enrichment enabled");
         Arc::new(inference::InferenceClient::new(
@@ -313,7 +371,7 @@ async fn run_detection(
         ))
     });
 
-    // Digest mode (#17): instead of explaining each event inline, collect a
+    // Digest mode (#17): instead of explaining each event, collect a
     // window and summarize it with one batched inference call. Bounds CPU and
     // hides per-event latency. Per-event enrichment is skipped while it's on.
     let digest_buf: Option<Arc<Mutex<Vec<Event>>>> = match (&inference, config.digest_enable) {
@@ -325,6 +383,7 @@ async fn run_detection(
                 config.host.clone(),
                 transport.clone(),
                 buffer.clone(),
+                wake.clone(),
                 client.clone(),
                 buf.clone(),
                 health.clone(),
@@ -338,65 +397,76 @@ async fn run_detection(
         _ => None,
     };
 
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
-
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => break,
-            maybe = rx.recv() => match maybe {
-                Some(mut message) => {
-                    if let Some(buf) = &digest_buf {
-                        // Collect for the next digest (scoped by severity); the
-                        // event itself still publishes immediately, bare.
-                        if message.event.severity >= config.digest_min_severity {
-                            let mut g = buf.lock().unwrap();
-                            if g.len() < config.digest_max_events {
-                                g.push(message.event.clone());
-                            }
-                        }
-                    } else if let Some(client) = &inference {
-                        if message.explanation.is_none() {
-                            message.explanation = client.explain(&message.event).await;
-                        }
-                    }
-                    match transport.publish(&message).await {
-                        Ok(()) => {
-                            health.published.fetch_add(1, Ordering::Relaxed);
-                            *health.last_detection.lock().unwrap() = Some(Utc::now());
-                        }
-                        Err(error) => {
-                            // Buffer for later instead of dropping the alarm.
-                            match &buffer {
-                                Some(b) => {
-                                    if let Err(e) = b.enqueue(&message) {
-                                        tracing::warn!(error = %e, "failed to buffer event");
-                                    } else {
-                                        tracing::warn!(%error, "publish failed; buffered event");
-                                    }
-                                }
-                                None => tracing::warn!(%error, "failed to publish event (no buffer)"),
-                            }
-                        }
-                    }
-                }
-                None => break, // tap ended
-            },
-        }
+    let digest = digest_buf
+        .map(|buf| (buf, config.digest_min_severity, config.digest_max_events));
+    tokio::select! {
+        _ = shutdown_signal() => {}
+        _ = pump(rx, buffer, wake, transport, health.clone(), inference, digest) => {} // taps ended
     }
 
     tracing::info!(published = health.published.load(Ordering::Relaxed), "detection loop ended");
 }
 
+/// The detection loop: queue every event the taps emit, then hand it to the
+/// explainer. In digest mode, instead collect the events at or above the minimum
+/// severity for the next digest. Never waits for the model.
+async fn pump(
+    mut rx: tokio::sync::mpsc::Receiver<Message>,
+    buffer: Arc<buffer::Buffer>,
+    wake: Arc<Notify>,
+    transport: Arc<Transport>,
+    health: Health,
+    inference: Option<Arc<inference::InferenceClient>>,
+    digest: Option<Digest>,
+) {
+    // One explainer at a time: the model is CPU-bound.
+    let explainer = inference.filter(|_| digest.is_none()).map(|client| {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(256);
+        let (buffer, wake, transport) = (buffer.clone(), wake.clone(), transport.clone());
+        tokio::spawn(async move {
+            while let Some(mut message) = rx.recv().await {
+                message.explanation = client.explain(&message.event).await;
+                if message.explanation.is_some() {
+                    // Same id and `occurred_at`: the server attaches it.
+                    queue(&buffer, &wake, &transport, &message).await;
+                }
+            }
+        });
+        tx
+    });
+
+    while let Some(message) = rx.recv().await {
+        if let Some((buf, min_severity, max_events)) = &digest {
+            // Collect for the next digest (scoped by severity); the event
+            // itself still publishes immediately, bare.
+            if message.event.severity >= *min_severity {
+                let mut g = buf.lock().unwrap();
+                if g.len() < *max_events {
+                    g.push(message.event.clone());
+                }
+            }
+        }
+        queue(&buffer, &wake, &transport, &message).await;
+        health.published.fetch_add(1, Ordering::Relaxed);
+        *health.last_detection.lock().unwrap() = Some(Utc::now());
+        if let Some(explainer) = &explainer {
+            if message.explanation.is_none() && explainer.try_send(message).is_err() {
+                tracing::debug!("explainer busy; event stays unexplained");
+            }
+        }
+    }
+}
+
 /// Periodically drain the accumulated window into a single batched-inference
-/// digest and publish it (#17).
+/// digest and queue it (#17).
 #[allow(clippy::too_many_arguments)]
 fn spawn_digest(
     interval_secs: u64,
     agent_id: Uuid,
     host: String,
     transport: Arc<Transport>,
-    buffer: Option<Arc<buffer::Buffer>>,
+    buffer: Arc<buffer::Buffer>,
+    wake: Arc<Notify>,
     client: Arc<inference::InferenceClient>,
     accumulator: Arc<Mutex<Vec<Event>>>,
     health: Health,
@@ -416,19 +486,9 @@ fn spawn_digest(
 
             let explanation = client.digest(&batch).await;
             let message = build_digest_message(agent_id, &host, &batch, explanation);
-            match transport.publish(&message).await {
-                Ok(()) => {
-                    health.published.fetch_add(1, Ordering::Relaxed);
-                    tracing::info!(events = batch.len(), "published digest");
-                }
-                Err(error) => match &buffer {
-                    Some(b) => {
-                        let _ = b.enqueue(&message);
-                        tracing::warn!(%error, "digest publish failed; buffered");
-                    }
-                    None => tracing::warn!(%error, "digest publish failed (no buffer)"),
-                },
-            }
+            queue(&buffer, &wake, &transport, &message).await;
+            health.published.fetch_add(1, Ordering::Relaxed);
+            tracing::info!(events = batch.len(), "queued digest");
         }
     });
 }
@@ -569,6 +629,313 @@ mod tests {
         // Rides the existing journald schema (no new payload variant).
         assert_eq!(msg.event.source(), Source::Journald);
         assert_eq!(msg.explanation.as_ref().unwrap().text, "two issues; the failed unit matters most");
+    }
+
+    fn message() -> Message {
+        Message::new(ev(
+            Severity::Error,
+            Payload::Journald(JournaldPayload { message: "a".into(), ..Default::default() }),
+        ))
+    }
+
+    fn outbox() -> buffer::Buffer {
+        buffer::Buffer::open(":memory:", 100).unwrap()
+    }
+
+    #[tokio::test]
+    async fn drain_keeps_an_entry_until_it_is_published() {
+        let outbox = outbox();
+        outbox.enqueue(&message()).unwrap();
+        let mut skip = 0;
+        assert!(!drain(&outbox, &mut skip, |_| async { anyhow::bail!("down") }).await);
+        assert_eq!(outbox.len().unwrap(), 1);
+        skip = 0;
+        assert!(drain(&outbox, &mut skip, |_| async { Ok(()) }).await);
+        assert_eq!(outbox.len().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn refused_entry_does_not_block() {
+        let outbox = outbox();
+        let (refused, next) = (message(), message());
+        outbox.enqueue(&refused).unwrap();
+        outbox.enqueue(&next).unwrap();
+        let sent = Mutex::new(Vec::new());
+        let mut skip = 0;
+        for _ in 0..3 {
+            drain(&outbox, &mut skip, |m| {
+                let ok = m.event.id != refused.event.id;
+                if ok {
+                    sent.lock().unwrap().push(m.event.id);
+                }
+                async move {
+                    anyhow::ensure!(ok, transport::Refused("refused".into()));
+                    Ok(())
+                }
+            })
+            .await;
+        }
+        assert_eq!(*sent.lock().unwrap(), [next.event.id]);
+        assert_eq!(outbox.len().unwrap(), 1);
+    }
+
+    /// A transport that is never used: `pump` only writes the outbox.
+    async fn idle_transport() -> Arc<Transport> {
+        Arc::new(
+            Transport::connect("http://127.0.0.1:1", Uuid::now_v7(), "h", Some("t".into()))
+                .await
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn pump_leaves_a_sent_message_in_the_outbox() {
+        let outbox = Arc::new(outbox());
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let sent = message();
+        tx.send(sent.clone()).await.unwrap();
+        drop(tx);
+        let health = Health::new();
+        pump(rx, outbox.clone(), Arc::default(), idle_transport().await, health.clone(), None, None)
+            .await;
+        assert_eq!(outbox.drain_batch(0, 10).unwrap()[0].2, sent);
+        assert_eq!(health.published.load(Ordering::Relaxed), 1);
+    }
+
+    /// An outbox on which every `operation` (INSERT, DELETE) fails.
+    fn broken_outbox(operation: &str) -> (buffer::Buffer, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("ravnd-test-{}.db", Uuid::now_v7()));
+        let outbox = buffer::Buffer::open(path.to_str().unwrap(), 100).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER broken BEFORE {operation} ON outbox
+                 BEGIN SELECT RAISE(ABORT, 'broken'); END"
+            ))
+            .unwrap();
+        (outbox, path)
+    }
+
+    #[tokio::test]
+    async fn failed_delete_does_not_resend_in_the_same_pass() {
+        let (outbox, path) = broken_outbox("DELETE");
+        outbox.enqueue(&message()).unwrap();
+        let (mut skip, sent) = (0, AtomicU64::new(0));
+        for _ in 0..3 {
+            drain(&outbox, &mut skip, |_| {
+                sent.fetch_add(1, Ordering::Relaxed);
+                async { Ok(()) }
+            })
+            .await;
+        }
+        assert_eq!(sent.load(Ordering::Relaxed), 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn drain_loop_retries_a_skipped_entry() {
+        let outbox = Arc::new(outbox());
+        outbox.enqueue(&message()).unwrap();
+        let task = tokio::spawn({
+            let outbox = outbox.clone();
+            async move {
+                let mut calls = 0;
+                drain_loop(&outbox, &Notify::new(), Duration::from_millis(50), |_| {
+                    calls += 1;
+                    let ok = calls > 1;
+                    async move {
+                        anyhow::ensure!(ok, "down");
+                        Ok(())
+                    }
+                })
+                .await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while outbox.len().unwrap() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the skipped entry is never retried");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn refused_entries_do_not_pace_delivery() {
+        let outbox = Arc::new(outbox());
+        let refused: Vec<_> = (0..5).map(|_| message()).collect();
+        for m in &refused {
+            outbox.enqueue(m).unwrap();
+        }
+        outbox.enqueue(&message()).unwrap();
+        let ids: Vec<_> = refused.iter().map(|m| m.event.id).collect();
+        let task = tokio::spawn({
+            let outbox = outbox.clone();
+            async move {
+                drain_loop(&outbox, &Notify::new(), Duration::from_secs(60), |m| {
+                    let ok = !ids.contains(&m.event.id);
+                    async move {
+                        anyhow::ensure!(ok, transport::Refused("refused".into()));
+                        Ok(())
+                    }
+                })
+                .await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while outbox.len().unwrap() != 5 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("refused entries delay the deliverable one");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn transport_failure_ends_the_pass() {
+        let outbox = outbox();
+        for _ in 0..3 {
+            outbox.enqueue(&message()).unwrap();
+        }
+        let (mut skip, mut attempts) = (0, 0);
+        let pass = drain(&outbox, &mut skip, |_| {
+            attempts += 1;
+            async { anyhow::bail!("connect timed out") }
+        })
+        .await;
+        assert!(!pass);
+        assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn gateway_error_ends_the_pass() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0; 8192]).await;
+                let reply = b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                let _ = socket.write_all(reply).await;
+            }
+        });
+        let transport = Transport::connect(&endpoint, Uuid::now_v7(), "h", Some("t".into()))
+            .await
+            .unwrap();
+        let outbox = outbox();
+        for _ in 0..3 {
+            outbox.enqueue(&message()).unwrap();
+        }
+        let (mut skip, mut attempts) = (0, 0);
+        let pass = drain(&outbox, &mut skip, |m| {
+            attempts += 1;
+            let transport = &transport;
+            async move { transport.publish(&m).await }
+        })
+        .await;
+        assert!(!pass);
+        assert_eq!(attempts, 1);
+        server.abort();
+    }
+
+    /// Accepts connections and never answers.
+    async fn silent_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+            }
+        });
+        (endpoint, server)
+    }
+
+    #[tokio::test]
+    async fn failed_outbox_write_holds_the_caller_until_published() {
+        let (outbox, path) = broken_outbox("INSERT");
+        let (endpoint, server) = silent_server().await;
+        let transport = Transport::connect(&endpoint, Uuid::now_v7(), "h", Some("t".into()))
+            .await
+            .unwrap();
+        let (wake, message) = (Notify::new(), message());
+        let queued = queue(&outbox, &wake, &transport, &message);
+        assert!(tokio::time::timeout(Duration::from_millis(300), queued).await.is_err());
+        server.abort();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn explanation_is_queued_as_the_same_message() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let body = r#"{"choices":[{"message":{"content":"{\"explanation\":\"why\"}"}}]}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let mut open = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0; 8192]).await;
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                open.push(socket);
+            }
+        });
+        let client = inference::InferenceClient::new(endpoint, "m".into(), Duration::from_secs(30));
+        let outbox = Arc::new(outbox());
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let bare = message();
+        tx.send(bare.clone()).await.unwrap();
+        drop(tx);
+        let transport = idle_transport().await;
+        pump(rx, outbox.clone(), Arc::default(), transport, Health::new(), Some(Arc::new(client)), None)
+            .await;
+        let stored = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let batch = outbox.drain_batch(0, 10).unwrap();
+                if batch[0].2.explanation.is_some() {
+                    break batch;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the explanation is never queued");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].2.event, bare.event);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn hung_model_does_not_delay_alert() {
+        let (endpoint, server) = silent_server().await;
+        let client =
+            inference::InferenceClient::new(endpoint, "m".into(), Duration::from_secs(30));
+        let outbox = Arc::new(outbox());
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(message()).await.unwrap();
+        let pump = tokio::spawn(pump(
+            rx,
+            outbox.clone(),
+            Arc::default(),
+            idle_transport().await,
+            Health::new(),
+            Some(Arc::new(client)),
+            None,
+        ));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while outbox.len().unwrap() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the alert waits for the model");
+        pump.abort();
+        server.abort();
     }
 
     #[test]

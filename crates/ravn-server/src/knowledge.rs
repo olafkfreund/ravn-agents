@@ -461,6 +461,35 @@ impl KnowledgeBase {
         }
     }
 
+    /// Record that a remediated fault came back inside its soak window (#234):
+    /// a `recurred` outcome counts against the template in `recall`. No-op when
+    /// disabled, or when there is no entry or only a gap for the fault.
+    pub fn record_recurrence(&self, signature: &str) {
+        if !self.is_enabled() {
+            return;
+        }
+        let Some(mut entry) = self.load(signature) else {
+            return;
+        };
+        if entry.template_used == "gap" {
+            return;
+        }
+        let now = Utc::now();
+        entry.outcomes.push(Outcome {
+            ts: now,
+            result: "recurred".into(),
+            ttr_s: None,
+            approver: "system".into(),
+        });
+        entry.last_seen = now;
+        entry.body = retrospective_body(signature, &entry);
+        if let Err(e) = self.store(&entry) {
+            tracing::warn!(%e, signature, "failed to write KB entry");
+        } else {
+            tracing::info!(signature, "knowledge base recorded a recurrence");
+        }
+    }
+
     /// Record a `gap`: an event with no matching template. Operators read these
     /// to see which faults still need a template authored. Does not call any
     /// external API. No-op when disabled.
@@ -679,6 +708,34 @@ mod tests {
         let entry = kb.load(&sig).unwrap();
         assert_eq!(entry.occurrences, 2);
         assert_eq!(entry.outcomes.len(), 2);
+    }
+
+    #[test]
+    fn record_recurrence_lowers_recall() {
+        let dir = TempDir::new();
+        let kb = KnowledgeBase::open(Some(dir.path().to_str().unwrap())).unwrap();
+        let event = failed_unit_event("nginx.service");
+        let sig = fault_signature(&event);
+        kb.record_outcome(
+            &sig,
+            &proposal_for(&event),
+            ActionStatus::Succeeded,
+            None,
+            "policy:auto",
+        );
+        assert!(kb.recall(&sig).unwrap().contains("succeeded 1/1"));
+        kb.record_recurrence(&sig);
+        let note = kb.recall(&sig).unwrap();
+        assert!(note.contains("succeeded 1/2"), "note: {note}");
+        assert_eq!(kb.load(&sig).unwrap().occurrences, 1);
+
+        // A gap entry and an unknown fault are left alone.
+        let gap = failed_unit_event("mystery.service");
+        kb.record_gap(&gap);
+        kb.record_recurrence(&fault_signature(&gap));
+        assert!(kb.load(&fault_signature(&gap)).unwrap().outcomes.is_empty());
+        kb.record_recurrence("FailedUnit:unknown.service:failed");
+        assert!(kb.load("FailedUnit:unknown.service:failed").is_none());
     }
 
     #[test]

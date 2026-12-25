@@ -593,17 +593,28 @@ impl DedupKey {
 pub struct RemediationStore {
     pool: PgPool,
     proposal_ttl_secs: i64,
+    soak_secs: i64,
 }
 
 /// Default of `RAVN_PROPOSAL_TTL_SECS`: one hour.
 pub const DEFAULT_PROPOSAL_TTL_SECS: i64 = 3600;
+
+/// Default of `RAVN_REMEDIATION_SOAK_SECS`: fifteen minutes (#234).
+pub const DEFAULT_SOAK_SECS: i64 = 900;
 
 impl RemediationStore {
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
             proposal_ttl_secs: DEFAULT_PROPOSAL_TTL_SECS,
+            soak_secs: DEFAULT_SOAK_SECS,
         }
+    }
+
+    /// How long after a success the same fault counts as a recurrence (#234).
+    pub fn with_soak_secs(mut self, secs: i64) -> Self {
+        self.soak_secs = secs;
+        self
     }
 
     /// How long a proposal may wait for a decision (#208).
@@ -713,7 +724,25 @@ impl RemediationStore {
         actor: &str,
         result: &ActionResult,
     ) -> anyhow::Result<ResultOutcome> {
-        db::record_remediation_result(&self.pool, agent_id, actor, result).await
+        db::record_remediation_result(&self.pool, agent_id, actor, result, self.soak_secs).await
+    }
+
+    /// Mark a soaking fix of this event's fault on its host as `recurred` when
+    /// the event occurred inside the soak window (#234). `None` on an error,
+    /// which is logged.
+    pub async fn mark_recurrence(&self, event: &Event, signature: &str) -> Option<u64> {
+        db::mark_recurrence(
+            &self.pool,
+            &event.host,
+            signature,
+            event.id,
+            event.occurred_at,
+        )
+        .await
+        .inspect_err(|e| {
+            tracing::warn!(error = %e, event = %event.id, "failed to check for a recurrence");
+        })
+        .ok()
     }
 
     /// The append-only history of one remediation.
@@ -786,6 +815,12 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
             return;
         }
     };
+    // A soaking fix of this fault on this host did not hold (#234).
+    let marked = state.remediations.mark_recurrence(event, &signature).await;
+    if marked.is_some_and(|n| n > 0) {
+        tracing::info!(host = %event.host, signature = %signature, "remediated fault recurred inside its soak window");
+        state.knowledge.record_recurrence(&signature);
+    }
     let template_id = template.id.clone();
     let mut proposal = build_proposal(template, event, params);
     // Deterministic recall: surface past resolutions of this exact fault (#118).
@@ -813,6 +848,13 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
     };
     let decision = state.policy.evaluate(&target, template.risk_tier);
 
+    // An unmarked recurrence must not auto-run: fail closed, as for the limits (#234).
+    let decision = if marked.is_none() && decision == PolicyDecision::Auto {
+        state.metrics.circuit_breaker_overflow.inc();
+        PolicyDecision::Approve
+    } else {
+        decision
+    };
     match decision {
         PolicyDecision::Forbid => {
             tracing::info!(template = %template_id, host = %event.host, "remediation forbidden by policy");
@@ -948,8 +990,9 @@ pub(crate) fn record_auto_outcome(
 pub(crate) mod tests {
     use super::*;
     use ravn_core::{
-        AgentId, Capability, Decision, FailedUnitPayload, KubeWorkloadPayload, ParamType,
-        ParameterSpec, Payload, RiskTier, Rollback, Severity, Source, Template, TemplateMatch,
+        ActionStatus, AgentId, Capability, Decision, FailedUnitPayload, KubeWorkloadPayload,
+        ParamType, ParameterSpec, Payload, RiskTier, Rollback, Severity, Source, Template,
+        TemplateMatch,
     };
     use ravn_crypto::{verify_envelope, verifying_key_from_b64};
 
@@ -2379,7 +2422,218 @@ pub(crate) mod tests {
             max_hosts: u32::MAX,
             max_percent: 100,
             group_label: None,
+            max_recurred: u32::MAX,
         }
+    }
+
+    /// Queue `p` for `signature` as a policy approval; its command id.
+    async fn queue(
+        store: &RemediationStore,
+        p: &RemediationProposal,
+        signature: &str,
+        limits: &BlastLimits,
+    ) -> Uuid {
+        let env = envelope(p, &signer(), ApprovalRef::PolicyAuto);
+        let out = store
+            .insert_auto_approved(p.clone(), &env, signature.into(), limits)
+            .await;
+        assert_eq!(out, AutoOutcome::Queued(p.id));
+        env.command_id
+    }
+
+    /// The agent reports `status` for `command_id`, finished at `finished_at`.
+    async fn report(
+        store: &RemediationStore,
+        p: &RemediationProposal,
+        command_id: Uuid,
+        status: ActionStatus,
+        finished_at: chrono::DateTime<Utc>,
+    ) -> ResultOutcome {
+        let result = ActionResult {
+            command_id,
+            status,
+            detail: None,
+            observed_state: None,
+            finished_at,
+        };
+        store
+            .record_result(p.agent_id.0, "agent", &result)
+            .await
+            .unwrap()
+    }
+
+    async fn effectiveness(
+        store: &RemediationStore,
+        p: &RemediationProposal,
+    ) -> Option<ravn_core::Effectiveness> {
+        let records = store.list(500, None, false).await.unwrap();
+        records
+            .into_iter()
+            .find(|r| r.proposal.id == p.id)
+            .unwrap()
+            .effectiveness
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn success_opens_a_soak_window() {
+        use ravn_core::Effectiveness::*;
+        let pool = blast_pool().await;
+        let store = RemediationStore::new(pool.clone());
+        let a = agent(&pool, None, false).await;
+        let (ok, bad) = (on(a, "ok.service"), on(a, "bad.service"));
+        let ok_cmd = queue(&store, &ok, "sig-ok", &no_limits()).await;
+        let bad_cmd = queue(&store, &bad, "sig-bad", &no_limits()).await;
+        let now = Utc::now();
+        report(&store, &ok, ok_cmd, ActionStatus::Succeeded, now).await;
+        report(&store, &bad, bad_cmd, ActionStatus::Failed, now).await;
+        assert_eq!(effectiveness(&store, &ok).await, Some(Soaking));
+        assert_eq!(effectiveness(&store, &bad).await, None);
+
+        sqlx::query(
+            "UPDATE remediation_records SET soak_until = now() - interval '1 second'
+             WHERE proposal_id = $1",
+        )
+        .bind(ok.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(effectiveness(&store, &ok).await, Some(Effective));
+        // A duplicate result does not reopen the window.
+        assert!(matches!(
+            report(&store, &ok, ok_cmd, ActionStatus::Succeeded, Utc::now()).await,
+            ResultOutcome::Duplicate
+        ));
+        assert_eq!(effectiveness(&store, &ok).await, Some(Effective));
+    }
+
+    /// A fault event of `host` that occurred at `at`.
+    fn event_at(host: &str, at: chrono::DateTime<Utc>) -> Event {
+        Event {
+            host: host.into(),
+            occurred_at: at,
+            ..failed_unit_event("a.service")
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn recurrence_marks_the_soaking_record_once() {
+        use ravn_core::Effectiveness::*;
+        let pool = blast_pool().await;
+        let store = RemediationStore::new(pool.clone());
+        let a = agent(&pool, None, false).await;
+        let p = on(a, "a.service");
+        let sig = "FailedUnit:a.service:failed";
+        let cmd = queue(&store, &p, sig, &no_limits()).await;
+        let finished = Utc::now() - chrono::Duration::seconds(60);
+        report(&store, &p, cmd, ActionStatus::Succeeded, finished).await;
+
+        let soak = chrono::Duration::seconds(DEFAULT_SOAK_SECS);
+        for ev in [
+            event_at("another-host", Utc::now()),
+            event_at(&p.host, finished - chrono::Duration::seconds(1)),
+            event_at(&p.host, finished + soak + chrono::Duration::seconds(1)),
+        ] {
+            assert_eq!(store.mark_recurrence(&ev, sig).await, Some(0));
+        }
+        assert_eq!(effectiveness(&store, &p).await, Some(Soaking));
+
+        // Two replicas see the same event at the same time: one marks it.
+        let other = PgPool::connect_with((*pool.connect_options()).clone())
+            .await
+            .unwrap();
+        let replica = RemediationStore::new(other);
+        let ev = event_at(&p.host, Utc::now());
+        let (one, two) = tokio::join!(
+            store.mark_recurrence(&ev, sig),
+            replica.mark_recurrence(&ev, sig)
+        );
+        assert_eq!(one.unwrap() + two.unwrap(), 1);
+        assert_eq!(effectiveness(&store, &p).await, Some(Recurred));
+        assert_eq!(replica.mark_recurrence(&ev, sig).await, Some(0));
+
+        let recurred: Vec<_> = store
+            .transitions(p.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.kind == "recurred")
+            .collect();
+        assert_eq!(recurred.len(), 1);
+        assert_eq!(recurred[0].actor, "system");
+        let detail = recurred[0].detail.as_ref().unwrap();
+        assert_eq!(detail["event_id"], ev.id.to_string());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn recurred_fault_falls_back_to_approve() {
+        let pool = blast_pool().await;
+        let store = RemediationStore::new(pool.clone());
+        let limits = BlastLimits {
+            max_recurred: 1,
+            ..no_limits()
+        };
+        let a = agent(&pool, None, false).await;
+        let sig = "FailedUnit:a.service:failed";
+        let first = on(a, "a.service");
+        let cmd = queue(&store, &first, sig, &limits).await;
+        let finished = Utc::now() - chrono::Duration::seconds(60);
+        report(&store, &first, cmd, ActionStatus::Succeeded, finished).await;
+        assert_eq!(
+            store
+                .mark_recurrence(&event_at(&first.host, Utc::now()), sig)
+                .await,
+            Some(1)
+        );
+
+        // The fault came back: the next auto decision for it waits for a human.
+        let held = again(&first);
+        let env = envelope(&held, &signer(), ApprovalRef::PolicyAuto);
+        assert_eq!(
+            store
+                .insert_auto_approved(held.clone(), &env, sig.into(), &limits)
+                .await,
+            AutoOutcome::Held(Hold::Ineffective)
+        );
+        assert_eq!(decision_state(&pool, &held).await, "pending");
+        // Another fault on the same host still auto-runs.
+        queue(
+            &store,
+            &on(a, "b.service"),
+            "FailedUnit:b.service:failed",
+            &limits,
+        )
+        .await;
+
+        // A human approves it, it succeeds and soaks clean: auto is back.
+        let human = envelope(
+            &held,
+            &signer(),
+            ApprovalRef::Human {
+                user: "alice".into(),
+                approved_at: Utc::now(),
+            },
+        );
+        assert_eq!(store.approve(held.id, &human).await.unwrap(), Decided::Done);
+        report(
+            &store,
+            &held,
+            human.command_id,
+            ActionStatus::Succeeded,
+            Utc::now(),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE remediation_records SET soak_until = now() - interval '1 second'
+             WHERE proposal_id = $1",
+        )
+        .bind(held.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        queue(&store, &again(&first), sig, &limits).await;
     }
 
     /// A migrated pool on a schema of its own, so no other test's commands count.

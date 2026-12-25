@@ -42,7 +42,7 @@ the action path):
 | Tool | What it does |
 | --- | --- |
 | `list_agents` | All registered agents with status (`online`/`stale`/`offline`), host, labels, and last-seen time. Returns `{"agents": [...]}`. |
-| `list_recent_events` | Recent deterministic detection events, newest first. Optional `limit` (1–500, default 50). Returns `{"events": [...]}`. |
+| `list_recent_events` | Deterministic detection events, newest first. Optional `limit` (1–500, default 50); optional filters `host`, `severity` (one or a comma list), `source`, `since` and `until` (RFC 3339) and `q` (text in the title or host; pass `since` with it). For older events pass `before_at` and `before_id`, the `occurred_at` and `id` of the last event of the previous page. Returns `{"events": [...]}`. |
 | `get_event` | A single event by `id` (UUID), including payload and any LLM explanation. |
 | `get_topology` | The fleet shaped for the topology diagram, optionally grouped by a label key (`group_by`, e.g. `env`). |
 | `list_remediation_proposals` | Remediation records, newest first, by default only those awaiting a decision (`pending_only`, default `true`). Optional `limit` (1–500, default 100) and `before` (proposal ID cursor). Read-only — does **not** approve or reject. Returns `{"proposals": [...]}`. |

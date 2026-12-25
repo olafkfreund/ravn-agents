@@ -80,7 +80,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List recent events, newest first. */
+        /** List events matching the filters, newest first. */
         get: operations["list_events"];
         put?: never;
         post?: never;
@@ -417,6 +417,22 @@ export interface operations {
             query?: {
                 /** @description Maximum number of events to return (1–500, default 50). */
                 limit?: number | null;
+                /** @description Only events from this host (exact match). */
+                host?: string | null;
+                /** @description Only events of this severity, or of any in a comma-separated list. */
+                severity?: string | null;
+                /** @description Only events from this source (exact match). */
+                source?: string | null;
+                /** @description Case-insensitive text found in the title or the host (at most 200 characters). */
+                q?: string | null;
+                /** @description Only events that occurred at or after this time (RFC 3339). */
+                since?: string | null;
+                /** @description Only events that occurred before this time (RFC 3339). */
+                until?: string | null;
+                /** @description Cursor: `occurred_at` of the last event of the previous page; needs `before_id`. */
+                before_at?: string | null;
+                /** @description Cursor: `id` of the last event of the previous page; needs `before_at`. */
+                before_id?: string | null;
             };
             header?: never;
             path?: never;
@@ -424,7 +440,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Recent events */
+            /** @description Events matching the filters, newest first */
             200: {
                 headers: {
                     [name: string]: unknown;

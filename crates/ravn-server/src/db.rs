@@ -180,6 +180,16 @@ pub async fn maintain_event_partitions(
         if removed > 0 {
             tracing::info!(removed, "expired events removed from the catch-all");
         }
+        // An alert not repeated for the retention period lost its resolve (#232).
+        let removed = sqlx::query("DELETE FROM open_alerts WHERE seen_at < $1")
+            .bind(cutoff.and_time(NaiveTime::MIN).and_utc())
+            .execute(&mut *tx)
+            .await
+            .context("sweeping expired open alerts")?
+            .rows_affected();
+        if removed > 0 {
+            tracing::info!(removed, "expired open alerts removed");
+        }
     }
     tx.commit()
         .await
@@ -217,27 +227,102 @@ pub async fn insert_message<'e>(pool: impl PgExecutor<'e>, msg: &Message) -> any
     Ok(result.rows_affected() == 1)
 }
 
+/// Claim an alert's fingerprint for a new event (#232): `true` when this call
+/// inserted the row, `false` when the alert is already open (its `seen_at` is
+/// then refreshed). The primary key is the dedup lock between replicas.
+pub async fn claim_alert<'e>(
+    conn: impl PgExecutor<'e>,
+    fingerprint: &str,
+    event_id: Uuid,
+    occurred_at: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let open: Uuid = sqlx::query_scalar(
+        "INSERT INTO open_alerts (fingerprint, event_id, occurred_at) VALUES ($1, $2, $3) \
+         ON CONFLICT (fingerprint) DO UPDATE SET seen_at = now() RETURNING event_id",
+    )
+    .bind(fingerprint)
+    .bind(event_id)
+    .bind(occurred_at)
+    .fetch_one(conn)
+    .await
+    .context("claiming an open alert")?;
+    Ok(open == event_id)
+}
+
+/// Close an open alert (#232): its event's `(id, occurred_at)`, or `None` when
+/// none was open. Of two racing closes only one gets the row.
+pub async fn close_alert<'e>(
+    conn: impl PgExecutor<'e>,
+    fingerprint: &str,
+) -> anyhow::Result<Option<(Uuid, DateTime<Utc>)>> {
+    sqlx::query_as("DELETE FROM open_alerts WHERE fingerprint = $1 RETURNING event_id, occurred_at")
+        .bind(fingerprint)
+        .fetch_optional(conn)
+        .await
+        .context("closing an open alert")
+}
+
+/// Rewrite a resolved alert's event (#232); `false` when the event is gone
+/// (expired with its partition).
+pub async fn resolve_event<'e>(
+    conn: impl PgExecutor<'e>,
+    id: Uuid,
+    occurred_at: DateTime<Utc>,
+    title: &str,
+    payload: &ravn_core::Payload,
+) -> anyhow::Result<bool> {
+    let result = sqlx::query(
+        "UPDATE events SET title = $3, payload = $4 WHERE id = $1 AND occurred_at = $2",
+    )
+    .bind(id)
+    .bind(occurred_at)
+    .bind(title)
+    .bind(sqlx::types::Json(payload))
+    .execute(conn)
+    .await
+    .context("resolving an alert event")?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// The one enrolled agent on `host` (#232), or `None` for none or several.
+pub async fn enrolled_agent_for_host<'e>(
+    conn: impl PgExecutor<'e>,
+    host: &str,
+) -> anyhow::Result<Option<Uuid>> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT agent_id FROM agents WHERE host = $1 AND agent_token_hash IS NOT NULL LIMIT 2",
+    )
+    .bind(host)
+    .fetch_all(conn)
+    .await
+    .context("looking up the agent for an alert's host")?;
+    Ok(match ids[..] {
+        [id] => Some(id),
+        _ => None,
+    })
+}
+
 /// Attach an event's LLM explanation: the control plane's for K8s events (#58),
 /// or an agent's follow-up publish (#192). Only the event's own agent, and only
-/// once; `true` when it wrote. The partition key `occurred_at` is in the WHERE
+/// once; the stored title and payload when it wrote. The partition key `occurred_at` is in the WHERE
 /// so the UPDATE targets a single partition.
 pub async fn update_explanation(
     pool: &PgPool,
     event: &ravn_core::Event,
     explanation: &ravn_core::Explanation,
-) -> anyhow::Result<bool> {
-    let result = sqlx::query(
+) -> anyhow::Result<Option<(String, sqlx::types::Json<ravn_core::Payload>)>> {
+    sqlx::query_as(
         "UPDATE events SET explanation = $4 \
-         WHERE id = $1 AND occurred_at = $2 AND agent_id = $3 AND explanation IS NULL",
+         WHERE id = $1 AND occurred_at = $2 AND agent_id = $3 AND explanation IS NULL \
+         RETURNING title, payload",
     )
     .bind(event.id)
     .bind(event.occurred_at)
     .bind(event.agent_id.0)
     .bind(sqlx::types::Json(explanation))
-    .execute(pool)
+    .fetch_optional(pool)
     .await
-    .context("updating event explanation")?;
-    Ok(result.rows_affected() == 1)
+    .context("updating event explanation")
 }
 
 /// Build the API/wire `StoredEvent` shape from a `Message` (for live fan-out).
@@ -1920,5 +2005,148 @@ mod tests {
 
         maintain_event_partitions(&pool, 30, now).await.unwrap();
         assert_eq!(daily_partitions(&pool).await.len(), 3);
+    }
+
+    // ── Open alerts (#232) ──────────────────────────────────────────────────
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn alert_db_claims_are_exclusive() {
+        use crate::remediation::tests::{drop_scratch_db, lock_waiters, migrated_scratch_db};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let (first, now) = (Uuid::now_v7(), Utc::now());
+        // The first claim is in, uncommitted; only then does the contender start.
+        let mut tx = pool.begin().await.unwrap();
+        assert!(claim_alert(&mut *tx, "fp1", first, now).await.unwrap());
+        let contender = {
+            let pool = pool.clone();
+            tokio::spawn(async move { claim_alert(&pool, "fp1", Uuid::now_v7(), now).await })
+        };
+        lock_waiters(&admin, &name, 1).await;
+        tx.commit().await.unwrap();
+        assert!(
+            !contender.await.unwrap().unwrap(),
+            "the waiting claim loses"
+        );
+        assert!(!claim_alert(&pool, "fp1", Uuid::now_v7(), now)
+            .await
+            .unwrap());
+        let closed = close_alert(&pool, "fp1").await.unwrap();
+        assert_eq!(closed.map(|(id, _)| id), Some(first));
+        assert_eq!(close_alert(&pool, "fp1").await.unwrap(), None);
+        assert!(claim_alert(&pool, "fp1", Uuid::now_v7(), now)
+            .await
+            .unwrap());
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn alert_db_enrolled_agent_needs_exactly_one() {
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let agent = |id: Uuid, token: bool| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO agents (agent_id, host, agent_token_hash) \
+                     VALUES ($1, 'web-01', CASE WHEN $2 THEN sha256(convert_to($1::text, 'UTF8')) END)",
+                )
+                .bind(id)
+                .bind(token)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        assert_eq!(
+            enrolled_agent_for_host(&pool, "web-01").await.unwrap(),
+            None
+        );
+        agent(Uuid::now_v7(), false).await;
+        assert_eq!(
+            enrolled_agent_for_host(&pool, "web-01").await.unwrap(),
+            None
+        );
+        let one = Uuid::now_v7();
+        agent(one, true).await;
+        assert_eq!(
+            enrolled_agent_for_host(&pool, "web-01").await.unwrap(),
+            Some(one)
+        );
+        agent(Uuid::now_v7(), true).await;
+        assert_eq!(
+            enrolled_agent_for_host(&pool, "web-01").await.unwrap(),
+            None
+        );
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn alert_db_retention_sweeps_open_alerts() {
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let now = Utc::now();
+        claim_alert(&pool, "old", Uuid::now_v7(), now - Duration::days(40))
+            .await
+            .unwrap();
+        claim_alert(&pool, "new", Uuid::now_v7(), now - Duration::days(1))
+            .await
+            .unwrap();
+        // Firing for 40 days but repeated today: still open, not stored again.
+        claim_alert(&pool, "long", Uuid::now_v7(), now - Duration::days(40))
+            .await
+            .unwrap();
+        // Not repeated for 40 days: "old" lost its resolve.
+        sqlx::query("UPDATE open_alerts SET seen_at = now() - interval '40 days' WHERE fingerprint <> 'new'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!claim_alert(&pool, "long", Uuid::now_v7(), now)
+            .await
+            .unwrap());
+        maintain_event_partitions(&pool, 30, now).await.unwrap();
+        let mut left: Vec<String> = sqlx::query_scalar("SELECT fingerprint FROM open_alerts")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        left.sort();
+        assert_eq!(left, ["long", "new"]);
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn alert_db_late_explanation_keeps_the_resolve() {
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let mut msg = crate::ingest::tests::message(Uuid::now_v7(), "web-01");
+        insert_message(&pool, &msg).await.unwrap();
+        let ev = &msg.event;
+        assert!(
+            resolve_event(&pool, ev.id, ev.occurred_at, "resolved: x", &ev.payload)
+                .await
+                .unwrap()
+        );
+        let explanation = ravn_core::Explanation {
+            text: "t".into(),
+            suggested_check: None,
+            model: "m".into(),
+            generated_at: Utc::now(),
+        };
+        let stored = update_explanation(&pool, &msg.event, &explanation)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored.map(|(title, _)| title).as_deref(),
+            Some("resolved: x")
+        );
+        msg.explanation = Some(explanation.clone());
+        assert!(update_explanation(&pool, &msg.event, &explanation)
+            .await
+            .unwrap()
+            .is_none());
+        drop_scratch_db(admin, pool, name).await;
     }
 }

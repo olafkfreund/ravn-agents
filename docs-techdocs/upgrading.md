@@ -6,6 +6,19 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Alerts from Alertmanager and a generic webhook ([#232](https://github.com/olafkfreund/ravn-agents/issues/232))
+
+No action needed unless you want alerts.
+
+- `ravn-server` runs migration `0013_open_alerts.sql` when it starts: it adds
+  one table, `open_alerts`. It is additive; an older replica keeps working
+  beside a newer one.
+- Alert ingest is off until `RAVN_ALERT_TOKEN` or `RAVN_ALERT_TOKEN_FILE` is
+  set (NixOS: `alertTokenFile`). See [Alert Ingest](alert-ingest.md).
+- Send Alertmanager only to upgraded replicas: an older one has no
+  `/webhooks/*` route and answers `401`.
+- Events gain a source, `alert`. Nothing else changes.
+
 ## The control plane follows IdP key rotation ([#215](https://github.com/olafkfreund/ravn-agents/issues/215))
 
 Applies to a `ravn-server` with a JWKS source for the portal

@@ -60,7 +60,7 @@ chain had holes that undermined the main claim (P0 below; see its Status column)
 
 | ID | Feature | Why / who has it | Evidence | Size |
 |---|---|---|---|---|
-| F1 | **Alertmanager + generic webhook ingest** → events that can trigger templates (label-opt-in, as Kestra does) | Kubernaut, Robusta, Keep, Kestra, StackStorm | `/ingest` takes only `ravn_core::Message`; closed `Source` enum `ravn-core/src/event.rs:39` | M |
+| F1 | **Alertmanager + generic webhook ingest** → events that can trigger templates (label-opt-in, as Kestra does) | Kubernaut, Robusta, Keep, Kestra, StackStorm | `/ingest` takes only `ravn_core::Message`; closed `Source` enum `ravn-core/src/event.rs:39` | M; shipped in [#232](https://github.com/olafkfreund/ravn-agents/issues/232), see [Alert Ingest](alert-ingest.md) |
 | F2 | **Alert sinks with routing rules** (ntfy, webhook, Slack, email, PagerDuty) by severity/category/label | Keep, Grafana OnCall, Robusta | Roadmap M7; Settings "not yet wired" | M |
 | F3 | **ChatOps approve/reject** (Slack/ntfy action buttons, signed callback) | Kubernaut, StackStorm, Komodor | none | M |
 | F4 | **Incidents**: group/dedup events into `open/ack/resolved` incidents, linking proposals and outcomes | Keep, Robusta, Grafana OnCall | events are flat rows, `db.rs:65` | L |

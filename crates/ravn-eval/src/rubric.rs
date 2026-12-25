@@ -125,6 +125,13 @@ pub fn salient_tokens(event: &Event) -> Vec<String> {
         }
         // Control-plane event (#212): no tokens to ground an explanation in.
         Payload::AgentSilence(_) => {}
+        // Alert (#232): its name and summary ground an explanation.
+        Payload::Alert(p) => {
+            tokens.push(p.alertname.clone());
+            if let Some(summary) = p.annotations.get("summary") {
+                tokens.push(summary.clone());
+            }
+        }
     }
     tokens.retain(|t| !t.trim().is_empty());
     tokens

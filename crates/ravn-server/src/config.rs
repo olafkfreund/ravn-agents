@@ -24,6 +24,8 @@ pub struct Config {
     pub admin_token: Option<String>,
     /// Bearer token granting read-only API access. `RAVN_VIEWER_TOKEN`.
     pub viewer_token: Option<String>,
+    /// Bearer token for the alert endpoints (#232). `RAVN_ALERT_TOKEN` or `_FILE`.
+    pub alert_token: Option<String>,
     /// Explicit opt-in to allow public binds without API authentication.
     pub insecure_no_auth: bool,
     /// Allow the static admin token on agent command routes during a rolling upgrade.
@@ -341,6 +343,20 @@ fn nats_auth_from_env(
     }
 }
 
+/// The alert endpoints' token (#232); it must not equal an API token.
+fn alert_token_from_env(
+    token: &impl Fn(&str) -> Option<String>,
+    admin_token: &Option<String>,
+    viewer_token: &Option<String>,
+) -> anyhow::Result<Option<String>> {
+    let alert_token = auth_token("RAVN_ALERT_TOKEN", token)?;
+    anyhow::ensure!(
+        alert_token.is_none() || (alert_token != *admin_token && alert_token != *viewer_token),
+        "RAVN_ALERT_TOKEN must differ from RAVN_ADMIN_TOKEN and RAVN_VIEWER_TOKEN"
+    );
+    Ok(alert_token)
+}
+
 /// Unset is 30 days. A typo must not turn "keep" into "delete": anything
 /// that is not a non-negative whole number is an error.
 fn event_retention_days(raw: Option<String>) -> anyhow::Result<u32> {
@@ -394,6 +410,7 @@ impl Config {
         let nats_auth = nats_auth_from_env(&token)?;
         let admin_token = auth_token("RAVN_ADMIN_TOKEN", &token)?;
         let viewer_token = auth_token("RAVN_VIEWER_TOKEN", &token)?;
+        let alert_token = alert_token_from_env(&token, &admin_token, &viewer_token)?;
         let insecure_no_auth = token("RAVN_INSECURE_NO_AUTH").as_deref() == Some("1");
 
         let enroll = Self::enroll_from_env(&token)?;
@@ -466,6 +483,7 @@ impl Config {
             nats_auth,
             admin_token,
             viewer_token,
+            alert_token,
             insecure_no_auth,
             legacy_agent_auth: token("RAVN_LEGACY_AGENT_AUTH").as_deref() == Some("1"),
             enroll,
@@ -856,6 +874,26 @@ mod tests {
         ] {
             assert!(auth(&[one]).is_err(), "{}", one.0);
         }
+    }
+
+    #[test]
+    fn alert_token_must_differ_from_api_tokens() {
+        let (admin, viewer) = (Some("a".to_string()), Some("v".to_string()));
+        let alert = |value: Option<&str>| {
+            alert_token_from_env(
+                &|k: &str| {
+                    (k == "RAVN_ALERT_TOKEN")
+                        .then(|| value.map(str::to_string))
+                        .flatten()
+                },
+                &admin,
+                &viewer,
+            )
+        };
+        assert!(alert(Some("a")).is_err());
+        assert!(alert(Some("v")).is_err());
+        assert_eq!(alert(Some("x")).unwrap().as_deref(), Some("x"));
+        assert_eq!(alert(None).unwrap(), None);
     }
 
     #[test]

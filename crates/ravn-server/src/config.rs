@@ -69,6 +69,10 @@ pub struct Config {
     /// How long (seconds) a proposal may wait for a decision before it expires (#208).
     /// `RAVN_PROPOSAL_TTL_SECS`, default 3600, at least 60.
     pub proposal_ttl_secs: i64,
+    /// How long (seconds) after a remediation succeeds the same fault on the
+    /// same host counts as a recurrence (#234). `RAVN_REMEDIATION_SOAK_SECS`,
+    /// default 900, 60 to 86 400.
+    pub soak_secs: i64,
     /// How long (seconds) a heartbeating agent may report nothing before the
     /// control plane stores an "agent went silent" event (#212).
     /// `RAVN_AGENT_SILENT_SECS`, default 300. `0` turns it off; any other
@@ -111,7 +115,9 @@ pub struct PolicyConfig {
     /// `RAVN_REMEDIATION_AUTO_MAX_HOSTS` (other hosts under remediation, default
     /// 5), `RAVN_REMEDIATION_AUTO_MAX_PERCENT` (of the label group, default 25,
     /// 1..=100, `100` = off) and `RAVN_REMEDIATION_AUTO_GROUP_LABEL` (the label
-    /// key that forms groups, unset = the whole fleet).
+    /// key that forms groups, unset = the whole fleet), and
+    /// `RAVN_REMEDIATION_RECUR_MAX` (remediations of one fault on one host
+    /// that recurred since its last effective one, default 1, at least 1; #234).
     pub limits: crate::policy::BlastLimits,
 }
 
@@ -363,6 +369,14 @@ fn proposal_ttl_secs(raw: Option<String>) -> i64 {
         .clamp(60, 10 * 365 * 86_400)
 }
 
+/// `RAVN_REMEDIATION_SOAK_SECS`: unset or unparsable means the default; a minute
+/// to a day, so it cannot be switched off by accident.
+fn soak_secs(raw: Option<String>) -> i64 {
+    raw.and_then(|v| v.parse().ok())
+        .unwrap_or(crate::remediation::DEFAULT_SOAK_SECS)
+        .clamp(60, 86_400)
+}
+
 fn validate_auth(
     bind: SocketAddr,
     has_admin: bool,
@@ -420,6 +434,7 @@ impl Config {
             .unwrap_or(300)
             .max(1);
         let proposal_ttl_secs = proposal_ttl_secs(std::env::var("RAVN_PROPOSAL_TTL_SECS").ok());
+        let soak_secs = soak_secs(std::env::var("RAVN_REMEDIATION_SOAK_SECS").ok());
         let agent_silent_secs =
             agent_silent_secs(std::env::var("RAVN_AGENT_SILENT_SECS").ok().as_deref());
         let kb_dir = token("RAVN_KB_DIR");
@@ -455,6 +470,11 @@ impl Config {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(25)
                     .clamp(1, 100),
+                max_recurred: std::env::var("RAVN_REMEDIATION_RECUR_MAX")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1)
+                    .max(1),
                 group_label: token("RAVN_REMEDIATION_AUTO_GROUP_LABEL"),
             },
         };
@@ -501,6 +521,7 @@ impl Config {
             templates_dir,
             command_ttl_secs,
             proposal_ttl_secs,
+            soak_secs,
             agent_silent_secs,
             kb_dir,
             policy,
@@ -740,6 +761,16 @@ mod tests {
         assert_eq!(ttl(Some("5")), 60);
         assert_eq!(ttl(Some("-1")), 60);
         assert_eq!(ttl(Some("9223372036854775807")), 315_360_000);
+    }
+
+    #[test]
+    fn soak_secs_defaults_and_is_clamped() {
+        let soak = |raw: Option<&str>| soak_secs(raw.map(str::to_string));
+        assert_eq!(soak(None), 900);
+        assert_eq!(soak(Some("soon")), 900);
+        assert_eq!(soak(Some("1800")), 1800);
+        assert_eq!(soak(Some("5")), 60);
+        assert_eq!(soak(Some("999999")), 86_400);
     }
 
     #[test]

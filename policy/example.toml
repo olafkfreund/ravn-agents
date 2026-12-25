@@ -12,6 +12,9 @@
 #   - a per-(host, template) circuit breaker, kept in Postgres, holds `auto`
 #     for approval once RAVN_REMEDIATION_AUTO_MAX auto-executions fire within
 #     RAVN_REMEDIATION_AUTO_WINDOW_SECS (kills restart storms / flapping);
+#   - an ineffective fix holds `auto` for approval: once RAVN_REMEDIATION_RECUR_MAX
+#     remediations of one fault on one host have seen the fault return within
+#     RAVN_REMEDIATION_SOAK_SECS of succeeding, since the last one that held;
 #   - a fleet cap holds `auto` while RAVN_REMEDIATION_AUTO_MAX_HOSTS other hosts
 #     have a command outstanding, and a group cap while
 #     RAVN_REMEDIATION_AUTO_MAX_PERCENT of the target's group (agents sharing

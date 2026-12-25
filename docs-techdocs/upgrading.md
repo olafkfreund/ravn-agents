@@ -15,6 +15,32 @@ on Debian, Ubuntu, Fedora and RHEL hosts run read-only `apt-get -s` or cached
 restart. To keep the old quiet behaviour, set
 `updates.enable = false` or `RAVN_UPDATES=0`.
 
+## Outbound notifications ([#231](https://github.com/olafkfreund/ravn-agents/issues/231))
+
+Nothing changes unless you set `RAVN_NOTIFY_FILE`. Set, it names a TOML file
+of `[[sink]]` and `[[route]]` tables that sends notifications to webhook and
+ntfy sinks; see [`examples/notify.toml`](https://github.com/olafkfreund/ravn-agents/blob/main/examples/notify.toml).
+
+- Three kinds: `event` (every newly stored event; not a replay or a late
+  explanation), `proposal` (a remediation waiting for approval) and `auto` (a
+  remediation that was auto-executed). A route matches by `min_severity`,
+  `kinds` and a `host` glob; an absent field matches everything. Every
+  matching route counts, one copy per sink.
+- A webhook gets one JSON POST (`source`, `kind`, `severity`, `host`, `title`,
+  `event_id`, `proposal_id`, `occurred_at`); ntfy gets `<host>: <title>` with a
+  `Title` header and `Priority` 1-5 for `info`..`critical`. Host and title are
+  redacted before they leave.
+- Delivery is at most once: no retry and no outbox. A full queue (256) or a
+  sink that fails or takes over 10 s drops the notification; ingestion never
+  waits. `ravn_notifications_total{outcome="sent|failed|dropped"}` counts them.
+- Tokens come only from `token_file`, sent as `Authorization: Bearer`. With
+  systemd, `LoadCredential=notify-ops:/run/agenix/notify-ops` makes it
+  `/run/credentials/ravn-server.service/notify-ops`. A token needs an `https`
+  URL unless the host is `localhost` or a loopback address. URLs and tokens
+  are never logged.
+- A set but missing, unreadable or invalid file stops the start with a reason
+  that names the sink or route. Email (#239) and Slack (#240) are follow-ups.
+
 ## Event search and paging ([#236](https://github.com/olafkfreund/ravn-agents/issues/236))
 
 - `GET /api/events` takes optional filters: `host`, `severity` (one name or a

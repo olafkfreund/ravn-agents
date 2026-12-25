@@ -167,9 +167,19 @@ pub struct AppState {
 
     /// Health of the supervised tasks (#191).
     pub tasks: TaskHealth,
+    /// Outbound notifications (#231); `None` when `RAVN_NOTIFY_FILE` is unset.
+    pub notifier: Option<Arc<crate::notify::Notifier>>,
 }
 
 impl AppState {
+    /// Route and queue a notification (#231). Never waits. Built only when
+    /// notifications are on, so the redaction costs nothing otherwise.
+    pub fn notify(&self, n: impl FnOnce() -> crate::notify::Notification) {
+        if let Some(notifier) = &self.notifier {
+            notifier.notify(n(), &self.metrics);
+        }
+    }
+
     /// Put the stored controls in force (ignored when stale) and show them.
     pub fn apply_control(&self, snapshot: ControlSnapshot) {
         self.policy.apply_if_newer(snapshot);

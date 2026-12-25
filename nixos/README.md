@@ -30,10 +30,6 @@ The bootstrap token is delivered via systemd credentials, never the Nix store.
 }
 ```
 
-> The control-plane module (`services.ravn.controlPlane`, #36) and the
-> `llama-server` inference unit (#15) land in later issues. This module wires
-> the agent and sizes the inference slice; it does not yet start llama-server.
-
 ## `services.ravn.controlPlane` (#36)
 
 Declarative control plane. By default it provisions a local PostgreSQL (`ravn`
@@ -134,12 +130,14 @@ services.ravn.agent.inference.digest = {
 
 ## Agent enrollment (#19)
 
-Agents authenticate to the control plane with a per-agent **mTLS client
-certificate**, obtained at enrollment by exchanging a shared bootstrap token.
-The control plane runs an internal CA and signs each agent's CSR, binding the
-certificate's identity to the agent's `agent_id` (the CSR's claimed subject is
-ignored, so an agent can't mint a cert for another identity). Re-enrollment is
-idempotent — an agent that already holds credentials reuses them.
+An agent enrols by exchanging a shared bootstrap token for a per-agent **API
+token**. Over `http://` or `https://` it sends that token as a bearer token; over
+`nats://` or `ws://` it has no per-agent credential. The control plane also runs
+an internal CA and signs each agent's CSR, binding the certificate's identity to
+the agent's `agent_id` (the CSR's claimed subject is ignored, so an agent can't
+mint a cert for another identity). Nothing presents or checks that certificate
+yet, so there is no mTLS (see Known gaps in [`SECURITY.md`](../SECURITY.md)).
+Re-enrollment is idempotent — an agent that already holds credentials reuses them.
 
 Control plane — enable the `/enroll` endpoint:
 
@@ -165,16 +163,16 @@ services.ravn.agent = {
 
 The CA key and bootstrap token are passed via systemd credentials and read at
 runtime — never copied into the world-readable Nix store. Issued credentials
-land in the agent's `StateDirectory` (`agent.key` `0600`, `agent.crt`,
-`ca.crt`). Generate a CA with, e.g.:
+land in the agent's `StateDirectory` (`agent.key` and `agent-token` `0600`,
+`agent.crt`, `ca.crt`). Generate a CA with, e.g.:
 
 ```sh
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out ca.key
 openssl req -x509 -new -key ca.key -days 3650 -subj '/CN=Ravn CA' -out ca.crt
 ```
 
-> The transport's mTLS *handshake* enforcement (NATS/HTTP client-cert auth) is
-> tracked in #26; #19 establishes and persists the credential.
+> There is no mTLS: no transport asks for or checks the certificate. Not
+> implemented; no issue yet. #19 issues and stores the certificate.
 
 ## Trying it out
 
@@ -190,6 +188,9 @@ nix build .#nixosConfigurations.demo-agent.config.system.build.toplevel
 A "group of servers" is just more nodes consuming the same module. The
 idiomatic test vehicle is a multi-node NixOS VM test
 (`pkgs.testers.runNixOSTest`) with one control-plane node and N agent nodes —
-real systemd/journald/D-Bus, runs under `nix flake check`. That harness arrives
-with the end-to-end smoke test (#41) once the M0 transport (#22) and control
-plane ingestion (#24) exist; until then there is no end-to-end thread to assert.
+real systemd/journald/D-Bus. That multi-node test does not exist yet (no issue
+yet). Two single-machine VM tests do: `nixos/tests/remediation.nix`
+(`nix build .#remediation-e2e`: fail a unit, propose, approve, heal) and
+`nixos/tests/airgapped.nix` (`nix build .#airgapped-e2e`: the same loop with
+outbound networking blocked). They run in the `VM e2e` CI workflow, not under
+`nix flake check`.

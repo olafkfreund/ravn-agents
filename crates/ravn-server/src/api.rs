@@ -8,13 +8,13 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
-use axum::http::header::AUTHORIZATION;
-use axum::http::StatusCode;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{routing::get, Extension, Json, Router};
 use serde::{Deserialize, Serialize};
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
@@ -1014,8 +1014,17 @@ fn system_router() -> Router {
         .route("/openapi.json", get(openapi_json))
 }
 
+/// Never a wildcard and never credentials: the portal sends a bearer header, not cookies.
+fn cors_layer(origins: Vec<HeaderValue>) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        .allow_headers([AUTHORIZATION, CONTENT_TYPE])
+}
+
 /// Build the full application router for the given state.
 pub fn router(state: AppState) -> Router {
+    let cors_origins = state.cors_origins.clone();
     let stateful = Router::new()
         .route("/ready", get(ready))
         .route("/api/events", get(list_events))
@@ -1055,13 +1064,12 @@ pub fn router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), auth_mw))
         .with_state(state);
 
-    system_router()
-        .merge(stateful)
-        // Permissive CORS for the M0 dev portal (tighten before production).
-        .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http().make_span_with(|req: &Request| {
-            tracing::debug_span!("request", method = %req.method(), path = req.uri().path())
-        }))
+    let app = system_router().merge(stateful);
+    // No CORS headers unless origins are listed: the portal is same-origin (#210).
+    let app = if cors_origins.is_empty() { app } else { app.layer(cors_layer(cors_origins)) };
+    app.layer(TraceLayer::new_for_http().make_span_with(|req: &Request| {
+        tracing::debug_span!("request", method = %req.method(), path = req.uri().path())
+    }))
 }
 
 const REDACTED_SECRET: &str = "__redacted__";
@@ -1325,6 +1333,7 @@ mod tests {
             events_tx: tokio::sync::broadcast::channel(1).0,
             admin_token: Some("test-admin".into()),
             viewer_token: Some("test-viewer".into()),
+            cors_origins: Vec::new(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
             ca: None, enroll_token: None, ingest_auth: None, ingest_token_review: None,
             ingest_allow: Default::default(),
@@ -1361,6 +1370,57 @@ mod tests {
             .body(Body::from(body.to_string()))
             .unwrap();
         app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    /// Headers of a GET and of a preflight for `PUT /api/control`, both sent from `origin`.
+    async fn cors_probe(app: &Router, origin: &str) -> [axum::http::HeaderMap; 2] {
+        let get = Request::get("/api/me").header("origin", origin)
+            .header(AUTHORIZATION, "Bearer test-admin").body(Body::empty()).unwrap();
+        let preflight = Request::builder().method("OPTIONS").uri("/api/control")
+            .header("origin", origin)
+            .header("access-control-request-method", "PUT")
+            .header("access-control-request-headers", "authorization,content-type")
+            .body(Body::empty()).unwrap();
+        [app.clone().oneshot(get).await.unwrap().headers().clone(),
+         app.clone().oneshot(preflight).await.unwrap().headers().clone()]
+    }
+
+    #[tokio::test]
+    async fn cors_is_off_by_default() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+        let app = router(test_state(pool).await);
+        for headers in cors_probe(&app, "https://evil.example").await {
+            assert!(!headers.keys().any(|name| name.as_str().starts_with("access-control-")), "{headers:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_allows_only_listed_origins() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+        let mut state = test_state(pool).await;
+        state.cors_origins = vec![HeaderValue::from_static("https://portal.example")];
+        let app = router(state);
+        let allowed = |headers: &axum::http::HeaderMap, name: &str| {
+            headers.get(name).map(|value| value.to_str().unwrap().to_string())
+        };
+        let [get, preflight] = cors_probe(&app, "https://portal.example").await;
+        assert_eq!(allowed(&get, "access-control-allow-origin").as_deref(), Some("https://portal.example"));
+        assert_eq!(allowed(&preflight, "access-control-allow-origin").as_deref(), Some("https://portal.example"));
+        assert_eq!(allowed(&preflight, "access-control-allow-methods").as_deref(), Some("GET,POST,PUT,DELETE"));
+        assert_eq!(allowed(&preflight, "access-control-allow-headers").as_deref(), Some("authorization,content-type"));
+        // Exact match only: a longer host, another port or another scheme is another origin.
+        let mut refused = Vec::new();
+        for origin in ["https://evil.example", "https://portal.example.evil.example",
+            "https://portal.example:8443", "http://portal.example"] {
+            refused.extend(cors_probe(&app, origin).await);
+        }
+        for headers in &refused {
+            assert_eq!(allowed(headers, "access-control-allow-origin"), None, "{headers:?}");
+        }
+        for headers in [get, preflight].iter().chain(&refused) {
+            assert_eq!(allowed(headers, "access-control-allow-credentials"), None, "{headers:?}");
+            assert_ne!(allowed(headers, "access-control-allow-origin").as_deref(), Some("*"), "{headers:?}");
+        }
     }
 
     #[tokio::test]

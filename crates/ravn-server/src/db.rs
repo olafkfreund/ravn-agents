@@ -548,6 +548,18 @@ pub async fn list_agents(pool: &PgPool) -> anyhow::Result<Vec<Agent>> {
         .collect())
 }
 
+/// One agent's labels (empty for an unknown or unlabelled agent).
+pub async fn agent_labels(pool: &PgPool, id: Uuid) -> anyhow::Result<BTreeMap<String, String>> {
+    let labels = sqlx::query_as::<_, LabelRow>(
+        "SELECT agent_id, key, value FROM agent_labels WHERE agent_id = $1",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .context("fetching labels")?;
+    Ok(labels.into_iter().map(|l| (l.key, l.value)).collect())
+}
+
 /// A single agent, or `None` if unknown.
 pub async fn get_agent(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<Agent>> {
     let Some(r) = sqlx::query_as::<_, AgentRow>(&format!(
@@ -561,17 +573,9 @@ pub async fn get_agent(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<Agent>>
         return Ok(None);
     };
 
-    let labels = sqlx::query_as::<_, LabelRow>(
-        "SELECT agent_id, key, value FROM agent_labels WHERE agent_id = $1",
-    )
-    .bind(id)
-    .fetch_all(pool)
-    .await
-    .context("fetching labels")?;
-
     Ok(Some(Agent {
         status: agent_status(r.last_seen, Utc::now()).to_string(),
-        labels: labels.into_iter().map(|l| (l.key, l.value)).collect(),
+        labels: agent_labels(pool, id).await?,
         agent_id: r.agent_id,
         host: r.host,
         first_seen: r.first_seen,

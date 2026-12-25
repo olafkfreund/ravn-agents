@@ -1,0 +1,833 @@
+//! Outbound notifications (#231): webhook and ntfy sinks with routing rules.
+//!
+//! `RAVN_NOTIFY_FILE` names a TOML file of `[[sink]]` and `[[route]]` tables
+//! (see `examples/notify.toml`). Three kinds are sent: every newly stored
+//! event (`event`), an approval-gated remediation (`proposal`) and an
+//! auto-executed one (`auto`). Routing runs in the caller without I/O and
+//! queues at most one copy per sink on a bounded channel; one supervised
+//! worker delivers serially, at most once. A full queue drops and counts.
+//!
+//! Only redacted text leaves: the host and title pass through
+//! `ravn_core::redact`. Never logged: a sink's URL (a webhook URL or ntfy
+//! topic can be the secret), its token, or a request body. That is why
+//! `Sink` has no `Debug`, transport errors go through
+//! `reqwest::Error::without_url`, and TOML errors print only the parser's
+//! message (its `Display` quotes the source line).
+
+use std::{net::IpAddr, path::Path, sync::Arc, time::Duration};
+
+use anyhow::{anyhow, bail, Context};
+use chrono::{DateTime, Utc};
+use ravn_core::{Event, Severity};
+use serde::Deserialize;
+use tokio::sync::{mpsc, Mutex};
+use uuid::Uuid;
+
+use crate::{metrics::Metrics, policy::glob_match, remediation::severity_str};
+
+/// Queue capacity between the callers and the delivery worker.
+pub const QUEUE: usize = 256;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotifyFile {
+    #[serde(default, rename = "sink")]
+    sinks: Vec<SinkSpec>,
+    #[serde(default, rename = "route")]
+    routes: Vec<RouteSpec>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SinkSpec {
+    name: String,
+    kind: SinkKind,
+    url: String,
+    token_file: Option<std::path::PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouteSpec {
+    sink: String,
+    min_severity: Option<Severity>,
+    kinds: Option<Vec<Kind>>,
+    host: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SinkKind {
+    Webhook,
+    Ntfy,
+}
+
+/// What a notification is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Event,
+    Proposal,
+    Auto,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Event => "event",
+            Kind::Proposal => "proposal",
+            Kind::Auto => "auto",
+        }
+    }
+}
+
+/// A delivery target. No `Debug` or `Display`: the URL and token must never
+/// reach a log line.
+struct Sink {
+    name: String,
+    kind: SinkKind,
+    url: reqwest::Url,
+    token: Option<String>,
+}
+
+/// One routing rule; an absent field matches everything.
+struct Route {
+    sink: usize,
+    min_severity: Option<Severity>,
+    kinds: Vec<Kind>,
+    host: Option<String>,
+}
+
+impl Route {
+    fn matches(&self, n: &Notification) -> bool {
+        self.min_severity.is_none_or(|m| n.severity >= m)
+            && (self.kinds.is_empty() || self.kinds.contains(&n.kind))
+            && self.host.as_deref().is_none_or(|h| glob_match(h, &n.host))
+    }
+}
+
+/// The loaded, checked notification file.
+pub struct NotifyConfig {
+    sinks: Vec<Sink>,
+    routes: Vec<Route>,
+}
+
+/// Load and check the notification file. Any problem is an error that names
+/// the sink or route, never its URL or token.
+pub fn load_file(path: &Path) -> anyhow::Result<NotifyConfig> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading notification file {}", path.display()))?;
+    let file: NotifyFile = toml::from_str(&text).map_err(|e| {
+        let line = e
+            .span()
+            .and_then(|s| text.get(..s.start))
+            .map_or(0, |before| before.matches('\n').count() + 1);
+        // Never `e.to_string()`: it quotes the source line, which can hold a URL.
+        // serde's message quotes a bad value too, so hide it when it holds one.
+        let message = match e.message() {
+            m if m.contains("://") => "invalid value (not shown: it holds a URL)",
+            m => m,
+        };
+        anyhow!("parsing {} line {line}: {message}", path.display())
+    })?;
+
+    let mut sinks: Vec<Sink> = Vec::new();
+    for s in file.sinks {
+        let name = s.name;
+        if sinks.iter().any(|k| k.name == name) {
+            bail!("sink {name:?}: duplicate name");
+        }
+        let url = reqwest::Url::parse(&s.url)
+            .map_err(|_| anyhow!("sink {name:?}: url is not a valid URL"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            bail!("sink {name:?}: url scheme must be http or https");
+        }
+        let token = match s.token_file {
+            None => None,
+            Some(file) => {
+                let raw = std::fs::read_to_string(&file)
+                    .map_err(|e| anyhow!("sink {name:?}: reading token_file: {e}"))?;
+                let token = raw.trim().to_string();
+                if token.is_empty() {
+                    bail!("sink {name:?}: token_file is empty");
+                }
+                if reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).is_err() {
+                    bail!("sink {name:?}: the token is not a valid HTTP header value");
+                }
+                if url.scheme() == "http" && !is_loopback(&url) {
+                    bail!("sink {name:?}: a token needs an https url unless the host is loopback");
+                }
+                Some(token)
+            }
+        };
+        sinks.push(Sink {
+            name,
+            kind: s.kind,
+            url,
+            token,
+        });
+    }
+
+    let mut routes = Vec::new();
+    for (i, r) in file.routes.into_iter().enumerate() {
+        let i = i + 1;
+        let sink = sinks
+            .iter()
+            .position(|s| s.name == r.sink)
+            // Not quoted: a URL pasted into `sink` would land in the log.
+            .ok_or_else(|| anyhow!("route {i}: sink is not the name of a [[sink]]"))?;
+        if r.kinds.as_ref().is_some_and(Vec::is_empty) {
+            bail!("route {i}: kinds is empty (leave it out to match every kind)");
+        }
+        routes.push(Route {
+            sink,
+            min_severity: r.min_severity,
+            kinds: r.kinds.unwrap_or_default(),
+            host: r.host,
+        });
+    }
+
+    if routes.is_empty() {
+        tracing::warn!("notification file has no [[route]]; nothing will be sent");
+    }
+    let names: Vec<&str> = sinks.iter().map(|s| s.name.as_str()).collect();
+    tracing::info!(sinks = ?names, routes = routes.len(), "loaded notification routing");
+    Ok(NotifyConfig { sinks, routes })
+}
+
+fn is_loopback(url: &reqwest::Url) -> bool {
+    match url.host_str() {
+        Some("localhost") => true,
+        Some(h) => h
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
+}
+
+/// One outbound message; host and title are already redacted.
+#[derive(Clone, Debug)]
+pub struct Notification {
+    pub(crate) kind: Kind,
+    severity: Severity,
+    host: String,
+    pub(crate) title: String,
+    event_id: Uuid,
+    proposal_id: Option<Uuid>,
+    occurred_at: DateTime<Utc>,
+}
+
+impl Notification {
+    /// A newly stored event.
+    pub fn event(e: &Event) -> Self {
+        Self::new(Kind::Event, e, None, &e.title)
+    }
+
+    /// A remediation proposal: `Kind::Proposal` waits for approval,
+    /// `Kind::Auto` was auto-executed.
+    pub fn remediation(kind: Kind, e: &Event, proposal_id: Uuid, template: &str) -> Self {
+        let what = match kind {
+            Kind::Auto => "auto-executed",
+            _ => "approval needed",
+        };
+        let title = format!("{what}: {template} on {}: {}", e.host, e.title);
+        Self::new(kind, e, Some(proposal_id), &title)
+    }
+
+    fn new(kind: Kind, e: &Event, proposal_id: Option<Uuid>, title: &str) -> Self {
+        Self {
+            kind,
+            severity: e.severity,
+            host: ravn_core::redact(&e.host),
+            title: ravn_core::redact(title),
+            event_id: e.id,
+            proposal_id,
+            occurred_at: e.occurred_at,
+        }
+    }
+}
+
+/// The caller side: routes and the queue's sender.
+pub struct Notifier {
+    routes: Vec<Route>,
+    tx: mpsc::Sender<(usize, Notification)>,
+}
+
+/// The worker side: sinks, the queue's receiver and the HTTP client.
+pub struct Delivery {
+    sinks: Vec<Sink>,
+    pub(crate) rx: mpsc::Receiver<(usize, Notification)>,
+    http: reqwest::Client,
+}
+
+pub fn channel(config: NotifyConfig) -> (Notifier, Delivery) {
+    let (tx, rx) = mpsc::channel(QUEUE);
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("building HTTP client");
+    (
+        Notifier {
+            routes: config.routes,
+            tx,
+        },
+        Delivery {
+            sinks: config.sinks,
+            rx,
+            http,
+        },
+    )
+}
+
+impl Notifier {
+    /// Queue one copy per matching sink. Never waits: this runs on the
+    /// ingest and remediation paths.
+    pub fn notify(&self, n: Notification, metrics: &Metrics) {
+        let mut queued: Vec<usize> = Vec::new();
+        for route in self.routes.iter().filter(|r| r.matches(&n)) {
+            if queued.contains(&route.sink) {
+                continue;
+            }
+            queued.push(route.sink);
+            if self.tx.try_send((route.sink, n.clone())).is_err() {
+                metrics.notifications.with_label_values(&["dropped"]).inc();
+                tracing::debug!(kind = n.kind.as_str(), "notification queue full; dropped");
+            }
+        }
+    }
+}
+
+async fn deliver(http: &reqwest::Client, sink: &Sink, n: &Notification) -> Result<(), String> {
+    let req = http.post(sink.url.clone());
+    let req = match sink.kind {
+        SinkKind::Webhook => req.json(&serde_json::json!({
+            "source": "ravn",
+            "kind": n.kind.as_str(),
+            "severity": severity_str(n.severity),
+            "host": n.host,
+            "title": n.title,
+            "event_id": n.event_id,
+            "proposal_id": n.proposal_id,
+            "occurred_at": n.occurred_at,
+        })),
+        // Header values must be ASCII without newlines, so the host goes in the body.
+        SinkKind::Ntfy => req
+            .header(
+                "Title",
+                format!("Ravn {} {}", n.kind.as_str(), severity_str(n.severity)),
+            )
+            .header("Priority", (n.severity as u8 + 1).to_string())
+            .header("Tags", format!("ravn,{}", n.kind.as_str()))
+            .body(format!("{}: {}", n.host, n.title)),
+    };
+    let req = match &sink.token {
+        Some(token) => req.bearer_auth(token),
+        None => req,
+    };
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => Ok(()),
+        Ok(resp) => Err(format!("HTTP {}", resp.status())),
+        // Fixed words: the error's source chain can name the host.
+        Err(e) if e.is_timeout() => Err("timed out".into()),
+        Err(e) if e.is_connect() => Err("could not connect".into()),
+        Err(e) => Err(e.without_url().to_string()),
+    }
+}
+
+/// The delivery worker, run under `state::supervise`. A restarted worker
+/// waits for the lock the stopped one released.
+pub async fn run(delivery: Arc<Mutex<Delivery>>, metrics: Arc<Metrics>) {
+    let mut d = delivery.lock().await;
+    let Delivery { sinks, rx, http } = &mut *d;
+    // shortcut: serial delivery, one slow sink delays the rest by up to 10 s; per-sink workers when the dropped count shows it
+    while let Some((i, n)) = rx.recv().await {
+        let sink = &sinks[i];
+        match deliver(http, sink, &n).await {
+            Ok(()) => metrics.notifications.with_label_values(&["sent"]).inc(),
+            Err(error) => {
+                metrics.notifications.with_label_values(&["failed"]).inc();
+                tracing::warn!(sink = %sink.name, kind = ?sink.kind, %error, "notification not delivered");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, Method, StatusCode};
+
+    /// A token built at run time: no literal in the source looks like a secret.
+    fn token() -> String {
+        format!("ravn231-{}", "Tk9".repeat(4))
+    }
+
+    /// Write `toml` (with `{dir}` replaced by the scratch directory) and load it.
+    fn load(toml: &str) -> (anyhow::Result<NotifyConfig>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.toml");
+        std::fs::write(
+            &path,
+            toml.replace("{dir}", &dir.path().display().to_string()),
+        )
+        .unwrap();
+        (load_file(&path), dir)
+    }
+
+    /// The load error's text; also asserts it leaks neither URL nor token (O5).
+    fn load_err(toml: &str) -> String {
+        let (res, _dir) = load(toml);
+        let Err(e) = res else {
+            panic!("expected a load error")
+        };
+        let text = format!("{e:#}");
+        assert!(!text.contains("secret-path-231"), "URL leaked: {text}");
+        assert!(!text.contains(&token()), "token leaked: {text}");
+        text
+    }
+
+    fn with_token(url: &str) -> String {
+        format!(
+            "[[sink]]\nname = \"a\"\nkind = \"webhook\"\nurl = \"{url}\"\ntoken_file = \"{{dir}}/token\"\n"
+        )
+    }
+
+    fn load_with_token(url: &str, tok: &str) -> anyhow::Result<NotifyConfig> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("token"), tok).unwrap();
+        let path = dir.path().join("notify.toml");
+        std::fs::write(
+            &path,
+            with_token(url).replace("{dir}", &dir.path().display().to_string()),
+        )
+        .unwrap();
+        load_file(&path)
+    }
+
+    fn event(severity: Severity, host: &str) -> Event {
+        let mut e = crate::ingest::tests::message(Uuid::now_v7(), host).event;
+        e.severity = severity;
+        e
+    }
+
+    fn route(min: Option<Severity>, kinds: Vec<Kind>, host: Option<&str>) -> Route {
+        Route {
+            sink: 0,
+            min_severity: min,
+            kinds,
+            host: host.map(str::to_string),
+        }
+    }
+
+    fn sink(url: &str, kind: SinkKind, token: Option<String>) -> Sink {
+        Sink {
+            name: "s".into(),
+            kind,
+            url: reqwest::Url::parse(url).unwrap(),
+            token,
+        }
+    }
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::new()
+    }
+
+    /// An HTTP listener on 127.0.0.1 that records each request and answers `status`.
+    async fn capture(
+        status: StatusCode,
+    ) -> (String, mpsc::UnboundedReceiver<(Method, HeaderMap, String)>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let app = axum::Router::new().fallback(
+            move |method: Method, headers: HeaderMap, body: String| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send((method, headers, body));
+                    status
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/hook"), rx)
+    }
+
+    // ── load_ ──────────────────────────────────────────────────────────────
+
+    #[test]
+    fn load_example_file() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/notify.toml");
+        let config = load_file(&path).expect("example loads as is");
+        assert_eq!(config.sinks.len(), 2);
+        assert!(!config.routes.is_empty());
+    }
+
+    #[test]
+    fn load_missing_file_is_an_error() {
+        assert!(load_file(Path::new("/nonexistent/ravn231/notify.toml")).is_err());
+    }
+
+    #[test]
+    fn load_unknown_field_is_an_error() {
+        let text = load_err(
+            "[[sink]]\nname = \"a\"\nkind = \"ntfy\"\nurl = \"https://h/secret-path-231\"\n\
+             [[route]]\nsink = \"a\"\nmin_severty = \"error\"\n",
+        );
+        assert!(text.contains("min_severty"), "{text}");
+    }
+
+    #[test]
+    fn load_unknown_sink_is_an_error() {
+        let text = load_err(
+            "[[sink]]\nname = \"a\"\nkind = \"ntfy\"\nurl = \"https://h/secret-path-231\"\n\
+             [[route]]\nsink = \"b\"\n",
+        );
+        assert!(
+            text.contains("route 1") && text.contains("[[sink]]"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn load_duplicate_sink_is_an_error() {
+        let one = "[[sink]]\nname = \"a\"\nkind = \"ntfy\"\nurl = \"https://h/secret-path-231\"\n";
+        let text = load_err(&format!("{one}{one}"));
+        assert!(
+            text.contains("sink \"a\"") && text.contains("duplicate"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn load_bad_scheme_is_an_error() {
+        let text = load_err(
+            "[[sink]]\nname = \"a\"\nkind = \"webhook\"\nurl = \"ftp://h/secret-path-231\"\n",
+        );
+        assert!(
+            text.contains("sink \"a\"") && text.contains("scheme"),
+            "{text}"
+        );
+        load_err(
+            "[[sink]]\nname = \"a\"\nkind = \"webhook\"\nurl = \"not a url secret-path-231\"\n",
+        );
+    }
+
+    #[test]
+    fn load_token_on_http_is_refused() {
+        let Err(e) = load_with_token("http://relay.example/secret-path-231", &token()) else {
+            panic!("token over plain http to a remote host must be refused")
+        };
+        let text = format!("{e:#}");
+        assert!(
+            text.contains("https") && !text.contains("secret-path-231"),
+            "{text}"
+        );
+        assert!(!text.contains(&token()), "{text}");
+        for ok in [
+            "http://127.0.0.1:8080/x",
+            "http://[::1]:8080/x",
+            "http://localhost/x",
+            "https://relay.example/x",
+        ] {
+            let config = load_with_token(ok, &format!("{}\n", token())).expect(ok);
+            assert_eq!(
+                config.sinks[0].token.as_deref(),
+                Some(token().as_str()),
+                "{ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_empty_token_file_is_an_error() {
+        let Err(e) = load_with_token("https://h/secret-path-231", " \n") else {
+            panic!("empty token file must be refused")
+        };
+        assert!(format!("{e:#}").contains("empty"));
+    }
+
+    #[test]
+    fn load_bad_token_value_is_an_error() {
+        let bad = format!("{}\u{7}{}", token(), token());
+        let Err(e) = load_with_token("https://h/secret-path-231", &bad) else {
+            panic!("a token with a control character must be refused")
+        };
+        let text = format!("{e:#}");
+        assert!(
+            text.contains("header") && !text.contains(&token()),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn load_empty_kinds_is_an_error() {
+        let text = load_err(
+            "[[sink]]\nname = \"a\"\nkind = \"ntfy\"\nurl = \"https://h/secret-path-231\"\n\
+             [[route]]\nsink = \"a\"\nkinds = []\n",
+        );
+        assert!(text.contains("route 1") && text.contains("kinds"), "{text}");
+    }
+
+    #[test]
+    fn load_malformed_url_line_hides_source() {
+        let text = load_err(
+            "[[sink]]\nname = \"a\"\nkind = \"webhook\"\nurl = \"https://h/secret-path-231\n",
+        );
+        assert!(text.contains("line 4"), "{text}");
+        load_err(
+            "[[sink]]\nname = \"a\"\nkind = \"webhook\"\nurl = [\"https://h/secret-path-231\"]\n",
+        );
+    }
+
+    #[test]
+    fn load_url_in_wrong_field_is_hidden() {
+        let sink = "[[sink]]\nname = \"a\"\nkind = \"ntfy\"\nurl = \"https://h/x\"\n";
+        load_err(&format!(
+            "{sink}[[route]]\nsink = \"https://h/secret-path-231\"\n"
+        ));
+        load_err(&format!(
+            "{sink}[[route]]\nsink = \"a\"\nkinds = \"https://h/secret-path-231\"\n"
+        ));
+        let text = load_err(
+            "[[sink]]\nname = \"a\"\nkind = \"https://h/secret-path-231\"\nurl = \"https://h/x\"\n",
+        );
+        assert!(text.contains("line 3"), "{text}");
+    }
+
+    // ── route_ ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn route_min_severity() {
+        let r = route(Some(Severity::Error), vec![], None);
+        assert!(r.matches(&Notification::event(&event(Severity::Error, "web-01"))));
+        assert!(r.matches(&Notification::event(&event(Severity::Critical, "web-01"))));
+        assert!(!r.matches(&Notification::event(&event(Severity::Warning, "web-01"))));
+    }
+
+    #[test]
+    fn route_kinds() {
+        let e = event(Severity::Info, "web-01");
+        let r = route(None, vec![Kind::Proposal, Kind::Auto], None);
+        assert!(!r.matches(&Notification::event(&e)));
+        assert!(r.matches(&Notification::remediation(
+            Kind::Proposal,
+            &e,
+            Uuid::now_v7(),
+            "t"
+        )));
+        assert!(r.matches(&Notification::remediation(
+            Kind::Auto,
+            &e,
+            Uuid::now_v7(),
+            "t"
+        )));
+    }
+
+    #[test]
+    fn route_host_glob() {
+        let r = route(None, vec![], Some("web-*"));
+        assert!(r.matches(&Notification::event(&event(Severity::Info, "web-01"))));
+        assert!(!r.matches(&Notification::event(&event(Severity::Info, "db-01"))));
+    }
+
+    fn notifier(routes: Vec<Route>, sinks: usize) -> (Notifier, Delivery) {
+        let sinks = (0..sinks)
+            .map(|_| sink("https://h/x", SinkKind::Webhook, None))
+            .collect();
+        channel(NotifyConfig { sinks, routes })
+    }
+
+    #[test]
+    fn route_unmatched_sends_nothing() {
+        let (n, mut d) = notifier(vec![route(Some(Severity::Critical), vec![], None)], 1);
+        n.notify(
+            Notification::event(&event(Severity::Error, "web-01")),
+            &Metrics::new(),
+        );
+        assert!(d.rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn route_one_copy_per_sink() {
+        let mut second = route(None, vec![Kind::Event], None);
+        second.sink = 1;
+        let routes = vec![
+            route(None, vec![], None),
+            route(Some(Severity::Error), vec![], Some("web-*")),
+            second,
+        ];
+        let (n, mut d) = notifier(routes, 2);
+        n.notify(
+            Notification::event(&event(Severity::Error, "web-01")),
+            &Metrics::new(),
+        );
+        let mut got = vec![d.rx.try_recv().unwrap().0, d.rx.try_recv().unwrap().0];
+        got.sort();
+        assert_eq!(got, vec![0, 1]);
+        assert!(d.rx.try_recv().is_err());
+    }
+
+    // ── queue ──────────────────────────────────────────────────────────────
+
+    #[test]
+    fn queue_full_drops() {
+        let (n, _d) = notifier(vec![route(None, vec![], None)], 1);
+        let metrics = Metrics::new();
+        let e = event(Severity::Error, "web-01");
+        let started = std::time::Instant::now();
+        for _ in 0..=QUEUE {
+            n.notify(Notification::event(&e), &metrics);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "notify must not wait"
+        );
+        let dropped = metrics.notifications.with_label_values(&["dropped"]).get();
+        assert_eq!(dropped, 1);
+    }
+
+    // ── secret_ ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn secret_title_is_redacted() {
+        let mut e = event(Severity::Error, "web-01 password=Fixture-Pw-231");
+        e.title = "nginx failed password=Fixture-Pw-231".into();
+        for n in [
+            Notification::event(&e),
+            Notification::remediation(Kind::Proposal, &e, Uuid::now_v7(), "restart"),
+        ] {
+            assert!(!n.title.contains("Fixture-Pw-231"), "{}", n.title);
+            assert!(!n.host.contains("Fixture-Pw-231"), "{}", n.host);
+            assert!(n.title.contains("[REDACTED]"), "{}", n.title);
+        }
+    }
+
+    #[tokio::test]
+    async fn secret_error_has_no_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let url = format!("http://127.0.0.1:{port}/secret-path-231");
+        let s = sink(&url, SinkKind::Webhook, Some(token()));
+        let n = Notification::event(&event(Severity::Error, "web-01"));
+        let err = deliver(&client(), &s, &n).await.unwrap_err();
+        assert_eq!(err, "could not connect");
+        assert!(!err.contains(&port.to_string()), "{err}");
+        assert!(!err.contains("secret-path-231"), "{err}");
+        assert!(!err.contains(&token()), "{err}");
+    }
+
+    #[tokio::test]
+    async fn secret_redirect_is_not_followed() {
+        let (target, mut target_rx) = capture(StatusCode::OK).await;
+        let app = axum::Router::new().fallback(move || {
+            let target = target.clone();
+            async move { (StatusCode::TEMPORARY_REDIRECT, [("location", target)]) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        // The client `channel` builds, not a default one.
+        let (_, d) = channel(NotifyConfig {
+            sinks: vec![],
+            routes: vec![],
+        });
+        let s = sink(
+            &format!("http://{addr}/x"),
+            SinkKind::Webhook,
+            Some(token()),
+        );
+        let n = Notification::event(&event(Severity::Error, "web-01"));
+        let err = deliver(&d.http, &s, &n).await.unwrap_err();
+        assert!(err.contains("307"), "{err}");
+        assert!(target_rx.try_recv().is_err(), "the redirect was followed");
+    }
+
+    #[tokio::test]
+    async fn timeout_is_named() {
+        // Bound but never accepted: the connect completes, the request hangs.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", listener.local_addr().unwrap());
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let s = sink(&url, SinkKind::Webhook, None);
+        let n = Notification::event(&event(Severity::Error, "web-01"));
+        assert_eq!(deliver(&http, &s, &n).await.unwrap_err(), "timed out");
+    }
+
+    // ── webhook_ / ntfy_ ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn webhook_posts_json_with_bearer() {
+        let (url, mut rx) = capture(StatusCode::OK).await;
+        let config = NotifyConfig {
+            sinks: vec![sink(&url, SinkKind::Webhook, Some(token()))],
+            routes: vec![route(None, vec![], None)],
+        };
+        let (notifier, delivery) = channel(config);
+        let metrics = Arc::new(Metrics::new());
+        tokio::spawn(run(Arc::new(Mutex::new(delivery)), metrics.clone()));
+        let e = event(Severity::Error, "web-01");
+        notifier.notify(Notification::event(&e), &metrics);
+
+        let (method, headers, body) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(method, Method::POST);
+        assert_eq!(
+            headers["authorization"].to_str().unwrap(),
+            format!("Bearer {}", token())
+        );
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["source"], "ravn");
+        assert_eq!(v["kind"], "event");
+        assert_eq!(v["severity"], "error");
+        assert_eq!(v["host"], "web-01");
+        assert_eq!(v["title"], "nginx.service failed");
+        assert_eq!(v["event_id"], e.id.to_string());
+        assert!(v["proposal_id"].is_null());
+        assert!(v["occurred_at"].is_string());
+
+        for _ in 0..50 {
+            if metrics.notifications.with_label_values(&["sent"]).get() == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("sent was not counted");
+    }
+
+    #[tokio::test]
+    async fn webhook_non_2xx_is_failed() {
+        let (url, _rx) = capture(StatusCode::INTERNAL_SERVER_ERROR).await;
+        let s = sink(&url, SinkKind::Webhook, None);
+        let n = Notification::event(&event(Severity::Error, "web-01"));
+        let err = deliver(&client(), &s, &n).await.unwrap_err();
+        assert!(err.contains("500"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ntfy_posts_title_and_priority() {
+        let (url, mut rx) = capture(StatusCode::OK).await;
+        let s = sink(&url, SinkKind::Ntfy, None);
+        let e = event(Severity::Critical, "web-01");
+        let n = Notification::remediation(Kind::Proposal, &e, Uuid::now_v7(), "restart-unit");
+        deliver(&client(), &s, &n).await.unwrap();
+        let (method, headers, body) = rx.recv().await.unwrap();
+        assert_eq!(method, Method::POST);
+        assert_eq!(headers["title"], "Ravn proposal critical");
+        assert_eq!(headers["priority"], "5");
+        assert_eq!(headers["tags"], "ravn,proposal");
+        assert!(headers.get("authorization").is_none());
+        assert_eq!(
+            body,
+            "web-01: approval needed: restart-unit on web-01: nginx.service failed"
+        );
+    }
+}

@@ -6,6 +6,27 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Secrets are redacted before inference; two Settings cards removed ([#213](https://github.com/olafkfreund/ravn-agents/issues/213))
+
+No action needed; agents and server can be upgraded in any order.
+
+- Event text is redacted before the agent or the control plane sends it to a
+  model: `[REDACTED]` replaces passwords, tokens, keys and the credentials of
+  connection strings (see `SECURITY.md` for the list and its limits). An
+  explanation may now mention `[REDACTED]`. There is no switch. The stored
+  event and the portal still show the original text.
+- A Kubernetes log line longer than 512 characters is stored with a `…` at
+  its end.
+- The **Inference Engine** card of the Settings page and the settings
+  `inference_enabled`, `inference_endpoint` and `inference_model` are gone.
+  They never had an effect: the control plane takes its endpoint from
+  `RAVN_INFERENCE_*`, as before. A `settings.json` that still holds them
+  loads, and loses them at the next save.
+- The **Infrastructure Resource MCP Lookups** card and its list, which was
+  kept in the browser only, are gone. Nothing read the list.
+- The **Documentation & Wiki Sources** card is unchanged.
+- Rolling back needs no step.
+
 ## Pending proposals expire ([#208](https://github.com/olafkfreund/ravn-agents/issues/208))
 
 - **A pending proposal expires** when it is older than

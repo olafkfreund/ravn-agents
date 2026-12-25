@@ -34,7 +34,9 @@ degrades the *wording*, never the *alerting* — a safe failure mode.
   demo runs it on a GPU (AMD ROCm / NVIDIA) for near-instant explanations. Two
   modes: *reactive* (queue the bare alert first, then explain asynchronously and
   re-publish the same message with the explanation attached) and
-  *periodic digest* (batched summary; hides latency, batches compute).
+  *periodic digest* (batched summary; hides latency, batches compute). Secrets
+  in event text are replaced by `[REDACTED]` before a prompt is sent, on the
+  agent and on the control plane (see `SECURITY.md`).
 - **Remediation client:** when enabled, pulls **signed** commands from the control
   plane and relays them to a privileged actuator (see *Supervised self-healing*).
 - **Buffering:** outbox-first local SQLite queue for offline operation,
@@ -180,9 +182,8 @@ Vite + Tailwind + TanStack Query, WebSocket for live updates.
   command) and a history of past actions and their results.
 - **Labels** are edited per agent in the drawer; the topology groups by them.
   **Settings** — the auto-remediation kill switch and the fleet freeze. The
-  inference and knowledge-source cards store their values on the server, but
-  nothing reads them yet ([#213](https://github.com/olafkfreund/ravn-agents/issues/213)). The MCP card is kept in the browser only
-  (`localStorage`). There is no enrollment-token or user management in the
+  knowledge-source card stores its values on the server, where
+  `scripts/knowledge-mcp.py` reads them. There is no enrollment-token or user management in the
   portal. *Alert routing is planned, not yet wired — see "Output / alerting"
   below.*
 

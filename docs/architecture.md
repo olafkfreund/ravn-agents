@@ -74,11 +74,25 @@ boilerplate) and plain HTTPS+WebSocket (simplest, used as the M0 fallback).
   result when it returns. Host events are explained on the agent; cluster events
   here — same model, consistent wording.
 - API: REST + WebSocket/SSE for the live feed; OpenAPI spec.
-- Auth: agents via NATS credentials (nkey/JWT) or mTLS, enrolled with bootstrap
-  tokens; cluster ingest via OIDC/TokenReview; users via OIDC (Authelia/Keycloak)
-  or static admin/viewer bearer tokens. The API refuses to start on a
-  non-loopback address with no authentication configured, unless
-  `RAVN_INSECURE_NO_AUTH=1` is set for development (#169).
+- Auth: three publisher identities, each bound where it enters (#178):
+  - **Host agents (`ravnd`)** publish over HTTP(S) (`POST /agents/{id}/events`
+    and `/heartbeat`) with their per-agent bearer token, bound to their
+    `agent_id` and registered `host` (use a TLS proxy in production; plain
+    `http://` exposes tokens on the network).
+  - **Kubernetes controller and node-agent** publish to `/ingest` with a
+    projected ServiceAccount token (`sub`), bound to allowed hosts via
+    `RAVN_INGEST_ALLOW` and never allowed to use an enrolled `agent_id`.
+    All node-agent pods share one ServiceAccount rate-limit bucket, and a
+    compromised ServiceAccount can still invent non-enrolled agent IDs for its
+    allowed hosts.
+  - **Trusted components** publish over NATS with `NATS_USER`/`NATS_PASSWORD`
+    and a subject suffix matching `agent_id`; holders of the NATS password (or
+    local processes on a NixOS control plane with default loopback NATS) can
+    still publish as any agent.
+  - **Users** authenticate via OIDC (Authelia/Keycloak) or static
+    admin/viewer bearer tokens. The API refuses to start on a non-loopback
+    address with no authentication configured, unless `RAVN_INSECURE_NO_AUTH=1`
+    is set for development (#169).
 - Audit: every remediation state change is appended, with its actor, to a history
   table that the database protects from update, delete and truncate; changes to
   the kill switch and freeze are audited the same way. Approval, the signed

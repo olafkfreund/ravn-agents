@@ -196,6 +196,7 @@ The server validates the token against the cluster's OIDC JWKS endpoint:
 RAVN_INGEST_OIDC_ISSUER=https://kubernetes.default.svc   # your cluster issuer
 RAVN_INGEST_OIDC_JWKS_URL=https://CLUSTER_IP/openid/v1/jwks
 RAVN_INGEST_AUDIENCE=ravn
+RAVN_INGEST_ALLOW="system:serviceaccount:ravn-system:ravn-controller=prod-eu;system:serviceaccount:ravn-system:ravn-node-agent=*"
 ```
 
 If the JWKS endpoint is not reachable from the external control plane, enable
@@ -205,6 +206,7 @@ the TokenReview fallback:
 RAVN_INGEST_TOKENREVIEW_URL=https://CLUSTER_API_SERVER
 RAVN_INGEST_TOKENREVIEW_TOKEN=<credential with system:auth-delegator>
 RAVN_INGEST_AUDIENCE=ravn
+RAVN_INGEST_ALLOW="system:serviceaccount:ravn-system:ravn-controller=prod-eu;system:serviceaccount:ravn-system:ravn-node-agent=*"
 ```
 
 ### In-cluster control plane

@@ -49,7 +49,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config = Config::load()?;
+    let mut config = Config::load()?;
+    let id_from_env = std::env::var("RAVN_AGENT_ID")
+        .ok()
+        .is_some_and(|v| !v.is_empty());
+    config.agent_id = enrollment::resolve_agent_id(&config.cred_dir, config.agent_id, id_from_env);
     init_tracing(&config);
 
     tracing::info!(
@@ -61,8 +65,9 @@ async fn main() -> anyhow::Result<()> {
     );
 
     // Enrollment (#19): obtain/reuse the agent's mTLS identity before
-    // connecting. Best-effort — a failure must not stop detection (the mTLS
-    // handshake on the transport itself is wired in #26).
+    // connecting. A failure is not fatal here (the mTLS handshake on the
+    // transport itself is wired in #26); an http(s) transport left without a
+    // token then exits, and the service manager retries enrollment (#178).
     let identity = match enrollment::ensure_enrolled(&config).await {
         Ok(id) => id,
         Err(error) => {
@@ -70,11 +75,15 @@ async fn main() -> anyhow::Result<()> {
             None
         }
     };
+    let transport_token = identity.as_ref().and_then(enrollment::Identity::agent_token);
     let agent_token = identity
         .unwrap_or_else(|| enrollment::Identity::in_dir(&config.cred_dir))
         .agent_token();
 
-    let transport = Arc::new(Transport::connect(&config.server_url, config.agent_id).await?);
+    let transport = Arc::new(
+        Transport::connect(&config.server_url, config.agent_id, &config.host, transport_token)
+            .await?,
+    );
     tracing::info!("transport connected");
 
     let health = Health::new();

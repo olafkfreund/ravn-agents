@@ -49,8 +49,7 @@ pub async fn run_command_loop<E>(
 where
     E: CapabilityExecutor + Send + Sync + 'static,
 {
-    let client = async_nats::ConnectOptions::new()
-        .retry_on_initial_connect()
+    let client = crate::nats::connect_options()?
         .connect(nats_url)
         .await
         .with_context(|| format!("connecting to NATS at {nats_url}"))?;

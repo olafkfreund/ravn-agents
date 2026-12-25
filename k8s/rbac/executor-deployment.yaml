@@ -55,6 +55,18 @@ spec:
               value: "ravn-dev"               # override per environment
             - name: NATS_URL
               value: "nats://nats.ravn-system.svc.cluster.local:4222"
+            - name: NATS_USER
+              valueFrom:
+                secretKeyRef:
+                  name: ravn-nats
+                  key: user
+                  optional: true
+            - name: NATS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ravn-nats
+                  key: password
+                  optional: true
             - name: RAVN_VERIFYING_KEY_FILE
               value: "/etc/ravn/verifying-key"
             - name: RAVN_LOG

@@ -317,8 +317,12 @@ pub async fn set_agent_token_hash<'e>(
     Ok(())
 }
 
-pub async fn agent_for_token_hash(pool: &PgPool, hash: &[u8]) -> anyhow::Result<Option<String>> {
-    Ok(sqlx::query_scalar("SELECT agent_id::text FROM agents WHERE agent_token_hash = $1")
+/// The `(agent_id, host)` an agent credential belongs to.
+pub async fn agent_for_token_hash(
+    pool: &PgPool,
+    hash: &[u8],
+) -> anyhow::Result<Option<(String, String)>> {
+    Ok(sqlx::query_as("SELECT agent_id::text, host FROM agents WHERE agent_token_hash = $1")
         .bind(hash)
         .fetch_optional(pool)
         .await?)

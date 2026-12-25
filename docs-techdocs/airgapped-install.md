@@ -35,11 +35,18 @@ outbound network call, and how each is gated in air-gapped mode.
 | `ravn-server` | Fetch JWKS document | `RAVN_OIDC_JWKS_URL` or `RAVN_INGEST_OIDC_JWKS_URL` set | **Blocked at startup** when `RAVN_AIRGAPPED=1`; use `_FILE` variant instead |
 | `ravn-server` | Kubernetes TokenReview | `RAVN_INGEST_TOKENREVIEW_URL` set | Optional; disabled by default; not needed in air-gapped K8s when JWKS file is provided |
 | `ravn-server` | OpenAI-compatible inference | `RAVN_INFERENCE_ENDPOINT` set | Operator-controlled URL — point at the internal llama-server, not an external API |
-| `ravn-agent` | Enrollment (mTLS) | `RAVN_ENROLL_ENDPOINT` + `RAVN_ENROLL_TOKEN_FILE` set | Calls the **internal** control plane, not the internet; idempotent after first boot |
+| `ravn-agent` | Enrollment | `RAVN_ENROLL_ENDPOINT` + `RAVN_ENROLL_TOKEN_FILE` set | Calls the **internal** control plane, not the internet; idempotent after first boot |
 | `ravn-agent` | Inference explanations | `RAVN_INFERENCE_ENDPOINT` set | Calls the **local** llama-server on 127.0.0.1; loopback only |
 | `ravn-agent` | Command pull (remediation) | `RAVN_REMEDIATION=1` set | Calls the **internal** control plane; no external endpoint |
+| `ravn-agent` | Event and heartbeat publishing | Always; target is `RAVN_SERVER_URL` (default `nats://127.0.0.1:14222`) | Calls the **internal** control plane or its NATS; no external endpoint |
 | `ravn-agent` | NixOS generation diff | `nix store diff-closures` subprocess | Reads local Nix store only; no downloads |
-| `ravn-k8s` | HTTP event ingest | `RAVN_INGEST_URL` set | Points at internal control plane |
+| `ravn-k8s` | Event ingest: HTTP when `RAVN_INGEST_URL` is set, otherwise NATS (`NATS_URL`) | Always | Points at the internal control plane or its NATS |
+| `ravn-k8s` executor | Enrollment and command pull | `RAVN_ENROLL_ENDPOINT` (required) | Calls the **internal** control plane |
+| `ravn-k8s` controller, node-agent, executor | Kubernetes API: watches, and for the executor pod and deployment calls | Always (in-cluster ServiceAccount) | The cluster's own API server; no external endpoint |
+| `ravn-mcp` | Control-plane API calls | When a tool is called; target is `RAVN_MCP_URL` (default `http://127.0.0.1:8080`) | Calls the **internal** control plane |
+| `ravn-server` | NATS and PostgreSQL connections | Always; `NATS_URL` (default `nats://127.0.0.1:4222`) and `DATABASE_URL` | Operator-controlled internal addresses |
+| Portal (the operator's browser) | Google Fonts stylesheet and font files (`fonts.googleapis.com`, `fonts.gstatic.com`) | Every page load (`portal/index.html`) | **Not gated:** `RAVN_AIRGAPPED` does not change the page. From a workstation that can reach the internet the browser contacts Google; otherwise the page falls back to system fonts |
+| Portal (the operator's browser) | OIDC discovery and token exchange | OIDC login enabled | Calls the issuer the control plane is configured with; use an internal identity provider |
 | `ravn-eval` | Benchmark inference | CLI tool, not a daemon | Calls local llama-server endpoint |
 | NixOS module | Model fetch | `services.ravn.agent.inference.model.url` set | Use `model.path` instead — the `url` field triggers `pkgs.fetchurl` at Nix **eval time**, not runtime, but it requires internet on the build host |
 | Nix flake | `nixpkgs` input | `nix flake update` | Locked in `flake.lock`; transfers via `nix copy`, not live internet |
@@ -87,25 +94,31 @@ hosts out-of-band.  They are **never** stored in the Nix store.
 mkdir -p airgap-secrets
 cd airgap-secrets
 
-# 1a. Internal CA keypair for mTLS agent enrollment.
+# 1a. Internal CA keypair. The control plane signs a client certificate for
+#     each agent at enrollment.
 openssl genrsa -out ca.key 4096
 openssl req -x509 -new -nodes -key ca.key -sha256 -days 3650 \
     -subj "/CN=Ravn Internal CA" -out ca.crt
 
-# 1b. Bootstrap token — agents present this once to receive their mTLS cert.
+# 1b. Bootstrap token — agents present this once to receive their API token
+#     and certificate.
 openssl rand -base64 32 | tr -d '\n' > bootstrap-token
 
 # 1c. Control-plane command-signing key (Ed25519).
 #     The public key is advertised to agents at enrollment; the server signs
-#     every remediation command with the private key.
-nix run github:olafkfreund/ravn-agents#ravn-server -- --gen-command-key \
-    --out command.key 2>/dev/null || \
-    openssl genpkey -algorithm ed25519 -out command.key
+#     every remediation command with the private key. The file is the
+#     base64 of 32 random bytes (the Ed25519 seed), not a PEM file.
+(umask 077; head -c 32 /dev/urandom | base64 > command.key)
 ```
 
 > **Security note:** `ca.key` and `bootstrap-token` must never be stored in
 > the Nix store, in version control, or in environment variables visible to
 > unprivileged processes.  Use systemd credentials, agenix, or a hardware HSM.
+
+> **Note:** the later steps of this guide do not install `command.key`, and
+> the NixOS module has no option for it.  Until `RAVN_COMMAND_KEY` on the
+> control plane points at the file, `ravn-server` generates a signing key at
+> each start that does not survive a restart.
 
 ---
 
@@ -225,7 +238,8 @@ mkdir -p /run/secrets
 install -m 0400 -o root bootstrap-token /run/secrets/ravn-bootstrap-token
 ```
 
-After the first successful enrollment the agent stores its mTLS credentials in
+After the first successful enrollment the agent stores its credentials (API token,
+certificate and pinned command keyring) in
 its `StateDirectory` and never contacts the enrollment endpoint again unless the
 credentials are deleted.
 
@@ -284,7 +298,7 @@ docker compose -f demo/docker-compose.airgapped.yml exec control-plane \
 
 ---
 
-## Internal CA for mTLS enrollment
+## Internal CA for enrollment
 
 In an air-gapped deployment, the internal CA signs all agent certificates.
 There is no external PKI dependency.  The `ravn-server` CA module (`crates/ravn-server/src/ca.rs`)
@@ -296,11 +310,14 @@ The trust chain:
 ```
 Internal CA (ca.crt / ca.key)
   └── Agent certificate (signed by control plane at enrollment)
-        └── mTLS mutual authentication (agent ↔ control plane)
 ```
 
-Agents pin the CA certificate at enrollment time.  If you rotate the CA, you
-must re-enroll all agents (delete their credential directories and restart).
+The certificate is issued and stored, but nothing presents or verifies it yet:
+there is no mTLS.  Over HTTP an agent authenticates with the per-agent API
+token it received at enrollment; over NATS, the agent's default transport, it
+has no per-agent credential.  `ravn-server` serves plain HTTP, so put a TLS
+reverse proxy in front of it.  Rotating the CA therefore does not lock agents
+out today.
 
 ---
 
@@ -370,11 +387,13 @@ systemctl status ravn-llama.service
 ls -lh /var/lib/ravn/models/
 ```
 
-### Agent credentials exist but control plane rejects mTLS
+### Agent credentials exist but the control plane rejects the agent (401 or 403)
 
-The internal CA certificate may have been replaced.  Delete the agent's
-credential directory (`/var/lib/ravn-agent/credentials/`) and restart `ravnd`
-to trigger re-enrollment.
+The agent's API token no longer matches the one the control plane stored.
+Delete the agent's credential directory (`/var/lib/ravn-agent/credentials/`)
+and restart `ravnd` with the bootstrap token in place.  If the agent runs with
+a fixed `RAVN_AGENT_ID`, an admin must first delete that agent
+(`DELETE /api/agents/{id}`), or re-enrollment is refused with 401.
 
 ---
 

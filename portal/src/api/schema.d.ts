@@ -244,6 +244,11 @@ export interface components {
              */
             received_at: string;
             severity: string;
+            /**
+             * Format: uuid
+             * @description The operator silence that quieted this event at ingest (#233).
+             */
+            silenced_by?: string | null;
             source: string;
             title: string;
         };

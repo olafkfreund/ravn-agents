@@ -28,6 +28,31 @@ No action needed; read this before you upgrade a large installation.
   `ravn-server audit verify`. See
   [Export and check the audit history](operations-backup.md#export-and-check-the-audit-history).
 
+## Silences and maintenance windows ([#233](https://github.com/olafkfreund/ravn-agents/issues/233))
+
+No configuration change. See [Silences and maintenance windows](silences.md).
+
+- Migration `0015_silences.sql` adds the `silences` table, the append-only
+  `silence_audit` table and a nullable `events.silenced_by` column. The column
+  has no default, so Postgres only changes metadata, even on a large
+  `events` table.
+- New endpoints: `GET`, `POST /api/silences` and `PUT`, `DELETE
+  /api/silences/{id}`. Writes need an admin.
+- Ravn sends no `event`, `proposal` or `auto` notification for what a silence
+  matches, and holds a matched `auto` for approval. With no silence, nothing
+  changes.
+- `ravn_notifications_total` has a new outcome, `silenced`.
+- MCP: an eighth read-only tool, `list_silences`. Clients that pin the tool
+  count must allow for it.
+- Rolling upgrades: a replica still on the older server ignores silences and
+  can auto-run a remediation a silence matches. Finish the upgrade before you
+  rely on a silence.
+- Backups: `silence_audit` is checked by `scripts/backup-restore-check.sh`
+  like the other audit tables.
+- Rollback: an older `ravn-server` ignores the tables and the column, but the
+  migration must stay applied (the migrator refuses a missing migration).
+  Silences do nothing under the older server.
+
 ## A fix counts only if the fault stays away ([#234](https://github.com/olafkfreund/ravn-agents/issues/234))
 
 - After a remediation reports `succeeded`, the server watches

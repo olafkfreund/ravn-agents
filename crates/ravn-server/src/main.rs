@@ -20,6 +20,7 @@ mod metrics;
 mod notify;
 mod policy;
 mod remediation;
+mod silence;
 mod state;
 
 use anyhow::Context;

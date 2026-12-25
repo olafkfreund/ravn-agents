@@ -33,7 +33,7 @@ use uuid::Uuid;
 use crate::command::CommandSigner;
 use crate::db::{self, Decided, ResultOutcome, Transition};
 use crate::notify::{Kind, Notification};
-use crate::policy::{BlastLimits, Hold, PolicyDecision};
+use crate::policy::{BlastLimits, Hold, PolicyDecision, Target};
 
 // ---------------------------------------------------------------------------
 // Typed field accessor (#151)
@@ -689,7 +689,8 @@ pub enum AutoOutcome {
 /// to do: `auto` signs + enqueues the command immediately and records it as
 /// approved-by-[`ApprovalRef::PolicyAuto`]; `approve` records a pending proposal
 /// for a human (the default); `forbid` produces nothing. Never errors the
-/// ingestion path.
+/// ingestion path. The policy sees the template id, the agent's labels and the
+/// K8s namespace (#230).
 ///
 /// The work runs in a spawned task, so ingestion is not delayed by its DB I/O.
 /// At most [`PREPARE_CONCURRENCY`](crate::state::PREPARE_CONCURRENCY) tasks run
@@ -739,9 +740,25 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
         proposal.rationale = format!("{} {}", proposal.rationale, note);
     }
 
-    let decision = state
-        .policy
-        .evaluate(&event.host, template.risk_tier, &template_id);
+    let labels = if state.policy.uses_labels() {
+        match db::agent_labels(&state.pool, event.agent_id.0).await {
+            Ok(labels) => labels,
+            Err(e) => {
+                // Fail closed (#230): without labels a label-scoped rule could fall through to a broader `auto`.
+                tracing::warn!(%e, template = %template_id, host = %event.host, "agent labels unreadable; remediation dropped");
+                return;
+            }
+        }
+    } else {
+        BTreeMap::new()
+    };
+    let target = Target {
+        host: &event.host,
+        template_id: &template_id,
+        namespace: event_field(event, "payload.namespace"),
+        labels: &labels,
+    };
+    let decision = state.policy.evaluate(&target, template.risk_tier);
 
     match decision {
         PolicyDecision::Forbid => {

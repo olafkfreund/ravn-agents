@@ -2323,6 +2323,63 @@ mod tests {
         rem::drop_scratch_db(admin, pool, name).await;
     }
 
+    /// A label-scoped `auto` rule auto-runs on a labelled agent only (#230).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn label_scoped_rule_follows_agent_labels() {
+        use crate::ingest::tests as ing;
+        use crate::remediation::tests as rem;
+        use std::sync::Arc;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        state.templates = Arc::new(rem::registry());
+        let policy = toml::from_str(
+            "[[rule]]\nlabels = { role = \"web\" }\ntier = \"safe\"\ndecision = \"auto\"",
+        )
+        .unwrap();
+        state.policy = Arc::new(crate::policy::PolicyEngine::new(
+            policy,
+            true,
+            rem::no_limits(),
+        ));
+        let (web, bare) = (Uuid::now_v7(), Uuid::now_v7());
+        for (id, host) in [(web, "web-01"), (bare, "web-02")] {
+            db::record_heartbeat(&pool, &ing::heartbeat(id, host))
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO agent_labels (agent_id, key, value) VALUES ($1, 'role', 'web')")
+            .bind(web)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for (id, host) in [(web, "web-01"), (bare, "web-02")] {
+            crate::remediation::prepare(&state, &ing::message(id, host)).await;
+            prepare_done(&state).await;
+        }
+        let commands = |id: Uuid| {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM remediation_commands WHERE agent_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+        };
+        assert_eq!(commands(web).await.unwrap(), 1);
+        assert_eq!(commands(bare).await.unwrap(), 0);
+        let state_of_bare: String = sqlx::query_scalar(
+            "SELECT decision_state FROM remediation_records WHERE agent_id = $1",
+        )
+        .bind(bare)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state_of_bare, "pending");
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
     /// Server-side filters and keyset pages of `GET /api/events` (#236).
     #[tokio::test]
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
@@ -4241,6 +4298,71 @@ mod tests {
         );
         assert_eq!(state.metrics.circuit_breaker_overflow.get(), 1);
         assert_eq!(state.metrics.circuit_breaker_trips.get(), 0);
+    }
+
+    /// `test_state` on an unreachable pool with the template catalog and `policy`.
+    async fn policy_state(policy: &str) -> AppState {
+        use std::sync::Arc;
+        let mut state = test_state(unreachable_pool()).await;
+        state.templates = Arc::new(crate::remediation::tests::registry());
+        state.policy = Arc::new(crate::policy::PolicyEngine::new(
+            toml::from_str(policy).unwrap(),
+            true,
+            crate::remediation::tests::no_limits(),
+        ));
+        state
+    }
+
+    fn proposed(state: &AppState, decision: &str) -> u64 {
+        state
+            .metrics
+            .remediation_proposed
+            .with_label_values(&[decision])
+            .get()
+    }
+
+    #[tokio::test]
+    async fn prepare_fails_closed_when_labels_cannot_be_read() {
+        let state = policy_state(
+            "[[rule]]\nlabels = { role = \"db\" }\ntier = \"safe\"\ndecision = \"forbid\"\n\
+             [[rule]]\ntier = \"safe\"\ndecision = \"auto\"",
+        )
+        .await;
+        let message = crate::ingest::tests::message(Uuid::now_v7(), "h");
+        crate::remediation::prepare(&state, &message).await;
+        prepare_done(&state).await;
+        assert_eq!(state.metrics.circuit_breaker_overflow.get(), 0);
+        for d in ["auto", "approve", "forbid"] {
+            assert_eq!(proposed(&state, d), 0, "{d}");
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_scopes_by_kube_namespace() {
+        let state =
+            policy_state("[[rule]]\nnamespace = \"shop\"\ntier = \"safe\"\ndecision = \"forbid\"")
+                .await;
+        let crashloop = |namespace: &str| {
+            let mut message = bare_kube_message();
+            message.event.payload =
+                ravn_core::Payload::KubeWorkload(ravn_core::KubeWorkloadPayload {
+                    namespace: namespace.into(),
+                    object_kind: "Pod".into(),
+                    name: "web-7d4b9c-x2x1z".into(),
+                    reason: "CrashLoopBackOff".into(),
+                    ..Default::default()
+                });
+            message
+        };
+        crate::remediation::prepare(&state, &crashloop("shop")).await;
+        prepare_done(&state).await;
+        assert_eq!(proposed(&state, "forbid"), 1);
+        assert_eq!(proposed(&state, "approve"), 0);
+        // The insert fails on the unreachable pool, but the metric is counted first.
+        crate::remediation::prepare(&state, &crashloop("other")).await;
+        prepare_done(&state).await;
+        assert_eq!(proposed(&state, "forbid"), 1);
+        assert_eq!(proposed(&state, "approve"), 1);
     }
 
     #[tokio::test]

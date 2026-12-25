@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { nextBefore } from "./api.ts";
+import { capabilityText, nextBefore, previewErrorMessage, previewRemediation } from "./api.ts";
 
 const page = (...ids: string[]) => ids.map((id) => ({ proposal: { id } }));
 
@@ -10,4 +10,29 @@ test("nextBefore stops on a short page and on a server that ignores paging", () 
   assert.equal(nextBefore(page(), 2, "b"), undefined);
   assert.equal(nextBefore(page("a", "b", "c"), 2), undefined); // `limit` ignored
   assert.equal(nextBefore(page("a", "b"), 2, "b"), undefined); // `before` ignored
+});
+
+test("previewRemediation fetches the encoded id and names both 404 causes", async (t) => {
+  const { fetch, sessionStorage } = globalThis;
+  t.after(() => Object.assign(globalThis, { fetch, sessionStorage }));
+  const seen: string[] = [];
+  const store = new Map<string, string>();
+  Object.assign(globalThis, {
+    sessionStorage: { getItem: (k: string) => store.get(k) ?? null, setItem: () => {}, removeItem: () => {} },
+  });
+  const preview = {
+    preconditions: [{ check: { capability: "unit_state", unit: "u" }, equals: "failed" }],
+    steps: [{ capability: "restart_unit", unit: "nginx.service" }],
+    verify: null,
+    rollback: "none",
+  };
+  globalThis.fetch = async (input: string | URL | Request) => {
+    seen.push(String(input));
+    return seen.length === 1 ? new Response(JSON.stringify(preview)) : new Response("", { status: 404 });
+  };
+  assert.deepEqual(await previewRemediation("a/b"), preview);
+  assert.deepEqual(seen, ["/api/remediations/a%2Fb/preview"]);
+  assert.equal(capabilityText(preview.steps[0]), "restart_unit unit=nginx.service");
+  const err = await previewRemediation("gone").catch((e: unknown) => e);
+  assert.match(previewErrorMessage(err), /update ravn-server.*no longer exists/);
 });

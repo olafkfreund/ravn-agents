@@ -46,6 +46,7 @@ the action path):
 | `get_event` | A single event by `id` (UUID), including payload and any LLM explanation. |
 | `get_topology` | The fleet shaped for the topology diagram, optionally grouped by a label key (`group_by`, e.g. `env`). |
 | `list_remediation_proposals` | Remediation records, newest first, by default only those awaiting a decision (`pending_only`, default `true`). Optional `limit` (1–500, default 100) and `before` (proposal ID cursor). Read-only — does **not** approve or reject. Returns `{"proposals": [...]}`. |
+| `preview_remediation` | The exact steps, preconditions, verify check and rollback that approving proposal `id` would sign. Errors when the template changed since the proposal. Read-only — signs and runs nothing. Returns `{"preview": {...}}`; the resolved values carry event-derived text and come back marked untrusted. |
 
 ### Mutating (gated behind `--allow-mutations` + admin token)
 
@@ -152,7 +153,7 @@ printf '%s\n' \
 ```
 
 You should see an `initialize` result followed by a `tools/list` result listing
-the five read-only tools.
+the six read-only tools.
 
 ---
 

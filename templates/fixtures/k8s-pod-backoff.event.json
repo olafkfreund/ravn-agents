@@ -1,0 +1,20 @@
+{
+  "id": "019ed100-1000-7000-8000-000000000007",
+  "occurred_at": "2026-05-01T12:25:05Z",
+  "observed_at": "2026-05-01T12:25:06Z",
+  "agent_id": "019ed100-0000-7000-8000-0000000000aa",
+  "host": "node-gke-1",
+  "severity": "warning",
+  "title": "BackOff: payments/worker-5f8b",
+  "category_hints": ["kubernetes"],
+  "payload": {
+    "kind": "kube_workload",
+    "namespace": "payments",
+    "object_kind": "Pod",
+    "name": "worker-5f8b",
+    "reason": "BackOff",
+    "message": "Back-off restarting failed container worker in pod worker-5f8b",
+    "count": 4,
+    "container": "worker"
+  }
+}

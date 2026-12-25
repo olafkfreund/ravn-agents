@@ -293,6 +293,37 @@ export async function listTransitions(id: string): Promise<Transition[]> {
   return (await res.json()) as Transition[];
 }
 
+/** One resolved check or step: a capability and its resolved arguments. */
+export type ResolvedCapability = { capability: string } & Record<string, unknown>;
+
+/** The exact actions approving a proposal would sign (#235). */
+export interface StepPreview {
+  preconditions: { check: ResolvedCapability; equals: string }[];
+  steps: ResolvedCapability[];
+  verify: { check: ResolvedCapability; equals: string; timeout_s: number } | null;
+  rollback: string;
+}
+
+/** The steps, checks and rollback approval would sign for a proposal. */
+export async function previewRemediation(id: string): Promise<StepPreview> {
+  const res = await remediationFetch(`/api/remediations/${encodeURIComponent(id)}/preview`);
+  return (await res.json()) as StepPreview;
+}
+
+/** A user-facing message for a failed preview. A 404 is either an older
+ *  server or a missing proposal; the response does not say which. */
+export function previewErrorMessage(error: unknown): string {
+  return error instanceof RemediationError && error.kind === "not_found"
+    ? "No step preview: this control plane predates it (update ravn-server) or the proposal no longer exists."
+    : remediationErrorMessage(error);
+}
+
+/** `capability key=value …`, for showing a resolved step as text. */
+export function capabilityText({ capability, ...args }: ResolvedCapability): string {
+  const pairs = Object.entries(args).map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`);
+  return [capability, ...pairs].join(" ");
+}
+
 export interface ControlState {
   auto_remediation: boolean;
   freeze: boolean;

@@ -126,6 +126,12 @@ impl ControlPlaneClient {
         self.get(&format!("/api/events/{}", urlencode(id))).await
     }
 
+    /// `GET /api/remediations/{id}/preview` — the steps approval would sign (#235).
+    pub async fn preview_remediation(&self, id: &str) -> Result<Value> {
+        self.get(&format!("/api/remediations/{}/preview", urlencode(id)))
+            .await
+    }
+
     /// `GET /api/topology[?group_by=KEY]` — the fleet shaped for the diagram.
     pub async fn topology(&self, group_by: Option<&str>) -> Result<Value> {
         let path = match group_by {

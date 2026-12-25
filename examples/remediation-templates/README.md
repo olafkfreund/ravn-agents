@@ -67,6 +67,39 @@ Conditions are **exact-equality** on a field's value (e.g. `payload.reason = "OO
 - **Arbitrary scripts/commands** — by design. Adding a new action means adding a
   *typed* capability (Rust change), so it stays signed and auditable.
 
+## Test a template before you ship it
+
+Run an event through a directory of templates, offline (no database, NATS,
+signing key or network):
+
+```sh
+ravn-server templates test templates templates/fixtures/failed-unit-nginx.event.json
+```
+
+It prints, as JSON, the matching template, the resolved `params`, the
+`policy` decision (`approve` unless you pass `--policy <file>`, and `auto`
+only with `--auto`, as `RAVN_REMEDIATION_AUTO` would allow) and the exact
+`preconditions`, `steps`, `verify` and `rollback` approval would sign:
+
+```json
+{
+  "params": { "unit": "nginx.service" },
+  "policy": "approve",
+  "steps": [
+    { "capability": "reset_failed", "unit": "nginx.service" },
+    { "capability": "restart_unit", "unit": "nginx.service" }
+  ],
+  "template": { "id": "failed-unit-restart", "risk_tier": "safe", "version": 1, ... },
+  ...
+}
+```
+
+It exits 1 when the server would make no proposal: no template matches
+(`{"template": null}`), a parameter does not resolve, or the policy says
+`forbid`. A missing directory or policy file is an error. Freeze, the stored
+kill switch and circuit-breaker history are not simulated. Sample events for
+the shipped templates are in `templates/fixtures/`.
+
 ## Files here
 
 | File | Source | Tier | Action |

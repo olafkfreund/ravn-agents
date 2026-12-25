@@ -517,10 +517,25 @@ async fn post_command_result(
     StatusCode::ACCEPTED.into_response()
 }
 
+/// Query parameters for listing remediations.
+#[derive(Deserialize)]
+struct ListRemediationsParams {
+    limit: Option<i64>,
+    before: Option<Uuid>,
+    #[serde(default)]
+    pending: bool,
+}
+
 /// List remediation records — pending proposals plus decided/executed history
-/// (#115). Drives the portal approval queue (#119). Reads from Postgres (#143).
-async fn list_remediations(State(state): State<AppState>) -> Json<Vec<ravn_core::RemediationRecord>> {
-    Json(state.remediations.list().await)
+/// (#115), newest first, one page at a time (#193). Drives the portal approval
+/// queue (#119). Reads from Postgres (#143).
+async fn list_remediations(
+    State(state): State<AppState>,
+    Query(params): Query<ListRemediationsParams>,
+) -> Result<Json<Vec<ravn_core::RemediationRecord>>, ApiError> {
+    let limit = params.limit.unwrap_or(100).clamp(1, MAX_LIMIT);
+    // An error must not read as an empty list: that means "no more pages".
+    Ok(Json(state.remediations.list(limit, params.before, params.pending).await?))
 }
 
 /// Approve a pending remediation (#115): sign a command for the proposal and
@@ -1320,6 +1335,8 @@ mod tests {
             token_review_limiter: Arc::new(std::sync::Mutex::new(crate::state::TokenBucket::new(1., 1.))),
             settings_lock: Default::default(),
             auth_throttle: Default::default(),
+            prepare_slots: Arc::new(tokio::sync::Semaphore::new(crate::state::PREPARE_CONCURRENCY)),
+            explain_slots: Arc::new(tokio::sync::Semaphore::new(crate::state::EXPLAIN_CONCURRENCY)),
             tasks: Default::default(),
         }
     }
@@ -2154,7 +2171,7 @@ mod tests {
     }
 
     async fn record_of(state: &AppState, id: Uuid) -> ravn_core::RemediationRecord {
-        state.remediations.list().await.into_iter().find(|r| r.proposal.id == id).expect("record")
+        state.remediations.list(MAX_LIMIT, None, false).await.expect("list").into_iter().find(|r| r.proposal.id == id).expect("record")
     }
 
     /// `(kind, actor)` in append order.
@@ -2598,5 +2615,173 @@ mod tests {
         assert_eq!(k.backstage_token, "");
         assert_eq!(k.confluence_token, "");
         assert_eq!(k.notion_api_key, "");
+    }
+
+    fn bare_kube_message() -> ravn_core::Message {
+        let now = chrono::Utc::now();
+        ravn_core::Message::new(ravn_core::Event {
+            id: Uuid::now_v7(),
+            occurred_at: now,
+            observed_at: now,
+            agent_id: ravn_core::AgentId(Uuid::now_v7()),
+            host: "k8s".into(),
+            severity: ravn_core::Severity::Error,
+            title: "pod crashlooping".into(),
+            category_hints: vec![],
+            payload: ravn_core::Payload::KubeWorkload(Default::default()),
+        })
+    }
+
+    #[tokio::test]
+    async fn prepare_waits_for_a_free_slot() {
+        use std::{sync::Arc, time::Duration};
+        use tokio::{sync::Semaphore, time::timeout};
+        let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+        let mut state = test_state(pool).await;
+        let message = bare_kube_message();
+        state.prepare_slots = Arc::new(Semaphore::new(0));
+        assert!(timeout(Duration::from_millis(50), crate::remediation::prepare(&state, &message)).await.is_err());
+        // The spawned task holds the permit until it ends (no template matches).
+        state.prepare_slots = Arc::new(Semaphore::new(1));
+        crate::remediation::prepare(&state, &message).await;
+        assert_eq!(state.prepare_slots.available_permits(), 0);
+        drop(timeout(Duration::from_secs(5), state.prepare_slots.acquire()).await.unwrap().unwrap());
+    }
+
+    /// Fails fast, for tests that reach the database.
+    fn unreachable_pool() -> sqlx::PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy("postgres://127.0.0.1:1/test").unwrap()
+    }
+
+    #[tokio::test]
+    async fn prepare_counts_a_host_the_breaker_cannot_track() {
+        use std::{sync::Arc, time::Duration};
+        let pool = unreachable_pool();
+        let mut state = test_state(pool).await;
+        state.templates = Arc::new(crate::remediation::tests::registry());
+        let policy = toml::from_str("[[rule]]\ntier = \"safe\"\ndecision = \"auto\"").unwrap();
+        state.policy = Arc::new(crate::policy::PolicyEngine::new(policy, true, 5, Duration::from_secs(60)));
+        let mut message = bare_kube_message();
+        message.event.host = "h".repeat(254);
+        message.event.payload = ravn_core::Payload::FailedUnit(ravn_core::FailedUnitPayload {
+            unit: "nginx.service".into(),
+            result: "exit-code".into(),
+            ..Default::default()
+        });
+        crate::remediation::prepare(&state, &message).await;
+        // Every permit back means the spawned task has finished.
+        let all = crate::state::PREPARE_CONCURRENCY as u32;
+        drop(tokio::time::timeout(Duration::from_secs(60), state.prepare_slots.acquire_many(all)).await.unwrap().unwrap());
+        assert_eq!(state.metrics.circuit_breaker_overflow.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn remediation_list_reports_a_database_error() {
+        let pool = unreachable_pool();
+        let app = router(test_state(pool).await);
+        let request = Request::get("/api/remediations")
+            .header(AUTHORIZATION, "Bearer test-viewer")
+            .body(Body::empty()).unwrap();
+        assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn explain_is_skipped_when_saturated() {
+        use std::{sync::Arc, time::Duration};
+        use tokio::{sync::Semaphore, time::timeout};
+        let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+        let mut state = test_state(pool).await;
+        state.inference = Some(Arc::new(crate::inference::InferenceClient::new(
+            "http://127.0.0.1:1".into(), "m".into(), None, Duration::from_secs(1))));
+        let message = bare_kube_message();
+        state.explain_slots = Arc::new(Semaphore::new(0));
+        crate::ingest::maybe_explain(&state, &message);
+        assert_eq!(state.metrics.explanation_errors.get(), 1);
+        state.explain_slots = Arc::new(Semaphore::new(1));
+        crate::ingest::maybe_explain(&state, &message);
+        assert_eq!(state.explain_slots.available_permits(), 0);
+        drop(timeout(Duration::from_secs(5), state.explain_slots.acquire()).await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn remediation_list_pages() {
+        // Own schema: the assertions read the whole table, which other live tests share.
+        let schema = format!("list_pages_{}", Uuid::now_v7().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema}")).execute(&live_pool().await).await.unwrap();
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL required");
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let pool = db::connect(&format!("{url}{separator}options[search_path]={schema}")).await.unwrap();
+        db::migrate(&pool).await.unwrap();
+        let state = test_state(pool).await;
+        let now = chrono::Utc::now();
+        let older = now - chrono::Duration::milliseconds(1);
+        let mut ids = Vec::new();
+        // The newest, then two sharing one `created_at`.
+        for created_at in [now, older, older] {
+            let id = Uuid::now_v7();
+            let proposal = ravn_core::RemediationProposal {
+                id,
+                event_id: Uuid::now_v7(),
+                agent_id: ravn_core::AgentId(Uuid::now_v7()),
+                host: "list-test".into(),
+                template_id: "failed-unit-restart".into(),
+                template_version: 1,
+                risk_tier: ravn_core::RiskTier::Safe,
+                params: [("unit".into(), format!("{id}.service"))].into(),
+                rationale: "list test".into(),
+                created_at,
+            };
+            assert!(state.remediations.insert(proposal, String::new()).await.is_some());
+            ids.push(id);
+        }
+        // Within the tie the larger id comes first.
+        ids[1..].sort_by(|a, b| b.cmp(a));
+        let app = router(state.clone());
+        let list = |query: String| {
+            let app = app.clone();
+            async move {
+                let request = Request::get(format!("/api/remediations?{query}"))
+                    .header(AUTHORIZATION, "Bearer test-viewer")
+                    .body(Body::empty()).unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<Vec<ravn_core::RemediationRecord>>(&body).unwrap()
+                    .into_iter().map(|r| r.proposal.id).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(list("limit=2".into()).await, ids[..2]);
+        assert_eq!(list(format!("limit=2&before={}", ids[0])).await, ids[1..]);
+        assert_eq!(list(format!("limit=2&before={}", ids[1])).await.first(), Some(&ids[2]));
+        assert_eq!(list("limit=0".into()).await, ids[..1]);
+        assert_eq!(reject(&state, ids[1]).await, StatusCode::OK);
+        let pending = list("pending=true&limit=500".into()).await;
+        assert!(pending.contains(&ids[0]) && !pending.contains(&ids[1]));
+        assert!(list("limit=3".into()).await.contains(&ids[1]));
+        assert!(list(format!("before={}", Uuid::now_v7())).await.is_empty());
+        // Both filters together: what `ravn-mcp` sends for its second page.
+        let older_pending = list(format!("pending=true&limit=500&before={}", ids[0])).await;
+        assert!(older_pending.contains(&ids[2]));
+        assert!(!older_pending.contains(&ids[0]) && !older_pending.contains(&ids[1]));
+        // The upper clamp.
+        for i in 0..501 {
+            let proposal = ravn_core::RemediationProposal {
+                id: Uuid::now_v7(),
+                event_id: Uuid::now_v7(),
+                agent_id: ravn_core::AgentId(Uuid::now_v7()),
+                host: "list-test".into(),
+                template_id: "failed-unit-restart".into(),
+                template_version: 1,
+                risk_tier: ravn_core::RiskTier::Safe,
+                params: [("unit".into(), format!("{i}.service"))].into(),
+                rationale: "list test".into(),
+                created_at: older,
+            };
+            assert!(state.remediations.insert(proposal, String::new()).await.is_some());
+        }
+        assert_eq!(list("limit=1000".into()).await.len(), 500);
     }
 }

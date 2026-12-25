@@ -1222,8 +1222,15 @@ pub async fn list_transitions(pool: &PgPool, proposal_id: Uuid) -> anyhow::Resul
     .context("listing remediation transitions")
 }
 
-/// Fetch all remediation records, newest first (by proposal_created_at).
-pub async fn list_remediation_records(pool: &PgPool) -> anyhow::Result<Vec<RemediationRecord>> {
+/// Fetch up to `limit` remediation records, newest first. `before` (a proposal
+/// id) starts after that record — an unknown id yields none; `pending` keeps
+/// only undecided proposals.
+pub async fn list_remediation_records(
+    pool: &PgPool,
+    limit: i64,
+    before: Option<Uuid>,
+    pending: bool,
+) -> anyhow::Result<Vec<RemediationRecord>> {
     let rows = sqlx::query_as::<_, RemediationRow>(
         r#"
         SELECT proposal_id, proposal_created_at, proposal,
@@ -1231,9 +1238,17 @@ pub async fn list_remediation_records(pool: &PgPool) -> anyhow::Result<Vec<Remed
                command_id, command_signature, result_json,
                fault_signature, updated_at
         FROM   remediation_records
-        ORDER  BY proposal_created_at DESC
+        WHERE  ($1::uuid IS NULL OR (proposal_created_at, proposal_id) <
+                   (SELECT proposal_created_at, proposal_id FROM remediation_records
+                    WHERE proposal_id = $1 LIMIT 1))
+          AND  (NOT $2 OR decision_state = 'pending')
+        ORDER  BY proposal_created_at DESC, proposal_id DESC
+        LIMIT  $3
         "#,
     )
+    .bind(before)
+    .bind(pending)
+    .bind(limit)
     .fetch_all(pool)
     .await
     .context("listing remediation records")?;

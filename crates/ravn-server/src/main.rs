@@ -238,6 +238,8 @@ async fn main() -> anyhow::Result<()> {
     let metrics = std::sync::Arc::new(metrics::Metrics::new());
 
     let app_state = AppState {
+        prepare_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(state::PREPARE_CONCURRENCY)),
+        explain_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(state::EXPLAIN_CONCURRENCY)),
         pool,
         nats,
         events_tx,

@@ -135,10 +135,21 @@ impl ControlPlaneClient {
         self.get(&path).await
     }
 
-    /// `GET /api/remediations` — the full remediation audit trail. The caller
-    /// filters this for *pending proposals* in the read-only tool.
-    pub async fn list_remediations(&self) -> Result<Value> {
-        self.get("/api/remediations").await
+    /// `GET /api/remediations` — the remediation audit trail, newest first.
+    /// The caller filters this for *pending proposals* in the read-only tool
+    /// in case an older server ignores `pending`.
+    pub async fn list_remediations(
+        &self,
+        pending: bool,
+        limit: u64,
+        before: Option<&str>,
+    ) -> Result<Value> {
+        let mut path = format!("/api/remediations?pending={pending}&limit={limit}");
+        if let Some(before) = before {
+            path.push_str("&before=");
+            path.push_str(&urlencode(before));
+        }
+        self.get(&path).await
     }
 
     // ---- Gated mutating endpoints -------------------------------------------

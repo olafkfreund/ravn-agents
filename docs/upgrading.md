@@ -6,6 +6,25 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Bounded remediation list, circuit breaker, and task concurrency ([#193](https://github.com/olafkfreund/ravn-agents/issues/193))
+
+- **`GET /api/remediations` paging:** now returns at most 100 records by default
+  (clamped to `1–500` via `limit`), newest first. Pass `before=<proposal_id>`
+  to page older records and `pending=true` to return only undecided proposals.
+- **Upgrade the portal and `ravn-mcp` with the server:** older ones read only
+  the newest 100 records, so a pending proposal behind those is missing from the
+  portal's approval queue and `ravn-mcp` refuses to approve it.
+- **Database migration:** `0008_remediation_list_index.sql` adds
+  `rem_created_id_idx` on `(proposal_created_at DESC, proposal_id DESC)`. It
+  runs automatically at server start.
+- **Circuit breaker cap:** the in-memory breaker table now tracks at most
+  10,000 `(host, template)` pairs (and hosts up to 253 bytes). When full or
+  oversized, it fails closed to `approve` and increments
+  `ravn_circuit_breaker_overflow_total`.
+- **Per-event task bounds:** `prepare` is capped at 8 concurrent tasks (waiting
+  for a free slot) and `explain` is capped at 4 concurrent tasks (skipping when
+  saturated and incrementing `ravn_explanation_errors_total`).
+
 ## Readiness probe status and checks ([#191](https://github.com/olafkfreund/ravn-agents/issues/191))
 
 `GET /ready` now returns HTTP `503` (previously `200` with `ready: false`)

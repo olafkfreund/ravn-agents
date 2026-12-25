@@ -44,7 +44,7 @@ the action path):
 | `list_recent_events` | Recent deterministic detection events, newest first. Optional `limit` (1–500, default 50). Returns `{"events": [...]}`. |
 | `get_event` | A single event by `id` (UUID), including payload and any LLM explanation. |
 | `get_topology` | The fleet shaped for the topology diagram, optionally grouped by a label key (`group_by`, e.g. `env`). |
-| `list_remediation_proposals` | Remediation records, by default only those awaiting a decision (`pending_only`, default `true`). Read-only — does **not** approve or reject. Returns `{"proposals": [...]}`. |
+| `list_remediation_proposals` | Remediation records, newest first, by default only those awaiting a decision (`pending_only`, default `true`). Optional `limit` (1–500, default 100) and `before` (proposal ID cursor). Read-only — does **not** approve or reject. Returns `{"proposals": [...]}`. |
 
 ### Mutating (gated behind `--allow-mutations` + admin token)
 

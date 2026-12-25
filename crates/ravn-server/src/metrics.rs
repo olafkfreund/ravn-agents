@@ -15,6 +15,7 @@
 //! - `ravn_remediation_outcomes_total{status}` — per-ActionStatus counter
 //! - `ravn_remediation_proposed_total{decision}` — auto / approve / forbid
 //! - `ravn_circuit_breaker_trips_total` — times the breaker downgraded auto → approve
+//! - `ravn_circuit_breaker_overflow_total` — auto → approve because the breaker could not track the key
 //! - `ravn_kill_switch_active` — 1 when auto-remediation is globally disabled
 //! - `ravn_fleet_frozen` — 1 while the fleet is frozen
 //! - `ravn_inference_latency_seconds` — histogram of successful inference calls
@@ -51,6 +52,9 @@ pub struct Metrics {
     /// Circuit-breaker trips: each time an `auto` decision was downgraded to
     /// `approve` because the (host, template) hit rate limit.
     pub circuit_breaker_trips: IntCounter,
+    /// `auto` decisions downgraded because the breaker's table was full or the
+    /// host name too long (#193).
+    pub circuit_breaker_overflow: IntCounter,
     /// 1 when the global auto-remediation kill switch is active, 0 otherwise.
     pub kill_switch_active: IntGauge,
     /// 1 while the fleet is frozen (#169), 0 otherwise.
@@ -115,6 +119,11 @@ impl Metrics {
             "Times the policy circuit breaker downgraded auto → approve",
         )
         .expect("valid metric");
+        let circuit_breaker_overflow = IntCounter::new(
+            "ravn_circuit_breaker_overflow_total",
+            "auto → approve because the breaker could not track the (host, template) pair",
+        )
+        .expect("valid metric");
         let kill_switch_active = IntGauge::new(
             "ravn_kill_switch_active",
             "1 when the global auto-remediation kill switch is on (auto-remediation disabled)",
@@ -155,6 +164,7 @@ impl Metrics {
             Box::new(remediation_outcomes.clone()),
             Box::new(remediation_proposed.clone()),
             Box::new(circuit_breaker_trips.clone()),
+            Box::new(circuit_breaker_overflow.clone()),
             Box::new(kill_switch_active.clone()),
             Box::new(fleet_frozen.clone()),
             Box::new(inference_latency_seconds.clone()),
@@ -175,6 +185,7 @@ impl Metrics {
             remediation_outcomes,
             remediation_proposed,
             circuit_breaker_trips,
+            circuit_breaker_overflow,
             kill_switch_active,
             fleet_frozen,
             inference_latency_seconds,

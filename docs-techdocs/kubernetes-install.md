@@ -103,10 +103,9 @@ image:
   repository: ghcr.io/YOUR_ORG/ravn-k8s
   tag: "0.2.0"
 
-# Point at your control plane. Use an internal Service address if the
-# control plane runs in the same cluster (mode: inCluster).
+# Point at your control plane. With server.enabled=true (the control
+# plane in this release) the agents use it and ingestUrl is ignored.
 controlPlane:
-  mode: external   # or: inCluster
   ingestUrl: "https://ravn-cp.YOUR_DOMAIN/ingest"
   tokenAudience: "ravn"   # must match RAVN_INGEST_AUDIENCE on the server
 
@@ -164,7 +163,6 @@ kubectl get events -n ravn-test
 |-------|---------|---------|
 | `image.repository` | Agent image repository | `ghcr.io/olafkfreund/ravn-k8s` |
 | `image.tag` | Image tag | `0.2.0` |
-| `controlPlane.mode` | `external` or `inCluster` | `external` |
 | `controlPlane.ingestUrl` | Authenticated `/ingest` endpoint | *(required)* |
 | `controlPlane.tokenAudience` | Projected-token audience (must match server) | `ravn` |
 | `controlPlane.tokenMount` | Mount path for the projected token | `/var/run/secrets/ravn` |
@@ -230,17 +228,35 @@ RAVN_INGEST_ALLOW="system:serviceaccount:ravn-system:ravn-controller=prod-eu,id:
 
 ### In-cluster control plane
 
-Set `controlPlane.mode: inCluster` and point `controlPlane.ingestUrl` at the
-in-cluster Service address:
+Set `server.enabled=true` to run `ravn-server` in the same release as the
+agents (the whole-product install in `deploy/README.md`). The chart then
+wires ingest for you; set nothing by hand:
 
-```yaml
-controlPlane:
-  mode: inCluster
-  ingestUrl: "http://ravn-server.ravn-system.svc:8080/ingest"
-```
+- The agents send to `http://ravn-server.<namespace>.svc:8080/ingest`. This
+  is plain HTTP inside the cluster: the audience-bound, one-hour agent token
+  crosses the pod network unencrypted, so use a service mesh if that matters.
+- The server validates agent tokens with the TokenReview API at
+  `https://kubernetes.default.svc`, using its own ServiceAccount token,
+  projected into the `server` container only (the `nats` sidecar gets none). A ClusterRoleBinding `<release>-server-auth-delegator` grants
+  `ravn-server` the built-in `system:auth-delegator` ClusterRole, its only
+  RBAC.
+- `RAVN_INGEST_AUDIENCE` comes from `controlPlane.tokenAudience`, and
+  `RAVN_INGEST_ALLOW` is computed from the enabled agents:
+  `system:serviceaccount:<namespace>:ravn-controller=<cluster>` (plus
+  `,id:<clusterAgentId>` when the executor runs) and
+  `system:serviceaccount:<namespace>:ravn-node-agent=*`.
 
-The server uses `kubernetes.default.svc` as the OIDC issuer automatically in
-this mode (no JWKS URL required when running in-cluster).
+The chart sets `RAVN_INGEST_ALLOW` and `RAVN_INGEST_AUDIENCE` itself, so
+agents in other clusters cannot be added through `server.extraEnv`: an entry
+with the same name replaces the chart's, and the in-cluster agents lose
+access. To take events from other clusters as well, install the server in a
+release with the agents off and every ingest variable in `server.extraEnv`,
+and this cluster's agents in a second release that points at it, as for an
+external control plane.
+
+The portal's Settings page is saved to `settings.json` in `/var/lib/ravn`.
+By default that is an `emptyDir`, lost whenever the pod is replaced; set
+`server.persistence.existingClaim` to a PersistentVolumeClaim to keep it.
 
 ## Security posture
 

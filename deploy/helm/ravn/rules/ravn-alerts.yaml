@@ -1,0 +1,88 @@
+# Prometheus alert rules for the Ravn control plane (ravn-server /metrics).
+# Plain rule file: load it with `rule_files:` or through the chart's
+# PrometheusRule (metrics.prometheusRule.enabled). Assumes the scrape job is
+# named "ravn-server" (the ServiceMonitor's default). Thresholds are first
+# guesses; tune them here. No alert on ravn_kill_switch_active: it reads 1
+# on every default install.
+groups:
+  - name: ravn-control-plane
+    rules:
+      - alert: RavnControlPlaneDown
+        expr: 'absent(up{job="ravn-server"} == 1)'
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No ravn-server target is up"
+      - alert: RavnIngestErrors
+        expr: 'rate(ravn_ingest_errors_total[5m]) > 0'
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ravn-server is failing to ingest events"
+      - alert: RavnAgentsOffline
+        expr: 'ravn_agents{status="offline"} > 0'
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} Ravn agent(s) offline"
+      - alert: RavnFleetFrozen
+        expr: 'ravn_fleet_frozen == 1'
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The Ravn fleet has been frozen for over an hour"
+      - alert: RavnCircuitBreakerTripping
+        expr: 'increase(ravn_circuit_breaker_trips_total[15m]) > 0'
+        labels:
+          severity: warning
+        annotations:
+          summary: "The remediation circuit breaker tripped"
+      - alert: RavnCircuitBreakerOverflow
+        expr: 'increase(ravn_circuit_breaker_overflow_total[15m]) > 0'
+        labels:
+          severity: warning
+        annotations:
+          summary: "The remediation circuit breaker overflowed"
+      - alert: RavnInferenceTimeouts
+        expr: 'rate(ravn_inference_timeouts_total[10m]) > 0'
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Inference requests are timing out"
+      - alert: RavnInferenceSlow
+        expr: 'histogram_quantile(0.95, sum by (le) (rate(ravn_inference_latency_seconds_bucket[10m]))) > 20'
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Inference p95 latency is above 20s"
+      - alert: RavnExplanationErrors
+        expr: 'rate(ravn_explanation_errors_total[10m]) > 0'
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Explanations are failing"
+      - alert: RavnCommandChannelErrors
+        expr: 'increase(ravn_command_channel_errors_total[10m]) > 0'
+        labels:
+          severity: warning
+        annotations:
+          summary: "The remediation command channel reported errors"
+      - alert: RavnRemediationFailing
+        expr: 'increase(ravn_remediation_outcomes_total{status=~"failed|frozen"}[30m]) > 0'
+        labels:
+          severity: warning
+        annotations:
+          summary: "Remediation actions failed or were frozen"
+      - alert: RavnNotificationsFailing
+        expr: 'increase(ravn_notifications_total{outcome=~"failed|dropped"}[15m]) > 0'
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbound notifications failed or were dropped"

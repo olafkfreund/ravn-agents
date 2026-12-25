@@ -6,6 +6,15 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Update events on apt and dnf hosts ([#250](https://github.com/olafkfreund/ravn-agents/issues/250))
+
+`updates.enable` (`RAVN_UPDATES`) defaults to on, so after the upgrade agents
+on Debian, Ubuntu, Fedora and RHEL hosts run read-only `apt-get -s` or cached
+`dnf` queries hourly. They send an update event when security updates
+(Warning) or a reboot are pending, once per change and again after each agent
+restart. To keep the old quiet behaviour, set
+`updates.enable = false` or `RAVN_UPDATES=0`.
+
 ## Event search and paging ([#236](https://github.com/olafkfreund/ravn-agents/issues/236))
 
 - `GET /api/events` takes optional filters: `host`, `severity` (one name or a

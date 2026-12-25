@@ -167,6 +167,10 @@ endpoint = "${CONTROL_PLANE}"
 EOF
 ```
 
+`updates.enable` reports pending security updates and a pending reboot on apt
+and dnf hosts, from the caches the distro's timers refresh; it never installs
+anything.
+
 Give the agent the bootstrap token from Step 1 as a systemd credential. Copy
 `dist/docker-compose/secrets/enroll-token.txt` from the control-plane host
 first; this example assumes it is in the current directory:

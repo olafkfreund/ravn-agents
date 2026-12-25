@@ -24,9 +24,12 @@ degrades the *wording*, never the *alerting* — a safe failure mode.
   - failed-unit state over D-Bus (`zbus`)
   - config drift via inotify (`notify`) + content hashing/diff
   - SSH/auth + audit events from the journal
-  - update detection (NixOS generation changes, with a
-    `nix store diff-closures`). Nothing for apt/dnf: off NixOS the tap is idle
-    (review item E3).
+  - update detection: NixOS generation changes, with a
+    `nix store diff-closures`; on Debian/Ubuntu, pending security updates from
+    `apt-get -s dist-upgrade` and a pending reboot from `/run/reboot-required`;
+    on Fedora/RHEL, `dnf updateinfo list --security` from the cache and core
+    packages installed since boot. The apt and dnf checks are read-only and
+    run hourly.
 - **Normalization:** every signal becomes a typed `Event` (defined in `ravn-core`),
   with severity, source, host and timestamp.
 - **Local inference:** an OpenAI-compatible endpoint (llama.cpp's `llama-server`

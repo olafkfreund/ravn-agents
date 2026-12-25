@@ -43,6 +43,7 @@ outbound network call, and how each is gated in air-gapped mode.
 | `ravn-agent` | Command pull (remediation) | `RAVN_REMEDIATION=1` set | Calls the **internal** control plane; no external endpoint |
 | `ravn-agent` | Event and heartbeat publishing | Always; target is `RAVN_SERVER_URL` (default `nats://127.0.0.1:14222`) | Calls the **internal** control plane or its NATS; no external endpoint |
 | `ravn-agent` | NixOS generation diff | `nix store diff-closures` subprocess | Reads local Nix store only; no downloads |
+| `ravn-agent` | Pending security updates and reboot (apt/dnf hosts) | `apt-get -s dist-upgrade`, `dnf5`/`dnf -C updateinfo list --security`, `rpm -q` subprocesses, hourly | Read the local package caches only; no downloads |
 | `ravn-k8s` | Event ingest: HTTP when `RAVN_INGEST_URL` is set, otherwise NATS (`NATS_URL`) | Always | Points at the internal control plane or its NATS |
 | `ravn-k8s` executor | Enrollment and command pull | `RAVN_ENROLL_ENDPOINT` (required) | Calls the **internal** control plane |
 | `ravn-k8s` controller, node-agent, executor | Kubernetes API: watches, and for the executor pod and deployment calls | Always (in-cluster ServiceAccount) | The cluster's own API server; no external endpoint |

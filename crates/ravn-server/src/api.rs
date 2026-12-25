@@ -652,15 +652,22 @@ async fn ingest(
         Some(claims) => {
             let event = &message.event;
             let (sub, agent_id, host) = (&claims.sub, event.agent_id.0, &event.host);
-            let listed = state.ingest_allow.get(sub)
-                .is_some_and(|hosts| hosts.contains("*") || hosts.contains(host));
+            let allowed = state.ingest_allow.get(sub);
+            // `id:` elements name enrolled agents, never hosts.
+            let listed = allowed.is_some_and(|hosts| {
+                hosts.contains("*") || (!host.starts_with("id:") && hosts.contains(host))
+            });
             // After the allowlist, so only configured identities get a bucket.
             let sender = format!("sa:{sub}");
             if listed && !state.ingest_rate_limiter.lock().unwrap().consume(&sender) {
                 return rate_limited(&sender);
             }
-            // An enrolled agent publishes with its own token, never through here.
-            let enrolled = if listed && !agent_id.is_nil() {
+            // An enrolled agent publishes with its own token, never through here,
+            // unless the admin listed its id for this ServiceAccount (#179).
+            let id_listed = allowed.is_some_and(|a| a.contains(&format!("id:{agent_id}")));
+            let enrolled = if listed && id_listed {
+                Ok(false)
+            } else if listed && !agent_id.is_nil() {
                 crate::db::agent_token_hash_for(&state.pool, agent_id).await.map(|h| h.is_some())
             } else {
                 Ok(true)
@@ -1600,6 +1607,36 @@ mod tests {
         assert_eq!(post(fresh).await, StatusCode::ACCEPTED);
         sqlx::query("DELETE FROM agents WHERE agent_id = ANY($1)")
             .bind(vec![enrolled, fresh]).execute(&pool).await.unwrap();
+    }
+
+    /// #178/#179: the executor enrolls under the cluster id the controller
+    /// publishes with, so an admin lists that id for the controller.
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn ingest_listed_enrolled_id_is_accepted() {
+        let pool = live_pool().await;
+        let (cluster, other) = (Uuid::now_v7(), Uuid::now_v7());
+        for id in [cluster, other] {
+            db::touch_agent(&pool, id, "prod").await.unwrap();
+            db::set_agent_token_hash(&pool, id, &ravn_crypto::agent_token_hash(&id.to_string()))
+                .await.unwrap();
+        }
+        let mut state = ingest_state(pool.clone()).await;
+        let allow = [("sa-prod", vec!["prod".to_string(), format!("id:{cluster}")]), ("sa-any", vec!["*".into()])]
+            .map(|(sub, items)| (sub.to_string(), items.into_iter().collect()));
+        state.ingest_allow = std::sync::Arc::new(allow.into());
+        let app = router(state);
+        for (sub, id, host, want) in [
+            ("sa-prod", cluster, "prod", StatusCode::ACCEPTED),
+            ("sa-prod", cluster, "elsewhere", StatusCode::FORBIDDEN),
+            ("sa-any", cluster, "prod", StatusCode::FORBIDDEN),
+            ("sa-prod", other, "prod", StatusCode::FORBIDDEN),
+        ] {
+            let got = call(&app, "/ingest", &sa_token(sub), ingest_body(id, host)).await;
+            assert_eq!(got, want, "{sub} {id} {host}");
+        }
+        sqlx::query("DELETE FROM agents WHERE agent_id = ANY($1)")
+            .bind(vec![cluster, other]).execute(&pool).await.unwrap();
     }
 
     fn publish_body(route: &str, agent_id: Uuid, host: &str) -> Option<serde_json::Value> {

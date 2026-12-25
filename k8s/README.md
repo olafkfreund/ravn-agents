@@ -82,11 +82,6 @@ RAVN_K8S_NAMESPACE=ravn-test RAVN_CLUSTER=ravn-dev cargo run -p ravn-k8s
 | `RAVN_CLUSTER` | Cluster name recorded as event `host` | `$HOSTNAME` / `kubernetes` |
 | `RAVN_K8S_NAMESPACE` | Restrict the watch to one namespace | all namespaces |
 
-`ravn-k8s-executor` reads the same `NATS_USER` and `NATS_PASSWORD` /
-`NATS_PASSWORD_FILE` variables; [`rbac/executor-deployment.yaml`](rbac/executor-deployment.yaml)
-wires `NATS_USER` and `NATS_PASSWORD` from an optional `ravn-nats` Secret
-(`user` and `password` keys).
-
 ## ravn-node-agent (#56)
 
 The same `ravn-k8s` crate also builds `ravn-node-agent`: a **DaemonSet** (one
@@ -148,7 +143,7 @@ per-request API-server call). Enable it on the server with:
 | `RAVN_INGEST_OIDC_JWKS_URL` | Fetch the JWKS over HTTPS at startup | — |
 | `RAVN_INGEST_OIDC_JWKS_FILE` | …or read the JWKS from a file (mounted ConfigMap) | — |
 | `RAVN_INGEST_AUDIENCE` | Required token audience | `ravn` |
-| `RAVN_INGEST_ALLOW` | Required with `/ingest` auth: `<sub>=<host>[,<host>];<sub>=*`, the hosts each ServiceAccount may report for | — |
+| `RAVN_INGEST_ALLOW` | Required with `/ingest` auth: `<sub>=<host>[,<host>];<sub>=*`, the hosts each ServiceAccount may report for; add `id:<uuid>` to an entry to let it report as that enrolled agent (the controller needs the cluster id when the executor is deployed) | — |
 
 Verified live against this k3d cluster: a token minted with
 `kubectl create token default -n ravn-test --audience=ravn` is accepted

@@ -101,21 +101,9 @@ subjects:
     namespace: {{ .Release.Namespace }}
 {{- end }}
 
-# ─── Executor ServiceAccount (FUTURE — gated on issue #146) ──────────────────
-# This RBAC is pre-defined so the chart stays consistent across environments
-# where executor.enabled is flipped in values. The ClusterRole grants the
-# minimal write verbs the executor needs to act on pods (#146 will confirm the
-# exact verb list; placeholder verbs are documented below).
-#
-# ASSUMPTION (#146): the executor needs at minimum:
-#   - pods/eviction  create    (evict a pod)
-#   - pods           delete    (force-delete a stuck pod)
-#   - pods           patch     (update annotations: ravn.io/healed-at)
-#   - events         create    (record healing actions as K8s Events)
-# These are deliberately narrower than cluster-admin and do not include
-# deployments/scale — scale is driven by the control plane, not the executor.
 {{- if and .Values.executor.enabled .Values.serviceAccount.create }}
 ---
+# ─── Executor ServiceAccount ──────────────────────────────────────────────────
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -129,8 +117,7 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 ---
-# ClusterRole: minimal write access required for supervised pod healing.
-# All reads use the controller's token; this role only grants the healing verbs.
+# ClusterRole: minimal access required for supervised pod healing.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -138,28 +125,13 @@ metadata:
   labels:
     {{- include "ravn.labels" . | nindent 4 }}
     app.kubernetes.io/component: executor
-  annotations:
-    # Remove this annotation and the TODO comment when #146 finalises the verb
-    # list and this has been reviewed by a second maintainer.
-    ravn.io/issue: "#146"
-    ravn.io/status: "placeholder — verify verb list before enabling in production"
 rules:
-  # Read pods and events for context (detection plane passes these IDs to the
-  # executor so it can confirm it is acting on the right object).
-  - apiGroups: [""]
-    resources: ["pods", "events", "namespaces"]
-    verbs: ["get", "list", "watch"]
-  # Healing verbs — evict, delete (force), patch annotations.
-  - apiGroups: [""]
-    resources: ["pods/eviction"]
-    verbs: ["create"]
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["delete", "patch"]
-  # Write a K8s Event so the healing action is visible in `kubectl get events`.
-  - apiGroups: [""]
-    resources: ["events"]
-    verbs: ["create", "patch"]
+    verbs: ["get", "list", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

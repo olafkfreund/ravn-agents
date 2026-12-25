@@ -81,7 +81,8 @@ boilerplate) and plain HTTPS+WebSocket (simplest, used as the M0 fallback).
     `http://` exposes tokens on the network).
   - **Kubernetes controller and node-agent** publish to `/ingest` with a
     projected ServiceAccount token (`sub`), bound to allowed hosts via
-    `RAVN_INGEST_ALLOW` and never allowed to use an enrolled `agent_id`.
+    `RAVN_INGEST_ALLOW` and allowed to use an enrolled `agent_id` only when an `id:<uuid>` element in that
+    entry names it (the cluster id, when the executor is deployed).
     All node-agent pods share one ServiceAccount rate-limit bucket, and a
     compromised ServiceAccount can still invent non-enrolled agent IDs for its
     allowed hosts.
@@ -122,13 +123,14 @@ wrong, and a remediation only ever runs because a deterministic fault matched a
 template *and* the gate allowed it. The proposal itself is deterministic too — the
 LLM is never in the propose/act path (it explains, it never decides).
 
-**Scope today:** execution is shipped for **Linux/NixOS hosts**. The **in-cluster
-Kubernetes executor** has now landed ([#146](https://github.com/olafkfreund/ravn-agents/issues/146)):
-it re-verifies the signed envelope in-cluster and runs the typed `delete_pod` /
-`restart_deployment` / `pod_state` capabilities under least-privilege RBAC, driven
-by the same `k8s-pod-restart.toml` / `k8s-pod-log-restart.toml` templates — pending
-k3d end-to-end verification before release. The audit trail is now **durable in
-Postgres** ([#143](https://github.com/olafkfreund/ravn-agents/issues/143)): every
+**Scope today:** execution is shipped for **Linux/NixOS hosts** and the
+**in-cluster Kubernetes executor** ([#146](https://github.com/olafkfreund/ravn-agents/issues/146),
+[#179](https://github.com/olafkfreund/ravn-agents/issues/179)): it enrolls and
+pulls signed commands over HTTP, re-verifies the envelope in-cluster, and runs
+the typed `delete_pod` / `restart_deployment` / `pod_state` capabilities under
+least-privilege RBAC, driven by the same `k8s-pod-restart.toml` /
+`k8s-pod-log-restart.toml` templates and verified end-to-end on k3d in CI. The
+audit trail is now **durable in Postgres** ([#143](https://github.com/olafkfreund/ravn-agents/issues/143)): every
 state transition is written to an append-only table that survives a restart.
 
 ## Portal (React + TypeScript)

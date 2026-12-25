@@ -6,14 +6,14 @@
 //! - `ravn-node-agent` (#56) — a DaemonSet that watches its own Node's status
 //!   conditions ([`node`]);
 //! - `ravn-k8s-executor` (#146) — pulls signed [`ravn_core::CommandEnvelope`]s
-//!   over NATS, re-verifies Ed25519 signatures, and executes typed K8s
-//!   capabilities ([`executor`] + [`command_loop`]).
+//!   from the control plane over HTTP (`ravn_agent::remediation`, #179),
+//!   re-verifies Ed25519 signatures, and executes typed K8s capabilities
+//!   ([`executor`]).
 //!
 //! All three reuse [`config`] (env-driven settings) and classify with
 //! `ravn_core::kube_severity_for_reason` so signals stay consistent across
 //! sources.
 
-pub mod command_loop;
 pub mod config;
 pub mod executor;
 pub mod http;

@@ -75,6 +75,12 @@ controlPlane:
 # Recorded as the `host` field on every event emitted from this cluster.
 cluster: "default"
 
+# Shared cluster UUID used by both ravn-controller (RAVN_CONTROLLER_ID) and
+# ravn-k8s-executor (RAVN_EXECUTOR_ID). Required when executor.enabled=true.
+# With /ingest auth, add `id:<this uuid>` to the controller's entry in the
+# control plane's RAVN_INGEST_ALLOW, or its events get 403.
+clusterAgentId: ""
+
 # Log level passed to RAVN_LOG (tracing env-filter syntax: info, debug, warn …).
 logLevel: "info"
 
@@ -137,31 +143,30 @@ nodeAgent:
   extraEnv: []
 
 # ---------------------------------------------------------------------------
-# Executor (FUTURE — gated on issue #146)
+# Executor (opt-in supervised healing)
 # ---------------------------------------------------------------------------
-# The executor is the K8s-native supervised healing component that will land
-# in #146. It watches remediation proposals from the control plane and drives
-# typed, whitelisted pod-healing actions (restart, evict, scale) under the same
-# Ed25519-signed CommandEnvelope protocol used by the host actuator.
+# Runs ravn-k8s-executor to pull approved remediation commands from the
+# control plane over HTTP, verify Ed25519 signatures with its enrolled
+# keyring, and execute typed pod/deployment actions. Disabled by default.
 #
-# This block is intentionally DISABLED. The templates are present and validated
-# by `helm lint`, but no Kubernetes objects are created until executor.enabled
-# is set to true — which requires the ravn-executor binary from #146 to be
-# built into the image.
-#
-# Dependency note: executor.enabled=true assumes:
-#   1. The ravn-k8s image ships the `ravn-executor` binary (#146).
-#   2. The control plane exposes the remediation approval endpoint (#146 adds
-#      the signing call on the server side).
-#   3. RAVN_EXECUTOR_SIGNING_KEY_FILE is projected (a Secret) at the path
-#      configured below.
+# When enabling, also set `clusterAgentId` (shared cluster UUID) and
+# `executor.controlPlaneUrl`, and create the `executor.enrollTokenSecret`
+# Secret (key `token`) in the release namespace for initial enrollment.
 executor:
-  enabled: false  # <-- flip to true once #146 lands
+  enabled: false
+
+  # Control plane base URL passed as RAVN_ENROLL_ENDPOINT (e.g.
+  # "https://ravn-cp.example.com"). Required when executor.enabled=true.
+  controlPlaneUrl: ""
+
+  # Secret in the release namespace containing the bootstrap enrollment token
+  # under key `token`. Optional once enrolled (credentials persist on the PVC).
+  enrollTokenSecret: ravn-executor-enroll
 
   # Image override: if the executor ships in a separate image from the
   # controller/node-agent, set this. Defaults to the shared image above.
   image: {}
-  # repository: ghcr.io/olafkfreund/ravn-executor
+  # repository: ghcr.io/olafkfreund/ravn-k8s
   # tag: "0.2.0"
 
   resources:
@@ -171,11 +176,6 @@ executor:
     limits:
       cpu: 200m
       memory: 128Mi
-
-  # Path to the Ed25519 verifying-key file (projected from a Secret by #146).
-  # The executor re-verifies every CommandEnvelope signature independently before
-  # driving any pod action — defence-in-depth identical to the host actuator.
-  signingKeyFile: "/var/run/secrets/ravn-executor/signing.key"
 
   nodeSelector: {}
   tolerations: []

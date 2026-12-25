@@ -6,6 +6,18 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Kubernetes executor enrollment ([#179](https://github.com/olafkfreund/ravn-agents/issues/179))
+
+The Kubernetes executor now enrolls with the control plane and pulls commands
+over HTTP instead of subscribing to NATS:
+
+- Set `clusterAgentId` (matching `RAVN_CONTROLLER_ID`), `executor.controlPlaneUrl`
+  (`RAVN_ENROLL_ENDPOINT`), and create the `ravn-executor-enroll` Secret with
+  the control plane's `RAVN_ENROLL_TOKEN`.
+- `RAVN_VERIFYING_KEY`, `RAVN_VERIFYING_KEY_FILE`, and `executor.signingKeyFile`
+  (and the old signing-key Secret) are removed; the executor receives its
+  keyring from enrollment.
+
 ## Event identity binding and authenticated publishing ([#178](https://github.com/olafkfreund/ravn-agents/issues/178))
 
 ### Upgrade order
@@ -27,7 +39,19 @@ RAVN_INGEST_ALLOW="system:serviceaccount:ravn-system:ravn-controller=prod;system
 Entries are separated by `;`, and each entry is split at the first `=` into a
 ServiceAccount `sub` and a comma-separated list of allowed hosts (`*` allows any
 host). Events for an unlisted `sub` or host, a nil `agent_id`, or an
-already-enrolled `agent_id` are refused with `403`.
+already-enrolled `agent_id` are refused with `403`, unless that exact id is
+listed for the `sub` as described below.
+
+**With `ravn-k8s-executor` and `/ingest` auth**, the executor enrolls under the
+cluster id the controller publishes with (`RAVN_CONTROLLER_ID`, Helm
+`clusterAgentId`). Add `id:<cluster-uuid>` to the controller's entry, or its
+events are refused with `403` once the executor has enrolled:
+
+```bash
+RAVN_INGEST_ALLOW="system:serviceaccount:ravn-system:ravn-controller=prod,id:<cluster-uuid>"
+```
+
+The entry still needs at least one host. `*` never allows an enrolled id.
 
 ### NATS password
 

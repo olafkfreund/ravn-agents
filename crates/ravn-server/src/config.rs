@@ -169,7 +169,9 @@ pub struct TokenReviewConfig {
 /// ServiceAccount `sub` → hosts it may report for; `*` means any host.
 pub type IngestAllow = HashMap<String, HashSet<String>>;
 
-/// Parse `<sub>=<host>[,<host>];<sub>=*`. Missing is an error while ingest
+/// Parse `<sub>=<host>[,<host>];<sub>=*`. An `id:<uuid>` element beside the
+/// hosts also lets that ServiceAccount report for that enrolled agent id (`*`
+/// never does). Missing is an error while ingest
 /// auth is on, so the endpoint never fails open.
 fn ingest_allow_from_env(
     token: &impl Fn(&str) -> Option<String>,
@@ -188,7 +190,23 @@ fn ingest_allow_from_env(
             !sub.is_empty() && hosts.iter().all(|h| !h.is_empty()),
             "RAVN_INGEST_ALLOW: bad entry {entry:?}, expected <sub>=<host>[,<host>] or <sub>=*"
         );
-        allow.entry(sub.to_string()).or_default().extend(hosts.into_iter().map(String::from));
+        anyhow::ensure!(
+            hosts.iter().any(|h| !h.starts_with("id:")),
+            "RAVN_INGEST_ALLOW: entry {entry:?} lists no host"
+        );
+        let items = allow.entry(sub.to_string()).or_default();
+        for item in hosts {
+            items.insert(match item.strip_prefix("id:") {
+                Some(id) => {
+                    let id = uuid::Uuid::parse_str(id).with_context(|| {
+                        format!("RAVN_INGEST_ALLOW: bad agent id in entry {entry:?}")
+                    })?;
+                    anyhow::ensure!(!id.is_nil(), "RAVN_INGEST_ALLOW: nil agent id in {entry:?}");
+                    format!("id:{id}")
+                }
+                None => item.to_string(),
+            });
+        }
     }
     anyhow::ensure!(
         !ingest_enabled || !allow.is_empty(),
@@ -584,6 +602,15 @@ mod tests {
         // Split at the first `=` only.
         assert!(parse("a=b=c", true).unwrap()["a"].contains("b=c"));
         for bad in ["sa", "=prod", "sa=", "sa=a,", "ok=x;broken"] {
+            assert!(parse(bad, true).is_err(), "{bad}");
+        }
+        let id = "0198C0DE-0000-7000-8000-000000000001";
+        let allow = parse(&format!("sa=prod,id:{id}"), true).unwrap();
+        let canonical = format!("id:{}", id.to_lowercase());
+        assert_eq!(allow["sa"], ["prod".to_string(), canonical].into());
+        // A bad UUID, and an id with no host, would silently do nothing.
+        for bad in ["sa=prod,id:nope", "sa=prod,id:", &format!("sa=id:{id}"),
+            "sa=prod,id:00000000-0000-0000-0000-000000000000"] {
             assert!(parse(bad, true).is_err(), "{bad}");
         }
         assert!(parse("", true).is_err(), "required while ingest auth is on");

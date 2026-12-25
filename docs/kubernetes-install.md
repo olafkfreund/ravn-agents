@@ -170,7 +170,7 @@ kubectl get events -n ravn-test
 | `controller.replicaCount` | Controller replicas (single-leader design) | `1` |
 | `nodeAgent.enabled` | Deploy the per-node DaemonSet | `true` |
 | `nodeAgent.tolerations` | DaemonSet tolerations | tolerate all taints |
-| `executor.enabled` | Deploy the pod-healing executor (#146) | `false` |
+| `executor.enabled` | Deploy the pod-healing executor | `false` |
 | `namespace.create` | Have the chart manage the Namespace object | `false` |
 | `imagePullSecrets` | Image pull secrets | `[]` |
 
@@ -209,6 +209,15 @@ RAVN_INGEST_AUDIENCE=ravn
 RAVN_INGEST_ALLOW="system:serviceaccount:ravn-system:ravn-controller=prod-eu;system:serviceaccount:ravn-system:ravn-node-agent=*"
 ```
 
+When `ravn-k8s-executor` is deployed it enrolls under the cluster id that the
+controller publishes with (`RAVN_CONTROLLER_ID`, Helm `clusterAgentId`). The
+server refuses `/ingest` events for an enrolled id unless the controller's entry
+lists it (`*` does not):
+
+```sh
+RAVN_INGEST_ALLOW="system:serviceaccount:ravn-system:ravn-controller=prod-eu,id:<cluster-uuid>;system:serviceaccount:ravn-system:ravn-node-agent=*"
+```
+
 ### In-cluster control plane
 
 Set `controlPlane.mode: inCluster` and point `controlPlane.ingestUrl` at the
@@ -241,28 +250,37 @@ this mode (no JWKS URL required when running in-cluster).
 - **Audience binding** — the projected token is scoped to audience `ravn`; it
   cannot be presented to any other relying party.
 
-## Executor (supervised pod healing — future, issue #146)
+## Executor (supervised pod healing)
 
-The chart includes a pre-built, disabled slot for the `ravn-executor` component
-that will land in issue #146. When enabled, it acts on pending remediation
-proposals from the control plane by driving typed pod-healing operations
-(eviction, force-delete, annotation updates) under the same Ed25519-signed
-`CommandEnvelope` protocol the host actuator uses.
+The chart includes an opt-in `ravn-k8s-executor` Deployment (`executor.enabled=true`).
+When enabled, it enrolls with the control plane over HTTP, polls for approved
+remediation proposals, verifies each Ed25519-signed `CommandEnvelope` against the
+pinned keyring, and runs typed pod-healing operations (`delete_pod`,
+`restart_deployment`, `pod_state`) under least-privilege RBAC. Bare pods without a
+controller owner are never deleted.
 
-To activate **once #146 ships**:
+Prerequisites:
 
-1. Create the signing-key Secret:
+- The control plane must have enrollment enabled (`RAVN_ENROLL_TOKEN`,
+  `RAVN_CA_CERT`, and `RAVN_CA_KEY`).
+- Choose a cluster UUID (`clusterAgentId`), which is passed to both the
+  controller (`RAVN_CONTROLLER_ID`) and the executor (`RAVN_EXECUTOR_ID`).
+
+To activate:
+
+1. Create the enrollment Secret with the control plane's `RAVN_ENROLL_TOKEN`:
    ```sh
-   kubectl create secret generic ravn-executor-signing-key \
-     --from-file=signing.key=/path/to/verifying.key \
+   kubectl create secret generic ravn-executor-enroll \
+     --from-literal=token=<RAVN_ENROLL_TOKEN> \
      -n ravn-system
    ```
 
 2. Enable in your values:
    ```yaml
+   clusterAgentId: "<cluster-uuid>"
    executor:
      enabled: true
-     signingKeyFile: "/var/run/secrets/ravn-executor/signing.key"
+     controlPlaneUrl: "https://ravn.example.com"
    ```
 
 3. Upgrade the release:
@@ -270,9 +288,10 @@ To activate **once #146 ships**:
    helm upgrade ravn deploy/helm/ravn --namespace ravn-system --values values-prod.yaml
    ```
 
-Until #146 is merged, `executor.enabled=false` is the only safe value. The
-RBAC and Deployment templates are validated by `helm lint` but produce no
-Kubernetes objects while disabled.
+Credentials and the command ledger are stored on a PersistentVolumeClaim
+(`/var/lib/ravn-executor`). Once the executor has enrolled, you can delete the
+`ravn-executor-enroll` Secret. If the PVC is lost or `clusterAgentId` changes,
+delete the old agent in the portal (or recreate the PVC) so it can re-enroll.
 
 ## Raw manifests (kubectl apply)
 

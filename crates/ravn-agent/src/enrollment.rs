@@ -14,8 +14,6 @@ use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use ravn_core::{AgentId, EnrollRequest, EnrollResponse};
 use uuid::Uuid;
 
-use crate::config::Config;
-
 /// On-disk locations of the agent's mTLS and control-plane credentials.
 #[derive(Debug, Clone)]
 pub struct Identity {
@@ -67,44 +65,53 @@ pub fn resolve_agent_id(cred_dir: &Path, current: Uuid, from_env: bool) -> Uuid 
     Identity::in_dir(cred_dir).agent_id().unwrap_or(current)
 }
 
+/// What enrollment needs, from `ravnd`'s config or the K8s executor's
+/// environment.
+#[derive(Clone, Copy)]
+pub struct EnrollParams<'a> {
+    pub cred_dir: &'a Path,
+    pub endpoint: Option<&'a str>,
+    pub bootstrap_token: Option<&'a str>,
+    pub agent_id: Uuid,
+    pub host: &'a str,
+}
+
 /// Ensure the agent holds an mTLS identity (and per-agent token when issued),
 /// enrolling if necessary.
 ///
 /// Returns `Some` when an identity is available (reused or freshly issued) and
 /// `None` when enrollment isn't configured.
-pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
-    let id = Identity::in_dir(&config.cred_dir);
+pub async fn ensure_enrolled(params: &EnrollParams<'_>) -> Result<Option<Identity>> {
+    let id = Identity::in_dir(params.cred_dir);
     let existing_token = id.agent_token();
-    let next_token_path = config.cred_dir.join("agent-token.next");
+    let next_token_path = params.cred_dir.join("agent-token.next");
 
     if id.complete() {
         if (existing_token.is_some()
-            && id.agent_id() == Some(config.agent_id)
+            && id.agent_id() == Some(params.agent_id)
             && !next_token_path.exists())
-            || config.enroll_endpoint.is_none()
-            || config.bootstrap_token.is_none()
+            || params.endpoint.is_none()
+            || params.bootstrap_token.is_none()
         {
-            tracing::info!(dir = %config.cred_dir.display(), "agent credentials present; reusing");
+            tracing::info!(dir = %params.cred_dir.display(), "agent credentials present; reusing");
             return Ok(Some(id));
         }
         tracing::info!(
-            dir = %config.cred_dir.display(),
+            dir = %params.cred_dir.display(),
             "agent credentials missing token or matching agent-id, or pending recovery; re-enrolling"
         );
     }
 
-    let (Some(endpoint), Some(token)) =
-        (config.enroll_endpoint.as_deref(), config.bootstrap_token.as_deref())
-    else {
+    let (Some(endpoint), Some(token)) = (params.endpoint, params.bootstrap_token) else {
         tracing::info!("enrollment not configured; continuing without an mTLS identity");
         return Ok(None);
     };
 
-    std::fs::create_dir_all(&config.cred_dir)
-        .with_context(|| format!("creating credential dir {}", config.cred_dir.display()))?;
+    std::fs::create_dir_all(params.cred_dir)
+        .with_context(|| format!("creating credential dir {}", params.cred_dir.display()))?;
     // Before the POST: a retry after a lost response must present the same id with
     // the same next token. A pending next token still forces re-enrollment.
-    std::fs::write(&id.agent_id_path, config.agent_id.to_string())
+    std::fs::write(&id.agent_id_path, params.agent_id.to_string())
         .with_context(|| format!("writing {}", id.agent_id_path.display()))?;
     let next_token = match std::fs::read_to_string(&next_token_path)
         .ok()
@@ -119,13 +126,13 @@ pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
         }
     };
 
-    let (csr_pem, key_pem) = generate_csr(config.agent_id)?;
+    let (csr_pem, key_pem) = generate_csr(params.agent_id)?;
 
     let url = format!("{}/enroll", endpoint.trim_end_matches('/'));
     let request = EnrollRequest {
         bootstrap_token: token.to_string(),
-        agent_id: AgentId(config.agent_id),
-        host: config.host.clone(),
+        agent_id: AgentId(params.agent_id),
+        host: params.host.to_string(),
         csr_pem,
     };
     let http = reqwest::Client::builder()
@@ -161,20 +168,20 @@ pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
     // provides one, the full keyring (#150); an older control plane sends an
     // empty keyring. Only on first enrollment (#177): an existing pin changes
     // solely through a signed keyring update, never by re-enrolling.
-    if crate::remediation::load_pinned_keyring(&config.cred_dir).is_none() {
-        std::fs::write(config.cred_dir.join("command_pubkey.b64"), &enrolled.command_signing_pubkey)
-            .with_context(|| format!("writing command_pubkey.b64 in {}", config.cred_dir.display()))?;
+    if crate::remediation::load_pinned_keyring(params.cred_dir).is_none() {
+        std::fs::write(params.cred_dir.join("command_pubkey.b64"), &enrolled.command_signing_pubkey)
+            .with_context(|| format!("writing command_pubkey.b64 in {}", params.cred_dir.display()))?;
         if !enrolled.command_keyring.is_empty() {
-            std::fs::write(config.cred_dir.join("command_keyring.json"), &enrolled.command_keyring)
-                .with_context(|| format!("writing command_keyring.json in {}", config.cred_dir.display()))?;
+            std::fs::write(params.cred_dir.join("command_keyring.json"), &enrolled.command_keyring)
+                .with_context(|| format!("writing command_keyring.json in {}", params.cred_dir.display()))?;
         }
     }
     let _ = std::fs::remove_file(&next_token_path);
 
     tracing::info!(
-        agent_id = %config.agent_id,
+        agent_id = %params.agent_id,
         not_after = %enrolled.not_after,
-        dir = %config.cred_dir.display(),
+        dir = %params.cred_dir.display(),
         has_agent_token,
         "enrolled; stored mTLS credentials"
     );
@@ -236,46 +243,32 @@ mod tests {
         dir
     }
 
+    /// Owned [`EnrollParams`].
+    struct TestConfig {
+        cred_dir: PathBuf,
+        agent_id: Uuid,
+        enroll_endpoint: Option<String>,
+        bootstrap_token: Option<String>,
+    }
+
+    impl TestConfig {
+        fn params(&self) -> EnrollParams<'_> {
+            EnrollParams {
+                cred_dir: &self.cred_dir,
+                endpoint: self.enroll_endpoint.as_deref(),
+                bootstrap_token: self.bootstrap_token.as_deref(),
+                agent_id: self.agent_id,
+                host: "test-host",
+            }
+        }
+    }
+
     fn test_config(
         cred_dir: PathBuf,
         enroll_endpoint: Option<String>,
         bootstrap_token: Option<String>,
-    ) -> Config {
-        Config {
-            server_url: "nats://127.0.0.1:14222".into(),
-            agent_id: Uuid::now_v7(),
-            host: "test-host".into(),
-            log: "info".into(),
-            journald_enable: false,
-            journald_min_priority: 4,
-            journald_skip_kernel: false,
-            auth_enable: false,
-            config_drift_paths: vec![],
-            failed_units_enable: false,
-            failed_units_grace_secs: 15,
-            systemd_user_bus: false,
-            updates_enable: false,
-            nix_profile: PathBuf::from("/nix/var/nix/profiles/system"),
-            update_poll_secs: 30,
-            inference_enable: false,
-            inference_endpoint: "http://127.0.0.1:18181".into(),
-            inference_model: "test".into(),
-            inference_timeout_secs: 15,
-            digest_enable: false,
-            digest_interval_secs: 3600,
-            digest_max_events: 100,
-            digest_min_severity: ravn_core::Severity::Info,
-            heartbeat_interval_secs: 15,
-            buffer_path: "outbox.db".into(),
-            buffer_max: 100,
-            enroll_endpoint,
-            bootstrap_token,
-            cred_dir,
-            remediation_enable: false,
-            actuator_socket: PathBuf::from("/run/ravn/actuator.sock"),
-            command_poll_secs: 10,
-            api_token: None,
-        }
+    ) -> TestConfig {
+        TestConfig { cred_dir, agent_id: Uuid::now_v7(), enroll_endpoint, bootstrap_token }
     }
 
     async fn read_request(
@@ -385,7 +378,7 @@ mod tests {
                 .await;
         cfg.enroll_endpoint = Some(endpoint);
 
-        let id = ensure_enrolled(&cfg).await.unwrap().expect("enrolled");
+        let id = ensure_enrolled(&cfg.params()).await.unwrap().expect("enrolled");
         handle.await.unwrap();
 
         assert!(id.token_path.exists(), "agent-token file must be written");
@@ -407,7 +400,7 @@ mod tests {
             spawn_enroll_server(vec![(200, enroll_response_json(cfg.agent_id, None))]).await;
         cfg.enroll_endpoint = Some(endpoint);
 
-        let id = ensure_enrolled(&cfg).await.unwrap().expect("enrolled");
+        let id = ensure_enrolled(&cfg.params()).await.unwrap().expect("enrolled");
         handle.await.unwrap();
 
         assert!(id.complete());
@@ -435,7 +428,7 @@ mod tests {
         .await;
         cfg.enroll_endpoint = Some(endpoint);
 
-        let id = ensure_enrolled(&cfg).await.unwrap().expect("re-enrolled");
+        let id = ensure_enrolled(&cfg.params()).await.unwrap().expect("re-enrolled");
         handle.await.unwrap();
         assert_eq!(id.agent_token().as_deref(), Some("upgraded-tok"));
         let mode = std::fs::metadata(&id.token_path).unwrap().permissions().mode() & 0o777;
@@ -444,7 +437,7 @@ mod tests {
         assert!(!seen.lock().await[0].contains_key("x-ravn-agent-token"));
 
         // Second call has both complete cert and agent token — must reuse without HTTP.
-        let id2 = ensure_enrolled(&cfg).await.unwrap().expect("reused");
+        let id2 = ensure_enrolled(&cfg.params()).await.unwrap().expect("reused");
         assert_eq!(id2.agent_token().as_deref(), Some("upgraded-tok"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -458,7 +451,7 @@ mod tests {
         std::fs::write(&existing.ca_path, "a").unwrap();
 
         let cfg = test_config(dir.clone(), Some("http://127.0.0.1:1".into()), None);
-        let id = ensure_enrolled(&cfg).await.unwrap().expect("reused");
+        let id = ensure_enrolled(&cfg.params()).await.unwrap().expect("reused");
         assert!(id.complete());
         assert_eq!(id.agent_token(), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -468,7 +461,7 @@ mod tests {
     async fn unconfigured_enrollment_without_creds_returns_none() {
         let dir = test_dir("unconfigured");
         let cfg = test_config(dir.clone(), None, None);
-        assert!(ensure_enrolled(&cfg).await.unwrap().is_none());
+        assert!(ensure_enrolled(&cfg.params()).await.unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -487,7 +480,7 @@ mod tests {
         .await;
         cfg.enroll_endpoint = Some(endpoint);
 
-        let id = ensure_enrolled(&cfg).await.unwrap().expect("re-enrolled");
+        let id = ensure_enrolled(&cfg.params()).await.unwrap().expect("re-enrolled");
         handle.await.unwrap();
 
         let headers = seen.lock().await;
@@ -548,7 +541,7 @@ mod tests {
         write_private(&existing.token_path, "existing-tok").unwrap();
         std::fs::write(&existing.agent_id_path, cfg.agent_id.to_string()).unwrap();
 
-        let id = ensure_enrolled(&cfg).await.unwrap().expect("reused");
+        let id = ensure_enrolled(&cfg.params()).await.unwrap().expect("reused");
         assert_eq!(id.agent_token().as_deref(), Some("existing-tok"));
         assert_eq!(id.agent_id(), Some(cfg.agent_id));
         let _ = std::fs::remove_dir_all(&dir);
@@ -572,7 +565,7 @@ mod tests {
         .await;
         cfg.enroll_endpoint = Some(endpoint);
 
-        let id = ensure_enrolled(&cfg).await.unwrap().expect("re-enrolled");
+        let id = ensure_enrolled(&cfg.params()).await.unwrap().expect("re-enrolled");
         assert_eq!(
             seen.lock().await.len(),
             1,
@@ -604,7 +597,7 @@ mod tests {
         .await;
         cfg.enroll_endpoint = Some(endpoint);
 
-        let id = ensure_enrolled(&cfg).await.unwrap().expect("re-enrolled");
+        let id = ensure_enrolled(&cfg.params()).await.unwrap().expect("re-enrolled");
         assert_eq!(
             seen.lock().await.len(),
             1,
@@ -631,7 +624,7 @@ mod tests {
         let (endpoint, _seen, handle) = spawn_enroll_server(vec![(200, body)]).await;
         cfg.enroll_endpoint = Some(endpoint);
 
-        ensure_enrolled(&cfg).await.unwrap().expect("enrolled");
+        ensure_enrolled(&cfg.params()).await.unwrap().expect("enrolled");
         handle.await.unwrap();
 
         assert_eq!(std::fs::read_to_string(dir.join("command_keyring.json")).unwrap(), pinned);
@@ -651,12 +644,12 @@ mod tests {
         .await;
         cfg.enroll_endpoint = Some(endpoint);
 
-        assert!(ensure_enrolled(&cfg).await.is_err(), "first 500 response must error");
+        assert!(ensure_enrolled(&cfg.params()).await.is_err(), "first 500 response must error");
         assert!(next_path.exists(), "failed enrollment must leave agent-token.next on disk");
         let mode = std::fs::metadata(&next_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "agent-token.next must be mode 0600");
 
-        let id = ensure_enrolled(&cfg).await.unwrap().expect("enrolled on retry");
+        let id = ensure_enrolled(&cfg.params()).await.unwrap().expect("enrolled on retry");
         handle.await.unwrap();
 
         let headers = seen.lock().await;
@@ -691,11 +684,11 @@ mod tests {
         cfg.enroll_endpoint = Some(endpoint);
         let first_id = cfg.agent_id;
 
-        assert!(ensure_enrolled(&cfg).await.is_err());
+        assert!(ensure_enrolled(&cfg.params()).await.is_err());
         // Restart with RAVN_AGENT_ID unset: a fresh id is generated, then resolved.
         cfg.agent_id = resolve_agent_id(&dir, Uuid::now_v7(), false);
         assert_eq!(cfg.agent_id, first_id, "restart must keep the id of the pending enrollment");
-        ensure_enrolled(&cfg).await.unwrap().expect("enrolled on retry");
+        ensure_enrolled(&cfg.params()).await.unwrap().expect("enrolled on retry");
         handle.await.unwrap();
 
         let headers = seen.lock().await;
@@ -727,7 +720,7 @@ mod tests {
         cfg.enroll_endpoint = Some(endpoint);
         std::fs::write(&existing.agent_id_path, cfg.agent_id.to_string()).unwrap();
 
-        let id = ensure_enrolled(&cfg).await.unwrap().expect("re-enrolled");
+        let id = ensure_enrolled(&cfg.params()).await.unwrap().expect("re-enrolled");
         {
             let headers = seen.lock().await;
             assert_eq!(headers.len(), 1, "pending agent-token.next must trigger re-enrollment");

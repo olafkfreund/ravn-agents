@@ -187,6 +187,9 @@ Enable it on the server:
 | `RAVN_INFERENCE_API_KEY` / `_FILE` | Optional bearer key for the endpoint | — |
 | `RAVN_INFERENCE_TIMEOUT_SECS` | Per-request timeout | `30` |
 
+Event text is redacted before it is sent to this endpoint: `[REDACTED]`
+replaces passwords, tokens and keys (see [SECURITY.md](../SECURITY.md)).
+
 Only `kube_workload` / `kube_node` events without an existing explanation are
 enriched (host-agent events already carry their own). Outcomes are counted in
 `ravn_explanations_generated_total` / `ravn_explanation_errors_total`.

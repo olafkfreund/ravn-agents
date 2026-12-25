@@ -2521,6 +2521,7 @@ name = "ravn-core"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "regex",
  "schemars 0.8.22",
  "serde",
  "serde_json",

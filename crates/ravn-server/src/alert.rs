@@ -197,7 +197,7 @@ pub async fn ingest_alerts(
         };
         let ev = &message.event;
         let new = db::claim_alert(&mut *tx, &fingerprint, ev.id, ev.occurred_at).await?
-            && db::insert_message(&mut *tx, &message).await?;
+            && db::insert_message(&mut *tx, &message, None).await?;
         tx.commit().await?;
         if !new {
             continue;

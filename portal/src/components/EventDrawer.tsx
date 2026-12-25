@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import type { StoredEvent } from "../lib/api";
 import { absoluteTime, severityMeta, severityVar, sourceLabel } from "../lib/format";
+import { SilencedBadge } from "./EventsTable";
 
 function Field({ label, value, mono = true }: { label: string; value: string; mono?: boolean }) {
   return (
@@ -42,6 +43,7 @@ export function EventDrawer({ event, onClose }: { event: StoredEvent | null; onC
             <div className="flex items-center gap-2">
               <span className={`text-xs font-semibold uppercase tracking-wide ${m.text}`}>{m.label}</span>
               <span className="font-mono text-[11px] text-fg-mute">· {sourceLabel(event.source)}</span>
+              <SilencedBadge by={event.silenced_by} />
             </div>
             <h2 className="mt-1 font-display text-xl font-bold leading-snug">{event.title}</h2>
           </div>

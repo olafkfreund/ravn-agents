@@ -17,6 +17,19 @@ function SevPill({ severity }: { severity: string }) {
   );
 }
 
+/** Marks an event an operator silence quieted at ingest (#233). */
+export function SilencedBadge({ by }: { by?: string | null }) {
+  if (!by) return null;
+  return (
+    <span
+      title={`silenced by ${by}`}
+      className="ml-2 inline-flex rounded-full border border-line bg-surface-2 px-2 py-0.5 align-middle font-mono text-[10px] uppercase tracking-wider text-fg-mute"
+    >
+      silenced
+    </span>
+  );
+}
+
 export function EventsTable({ events, selectedId, onSelect }: Props) {
   return (
     <>
@@ -51,6 +64,7 @@ export function EventsTable({ events, selectedId, onSelect }: Props) {
                 </td>
                 <td className="px-4 py-3 align-top">
                   <span className="font-medium text-fg group-hover:text-accent">{e.title}</span>
+                  <SilencedBadge by={e.silenced_by} />
                 </td>
                 <td className="px-4 py-3 align-top">
                   <span className="font-mono text-xs text-fg-dim">{sourceLabel(e.source)}</span>
@@ -82,7 +96,10 @@ export function EventsTable({ events, selectedId, onSelect }: Props) {
                 <SevPill severity={e.severity} />
                 <span className="font-mono text-[11px] text-fg-mute">{relativeTime(e.occurred_at)}</span>
               </div>
-              <p className="mt-1.5 font-medium text-fg">{e.title}</p>
+              <p className="mt-1.5 font-medium text-fg">
+                {e.title}
+                <SilencedBadge by={e.silenced_by} />
+              </p>
               <p className="mt-0.5 font-mono text-xs text-fg-mute">
                 {sourceLabel(e.source)} · {e.host}
               </p>

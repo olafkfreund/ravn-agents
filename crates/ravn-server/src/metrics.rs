@@ -21,6 +21,7 @@
 //! - `ravn_inference_latency_seconds` — histogram of successful inference calls
 //! - `ravn_inference_timeouts_total` — inference calls that exceeded the deadline
 //! - `ravn_command_channel_errors_total` — failures enqueuing / delivering commands
+//! - `ravn_notifications_total{outcome}` — outbound notifications: sent / failed / dropped (#231)
 
 use prometheus::{
     Encoder, Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
@@ -64,6 +65,8 @@ pub struct Metrics {
     pub inference_timeouts: IntCounter,
     /// Failures on the command channel (build / enqueue / delivery errors).
     pub command_channel_errors: IntCounter,
+    /// Outbound notifications by outcome: `sent`, `failed`, `dropped` (#231).
+    pub notifications: IntCounterVec,
 }
 
 impl Metrics {
@@ -154,6 +157,14 @@ impl Metrics {
             "Failures on the remediation command channel (build / enqueue / delivery)",
         )
         .expect("valid metric");
+        let notifications = IntCounterVec::new(
+            Opts::new(
+                "ravn_notifications_total",
+                "Outbound notifications by outcome (#231)",
+            ),
+            &["outcome"],
+        )
+        .expect("valid metric");
 
         // ── register ──────────────────────────────────────────────────────────
         for m in [
@@ -172,6 +183,7 @@ impl Metrics {
             Box::new(inference_latency_seconds.clone()),
             Box::new(inference_timeouts.clone()),
             Box::new(command_channel_errors.clone()),
+            Box::new(notifications.clone()),
         ] {
             registry.register(m).expect("metric registered once");
         }
@@ -193,6 +205,7 @@ impl Metrics {
             inference_latency_seconds,
             inference_timeouts,
             command_channel_errors,
+            notifications,
         }
     }
 

@@ -1,0 +1,45 @@
+# Example notification routing (#231). Point RAVN_NOTIFY_FILE at a file like
+# this one; unset, the control plane sends nothing. A set but missing or
+# invalid file stops the server at start, naming the sink or route at fault.
+#
+# Three kinds are sent:
+#   - `event`    every newly stored event (replays and late explanations are not);
+#   - `proposal` a remediation waiting for approval;
+#   - `auto`     a remediation that was auto-executed.
+#
+# Delivery is at most once: no retry, no outbox. A full queue (256) or a sink
+# that fails or takes over 10 s drops the notification and counts it in
+# ravn_notifications_total{outcome="sent|failed|dropped"}.
+#
+# Only redacted text leaves the server: the host and a one-line title.
+# Tokens come only from `token_file` (a systemd credential, an agenix or a
+# Kubernetes secret mount); a token needs an https URL unless the host is
+# localhost or a loopback address. URLs and tokens are never logged.
+
+# A generic webhook: one JSON POST per notification with
+# source, kind, severity, host, title, event_id, proposal_id and occurred_at.
+[[sink]]
+name = "ops-webhook"
+kind = "webhook"
+url = "https://hooks.example.com/ravn"
+# token_file = "/run/credentials/ravn-server.service/notify-ops"   # sent as Authorization: Bearer
+
+# An ntfy topic: body "<host>: <title>", a Title header and Priority 1-5
+# for info..critical.
+[[sink]]
+name = "ntfy"
+kind = "ntfy"
+url = "https://ntfy.sh/ravn-example-topic"
+# token_file = "/run/credentials/ravn-server.service/ntfy"
+
+# Routes: every matching route counts, one copy per sink. An absent field
+# matches everything; `host` is a glob as in the remediation policy.
+[[route]]
+sink = "ntfy"
+kinds = ["proposal", "auto"]
+
+[[route]]
+sink = "ops-webhook"
+kinds = ["event"]
+min_severity = "error"
+# host = "web-*"

@@ -285,7 +285,7 @@ impl PolicyEngine {
 /// Minimal glob match supporting `*` (any run, including empty) and `?` (one
 /// char) — enough for host scopes like `web-*` or `*.prod` without pulling in a
 /// glob dependency. Matching is over bytes; hostnames are ASCII.
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let (p, t) = (pattern.as_bytes(), text.as_bytes());
     // Classic two-pointer wildcard match with backtracking on `*`.
     let (mut pi, mut ti) = (0, 0);

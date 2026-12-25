@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 use crate::command::CommandSigner;
 use crate::db::{self, Decided, ResultOutcome, Transition};
+use crate::notify::{Kind, Notification};
 use crate::policy::{BlastLimits, Hold, PolicyDecision};
 
 // ---------------------------------------------------------------------------
@@ -178,7 +179,7 @@ pub fn validate_event_path(path: &str) -> bool {
     )
 }
 
-fn severity_str(s: ravn_core::Severity) -> &'static str {
+pub(crate) fn severity_str(s: ravn_core::Severity) -> &'static str {
     use ravn_core::Severity::*;
     match s {
         Info => "info",
@@ -716,10 +717,11 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
             state.metrics.record_remediation_proposed("approve");
             if let Some(id) = state.remediations.insert(proposal, signature).await {
                 tracing::info!(proposal = %id, template = %template_id, host = %event.host, "remediation proposed (awaiting approval)");
+                state.notify(|| Notification::remediation(Kind::Proposal, event, id, &template_id));
             }
         }
         PolicyDecision::Auto => {
-            auto_execute(
+            if let Some(id) = auto_execute(
                 state,
                 template,
                 proposal,
@@ -728,6 +730,9 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
                 signature,
             )
             .await
+            {
+                state.notify(|| Notification::remediation(Kind::Auto, event, id, &template_id));
+            }
         }
     }
 }
@@ -735,7 +740,7 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
 /// Emit a synthetic Ravn event that records a circuit-breaker trip as a
 /// first-class fleet event (#149). Self-observability: Ravn alerts on itself.
 /// Best-effort — never panics or blocks the ingestion path.
-fn emit_breaker_trip_event(
+pub(crate) fn emit_breaker_trip_event(
     state: &crate::state::AppState,
     host: &str,
     template_id: &str,
@@ -765,6 +770,7 @@ fn emit_breaker_trip_event(
     // for an in-memory self-observability ping).
     let stored = crate::db::synthetic_event_to_stored(&event);
     let _ = state.events_tx.send(stored);
+    state.notify(|| Notification::event(&event));
     tracing::warn!(
         host,
         template = template_id,
@@ -775,6 +781,7 @@ fn emit_breaker_trip_event(
 /// Sign, record and queue a policy-auto-approved remediation. Best-effort: a
 /// build failure is logged and dropped (it must never disturb ingestion).
 /// #149: build failures increment `ravn_command_channel_errors_total`.
+/// The proposal id when it was recorded (#231 notifies on it).
 async fn auto_execute(
     state: &crate::state::AppState,
     template: &Template,
@@ -782,7 +789,7 @@ async fn auto_execute(
     template_id: &str,
     host: &str,
     fault_signature: String,
-) {
+) -> Option<Uuid> {
     let envelope = match build_command(
         &proposal,
         template,
@@ -794,7 +801,7 @@ async fn auto_execute(
         Err(e) => {
             tracing::warn!(%e, template = %template_id, host, "could not build auto-remediation command");
             state.metrics.command_channel_errors.inc();
-            return;
+            return None;
         }
     };
     let command_id = envelope.command_id;
@@ -802,7 +809,7 @@ async fn auto_execute(
         .remediations
         .insert_auto_approved(proposal, &envelope, fault_signature, state.policy.limits())
         .await;
-    record_auto_outcome(state, outcome, command_id, template_id, host);
+    record_auto_outcome(state, outcome, command_id, template_id, host)
 }
 
 /// Count and report what became of an auto decision (#149, #229).
@@ -812,11 +819,12 @@ pub(crate) fn record_auto_outcome(
     command_id: Uuid,
     template_id: &str,
     host: &str,
-) {
+) -> Option<Uuid> {
     match outcome {
         AutoOutcome::Queued(id) => {
             state.metrics.record_remediation_proposed("auto");
             tracing::info!(proposal = %id, %command_id, template = %template_id, host, "remediation auto-executed by policy");
+            return Some(id);
         }
         AutoOutcome::Held(h) => {
             state.metrics.record_remediation_proposed("approve");
@@ -826,6 +834,7 @@ pub(crate) fn record_auto_outcome(
         AutoOutcome::Skipped => {}
         AutoOutcome::Failed => state.metrics.circuit_breaker_overflow.inc(),
     }
+    None
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────

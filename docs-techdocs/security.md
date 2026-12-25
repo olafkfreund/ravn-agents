@@ -89,8 +89,10 @@ sandbox:
   `RAVN_INGEST_ALLOW` (a compromised ServiceAccount can still invent
   non-enrolled agent IDs for its allowed hosts, and report as any enrolled ID an
   admin listed for it with `id:<uuid>`, and all node-agent pods share
-  one rate-limit bucket); holders of the NATS password—or local processes on a
-  NixOS control plane with default loopback NATS—can still publish as anyone.
+  one rate-limit bucket). NATS ingest refuses enrolled agent ids (#246)
+  unless an admin lists them in `RAVN_NATS_TRUSTED_IDS`; holders of the NATS
+  credential—or local processes on a control plane with the default loopback
+  NATS—can still publish as any id that is not enrolled, with any host.
 - **CORS is not CSRF protection** (follow-up to
   [#210](https://github.com/olafkfreund/ravn-agents/issues/210)). With no admin
   or viewer token and no OIDC configured, a web page on any origin, opened in a
@@ -101,8 +103,8 @@ sandbox:
   With a token or OIDC configured, both need the credential.
 - **No mTLS.** Enrollment issues each agent a client certificate, but nothing
   presents or verifies it. Over HTTP, agents authenticate with their per-agent
-  bearer token; over NATS, the agent's default transport, there is no per-agent
-  credential (see #178 above). Not implemented; no issue yet.
+  bearer token; over NATS there is no per-agent credential, and an enrolled
+  agent refuses NATS (#246; see #178 above). Not implemented; no issue yet.
 - **Policy and template files are not signed.** Only command envelopes are.
   Whoever can write the control plane's policy file or templates directory
   decides what may run; protect them with file permissions. Not implemented; no

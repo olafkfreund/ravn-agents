@@ -292,6 +292,12 @@ async fn main() -> anyhow::Result<()> {
 
     let metrics = std::sync::Arc::new(metrics::Metrics::new());
 
+    if !config.nats_trusted_ids.is_empty() {
+        tracing::warn!(
+            count = config.nats_trusted_ids.len(),
+            "RAVN_NATS_TRUSTED_IDS: NATS may publish as these enrolled agents"
+        );
+    }
     let app_state = AppState {
         prepare_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(state::PREPARE_CONCURRENCY)),
         explain_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(state::EXPLAIN_CONCURRENCY)),
@@ -311,6 +317,7 @@ async fn main() -> anyhow::Result<()> {
         ingest_auth,
         ingest_token_review,
         ingest_allow: std::sync::Arc::new(config.ingest_allow.clone()),
+        nats_trusted_ids: std::sync::Arc::new(config.nats_trusted_ids.clone()),
         inference,
         user_auth,
         oidc_public,

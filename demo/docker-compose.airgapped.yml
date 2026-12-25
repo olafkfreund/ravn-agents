@@ -132,7 +132,8 @@ services:
     networks: [ravn-airgap]
     command: ["ravnd"]
     environment:
-      RAVN_SERVER_URL: nats://nats:4222
+      # An enrolled agent publishes over HTTP with its own token (#246).
+      RAVN_SERVER_URL: http://control-plane:8080
       RAVN_HOST: airgap-agent
       RUST_LOG: info
 

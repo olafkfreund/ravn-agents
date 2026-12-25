@@ -43,6 +43,9 @@ pub struct Config {
     /// Hosts each ingest ServiceAccount may report for (#178).
     /// `RAVN_INGEST_ALLOW`, required when ingest auth is configured.
     pub ingest_allow: IngestAllow,
+    /// Enrolled agent ids that may still publish over NATS (#246).
+    /// `RAVN_NATS_TRUSTED_IDS`, comma separated; empty by default.
+    pub nats_trusted_ids: HashSet<uuid::Uuid>,
     /// Origins that may call the API from a browser (#210). `RAVN_CORS_ORIGINS`,
     /// comma separated; empty: no CORS headers.
     pub cors_origins: Vec<HeaderValue>,
@@ -302,6 +305,22 @@ fn ingest_allow_from_env(
     Ok(allow)
 }
 
+/// `RAVN_NATS_TRUSTED_IDS` (#246): enrolled agent ids that may still publish
+/// over NATS, comma separated. A bad or nil entry is an error.
+fn nats_trusted_ids_from_env(raw: Option<&str>) -> anyhow::Result<HashSet<uuid::Uuid>> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let id = uuid::Uuid::parse_str(s)
+                .with_context(|| format!("RAVN_NATS_TRUSTED_IDS: {s:?} is not a UUID"))?;
+            anyhow::ensure!(!id.is_nil(), "RAVN_NATS_TRUSTED_IDS: nil agent id");
+            Ok(id)
+        })
+        .collect()
+}
+
 /// Source of the OIDC JWKS document.
 #[derive(Debug, Clone)]
 pub enum JwksSource {
@@ -439,6 +458,8 @@ impl Config {
             &token,
             ingest_auth.is_some() || ingest_token_review.is_some(),
         )?;
+        let nats_trusted_ids =
+            nats_trusted_ids_from_env(token("RAVN_NATS_TRUSTED_IDS").as_deref())?;
         let cors_origins = parse_cors_origins(token("RAVN_CORS_ORIGINS").as_deref())?;
         let inference = Self::inference_from_env(&token)?;
         let oidc = Self::oidc_from_env(&token)?;
@@ -531,6 +552,7 @@ impl Config {
             ingest_auth,
             ingest_token_review,
             ingest_allow,
+            nats_trusted_ids,
             cors_origins,
             inference,
             oidc,
@@ -900,6 +922,23 @@ mod tests {
         }
         assert!(parse("", true).is_err(), "required while ingest auth is on");
         assert!(parse("", false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn nats_trusted_ids_parse_and_fail_closed() {
+        assert!(nats_trusted_ids_from_env(None).unwrap().is_empty());
+        assert!(nats_trusted_ids_from_env(Some(" , ")).unwrap().is_empty());
+        let [a, b] = [uuid::Uuid::now_v7(), uuid::Uuid::now_v7()];
+        let ids = nats_trusted_ids_from_env(Some(&format!(" {a} ,{b},"))).unwrap();
+        assert_eq!(ids, [a, b].into());
+        let error = nats_trusted_ids_from_env(Some(&format!("{a},nope")))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("RAVN_NATS_TRUSTED_IDS") && error.contains("\"nope\""),
+            "{error}"
+        );
+        assert!(nats_trusted_ids_from_env(Some(&uuid::Uuid::nil().to_string())).is_err());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 230
 author: olafkfreund
 intent: intent/2026-12-25-230-scoped-policy.md

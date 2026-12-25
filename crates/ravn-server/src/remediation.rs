@@ -25,7 +25,7 @@ use std::path::Path;
 use chrono::{Duration, Utc};
 use ravn_core::{
     is_valid_k8s_label, ActionResult, ApprovalRef, CommandEnvelope, Event, Payload,
-    RemediationProposal, RemediationRecord, Template,
+    RemediationProposal, RemediationRecord, RiskTier, Template,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -607,6 +607,8 @@ pub struct RemediationStore {
     pool: PgPool,
     proposal_ttl_secs: i64,
     soak_secs: i64,
+    /// Least tier needing two different approvers (#245); `None`: one.
+    second_approver: Option<RiskTier>,
 }
 
 /// Default of `RAVN_PROPOSAL_TTL_SECS`: one hour.
@@ -621,7 +623,14 @@ impl RemediationStore {
             pool,
             proposal_ttl_secs: DEFAULT_PROPOSAL_TTL_SECS,
             soak_secs: DEFAULT_SOAK_SECS,
+            second_approver: None,
         }
+    }
+
+    /// Least tier whose approval needs a second, different approver (#245).
+    pub fn with_second_approver(mut self, tier: Option<RiskTier>) -> Self {
+        self.second_approver = tier;
+        self
     }
 
     /// How long after a success the same fault counts as a recurrence (#234).
@@ -707,7 +716,14 @@ impl RemediationStore {
 
     /// Record approval and queue the signed command, atomically.
     pub async fn approve(&self, id: Uuid, envelope: &CommandEnvelope) -> anyhow::Result<Decided> {
-        db::approve_remediation(&self.pool, id, envelope, self.proposal_ttl_secs).await
+        db::approve_remediation(
+            &self.pool,
+            id,
+            envelope,
+            self.proposal_ttl_secs,
+            self.second_approver,
+        )
+        .await
     }
 
     /// Record a rejection of a pending proposal.
@@ -2089,6 +2105,143 @@ pub(crate) mod tests {
             Decided::NotFound
         );
         assert!(b.insert(again(&p), String::new()).await.is_some());
+    }
+
+    async fn pending(store: &RemediationStore) -> RemediationProposal {
+        let p = fault();
+        assert!(store.insert(p.clone(), String::new()).await.is_some());
+        p
+    }
+
+    /// `user`'s approval of `p` at `tier`. No shipped template is guarded, and
+    /// the store does not re-verify the signature, so the tier is set here.
+    fn approval(p: &RemediationProposal, tier: RiskTier, user: &str) -> CommandEnvelope {
+        let by = ApprovalRef::Human {
+            user: user.into(),
+            approved_at: Utc::now(),
+        };
+        CommandEnvelope {
+            risk_tier: tier,
+            ..envelope(p, &signer(), by)
+        }
+    }
+
+    async fn approvers(pool: &PgPool, p: &RemediationProposal) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT kind, actor FROM remediation_transitions
+             WHERE proposal_id = $1 AND kind IN ('first_approval', 'approved') ORDER BY id",
+        )
+        .bind(p.id)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// #245 O3/O4: at or above the tier, two different identities must approve.
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn second_approver_must_differ() {
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let store =
+            RemediationStore::new(pool.clone()).with_second_approver(Some(RiskTier::Guarded));
+        let p = pending(&store).await;
+        let approve = |user: &str| {
+            let env = approval(&p, RiskTier::Guarded, user);
+            let store = &store;
+            async move { store.approve(p.id, &env).await }
+        };
+        // A shared credential counts as neither approver: its holder may be either.
+        let shared = ["token:admin-token", "insecure"];
+        for actor in shared {
+            assert_eq!(
+                approve(actor).await.unwrap(),
+                Decided::NamedApproverRequired
+            );
+        }
+        assert_eq!(approve("user:a").await.unwrap(), Decided::AwaitingSecond);
+        assert_eq!(decision_state(&pool, &p).await, "pending");
+        assert_eq!(count(&pool, "remediation_commands", p.id).await, 0);
+        for actor in shared {
+            assert_eq!(
+                approve(actor).await.unwrap(),
+                Decided::NamedApproverRequired
+            );
+        }
+        assert_eq!(count(&pool, "remediation_commands", p.id).await, 0);
+        assert_eq!(approve("user:a").await.unwrap(), Decided::SameApprover);
+        assert_eq!(count(&pool, "remediation_commands", p.id).await, 0);
+        assert_eq!(approve("user:b").await.unwrap(), Decided::Done);
+        assert_eq!(decision_state(&pool, &p).await, "approved");
+        assert_eq!(count(&pool, "remediation_commands", p.id).await, 1);
+        assert_eq!(
+            approvers(&pool, &p).await,
+            [
+                ("first_approval".to_string(), "user:a".to_string()),
+                ("approved".to_string(), "user:b".to_string())
+            ]
+        );
+        // Below the tier one approval is enough.
+        let safe = pending(&store).await;
+        assert_eq!(
+            store
+                .approve(safe.id, &approval(&safe, RiskTier::Safe, "user:a"))
+                .await
+                .unwrap(),
+            Decided::Done
+        );
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// #245 O3: the row lock lets exactly one of concurrent approvals queue.
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn concurrent_approvals_queue_one() {
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let store =
+            RemediationStore::new(pool.clone()).with_second_approver(Some(RiskTier::Guarded));
+        let guarded = |p: &RemediationProposal, user: &str| approval(p, RiskTier::Guarded, user);
+        // Open the connections up front so both approvals' transactions really
+        // overlap; otherwise the second is still connecting while the first commits.
+        let warm = tokio::try_join!(pool.acquire(), pool.acquire(), pool.acquire()).unwrap();
+        drop(warm);
+
+        // (a) Two first approvals at once: one records, the other completes.
+        // Repeated: one overlap can miss the race.
+        for _ in 0..5 {
+            let p = pending(&store).await;
+            let (ea, eb) = (guarded(&p, "user:a"), guarded(&p, "user:b"));
+            let (a, b) = tokio::join!(store.approve(p.id, &ea), store.approve(p.id, &eb));
+            let mut got = [a.unwrap(), b.unwrap()];
+            got.sort_by_key(|d| *d == Decided::Done);
+            assert_eq!(got, [Decided::AwaitingSecond, Decided::Done]);
+            assert_eq!(count(&pool, "remediation_commands", p.id).await, 1);
+            let kinds: Vec<String> = approvers(&pool, &p)
+                .await
+                .into_iter()
+                .map(|r| r.0)
+                .collect();
+            assert_eq!(kinds, ["first_approval", "approved"]);
+        }
+
+        // (b) Two second approvals at once: one queues, the other is refused.
+        let p = pending(&store).await;
+        assert_eq!(
+            store.approve(p.id, &guarded(&p, "user:a")).await.unwrap(),
+            Decided::AwaitingSecond
+        );
+        let (eb, ec) = (guarded(&p, "user:b"), guarded(&p, "user:c"));
+        let (b, c) = tokio::join!(store.approve(p.id, &eb), store.approve(p.id, &ec));
+        let mut got = [b.unwrap(), c.unwrap()];
+        got.sort_by_key(|d| *d == Decided::Done);
+        assert_eq!(got, [Decided::NotPending, Decided::Done]);
+        assert_eq!(count(&pool, "remediation_commands", p.id).await, 1);
+        let approved = approvers(&pool, &p)
+            .await
+            .into_iter()
+            .filter(|r| r.0 == "approved")
+            .count();
+        assert_eq!(approved, 1);
+        drop_scratch_db(admin, pool, name).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

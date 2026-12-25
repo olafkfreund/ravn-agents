@@ -28,6 +28,26 @@ No action needed; read this before you upgrade a large installation.
   `ravn-server audit verify`. See
   [Export and check the audit history](operations-backup.md#export-and-check-the-audit-history).
 
+## An operator role and a second approver ([#245](https://github.com/olafkfreund/ravn-agents/issues/245))
+
+No action needed: with neither new variable set, roles and approval work as
+before. See `SECURITY.md`.
+
+- `RAVN_OIDC_OPERATOR_GROUP` (Helm `server.oidc.operatorGroup`): members may
+  approve and reject remediations but not change settings, control or agents.
+  `/api/me` can now answer `operator`.
+- `RAVN_SECOND_APPROVER_TIER` (`guarded` or `dangerous`; any other value stops
+  the server at start): a proposal at or above that tier needs two named OIDC
+  users. The first approval answers **202** `{"approved": false,
+  "awaiting_second_approver": true}` and queues nothing, so scripts that take
+  any 2xx as "queued" are wrong; static tokens, `insecure` and `ravn-mcp` with
+  a static token get 403 on such a proposal.
+- Set the tier only once every replica runs this version: an older replica
+  queues on the first approval.
+- To roll back, unset both variables: the old server ignores them, so
+  operators get viewer access. A `first_approval` row left in
+  `remediation_transitions` is inert: the old server approves on the next click.
+
 ## Signed templates and policy ([#244](https://github.com/olafkfreund/ravn-agents/issues/244))
 
 No action needed; signing is opt-in.

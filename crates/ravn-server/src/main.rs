@@ -165,6 +165,7 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!(
                 issuer = %cfg.issuer,
                 admin_group = cfg.admin_group.as_deref().unwrap_or("<none>"),
+                operator_group = cfg.operator_group.as_deref().unwrap_or("<none>"),
                 "portal user OIDC enabled (bearer JWT + RBAC)"
             );
             let public = OidcPublic {
@@ -242,6 +243,7 @@ async fn main() -> anyhow::Result<()> {
     let remediations = std::sync::Arc::new(
         remediation::RemediationStore::new(pool.clone())
             .with_proposal_ttl(config.proposal_ttl_secs)
+            .with_second_approver(config.second_approver_tier)
             .with_soak_secs(config.soak_secs),
     );
 
@@ -503,6 +505,7 @@ async fn build_user_auth(cfg: &OidcConfig) -> anyhow::Result<UserAuth> {
         jwks,
         cfg.groups_claim.clone(),
         cfg.admin_group.clone(),
+        cfg.operator_group.clone(),
         cfg.viewer_group.clone(),
     ))
 }

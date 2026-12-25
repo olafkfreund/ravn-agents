@@ -205,7 +205,9 @@ export function Remediations() {
   const [historyFilter, setHistoryFilter] = useState<"all" | "auto" | "manual" | "rejected">("all");
   const [selectedRecord, setSelectedRecord] = useState<RemediationRecord | null>(null);
 
-  const isAdmin = roleQ.data === "admin";
+  const canDecide = roleQ.data === "admin" || roleQ.data === "operator";
+  // The proposal whose approval is recorded and awaits a second approver.
+  const [awaitingSecond, setAwaitingSecond] = useState<string | null>(null);
   const pending = useMemo(() => (pendingQ.data ?? []).filter(isPending), [pendingQ.data]);
   const history = useMemo(
     () => (historyQ.data?.pages.flat() ?? []).filter((r) => !isPending(r)),
@@ -233,7 +235,10 @@ export function Remediations() {
 
   const approve = useMutation({
     mutationFn: approveRemediation,
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["remediations"] }),
+    onSuccess: (awaiting, id) => {
+      setAwaitingSecond(awaiting ? id : null);
+      return qc.invalidateQueries({ queryKey: ["remediations"] });
+    },
   });
   const reject = useMutation({
     mutationFn: rejectRemediation,
@@ -271,10 +276,10 @@ export function Remediations() {
         </div>
       )}
 
-      {!isAdmin && roleQ.data && (
+      {!canDecide && roleQ.data && (
         <div className="rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm text-fg-mute">
           You’re signed in as <span className="text-fg">viewer</span> — approving and rejecting
-          requires the admin role.
+          requires the operator or admin role.
         </div>
       )}
 
@@ -335,14 +340,14 @@ export function Remediations() {
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   <button
                     onClick={() => approve.mutate(p.id)}
-                    disabled={!isAdmin || busy}
+                    disabled={!canDecide || busy}
                     className="rounded-lg border border-sev-notice/40 bg-sev-notice/10 px-3 py-1.5 text-sm font-semibold text-sev-notice transition-colors hover:bg-sev-notice/20 focus-ring disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     Approve &amp; dispatch
                   </button>
                   <button
                     onClick={() => reject.mutate(p.id)}
-                    disabled={!isAdmin || busy}
+                    disabled={!canDecide || busy}
                     className="rounded-lg border border-line px-3 py-1.5 text-sm text-fg-dim transition-colors hover:border-fg-mute hover:text-fg focus-ring disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     Reject
@@ -355,6 +360,11 @@ export function Remediations() {
                     Details
                   </button>
                 </div>
+                {awaitingSecond === p.id && (
+                  <div className="mt-3 rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm text-fg-mute">
+                    Approval recorded. A second, different approver must approve before it runs.
+                  </div>
+                )}
               </div>
             );
           })}

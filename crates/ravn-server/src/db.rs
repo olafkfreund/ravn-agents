@@ -9,7 +9,7 @@ use anyhow::Context;
 use chrono::{DateTime, Days, Duration, NaiveDate, NaiveTime, Utc};
 use ravn_core::{
     ActionResult, ActionStatus, ApprovalRef, CommandEnvelope, Decision, Effectiveness, Heartbeat,
-    Message, RemediationProposal, RemediationRecord,
+    Message, RemediationProposal, RemediationRecord, RiskTier,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
@@ -1014,6 +1014,13 @@ pub enum Decided {
     Frozen,
     /// Older than the proposal limit: marked expired, nothing run.
     Expired,
+    /// The first of two approvals is recorded; nothing queued (#245).
+    AwaitingSecond,
+    /// The second approval came from the first approver; nothing changed (#245).
+    SameApprover,
+    /// A shared credential (a static token or `insecure`) approved where two
+    /// named users must; nothing changed (#245).
+    NamedApproverRequired,
 }
 
 /// Outcome of an agent's report.
@@ -1442,12 +1449,15 @@ pub async fn insert_auto_approved_remediation(
 }
 
 /// Approve a pending proposal and queue its command, atomically: of any number
-/// of concurrent calls, one gets [`Decided::Done`].
+/// of concurrent calls, one gets [`Decided::Done`]. With `second_approver` set
+/// and the envelope's tier at or above it, the first approval is only recorded
+/// ([`Decided::AwaitingSecond`]) and a different identity must approve (#245).
 pub async fn approve_remediation(
     pool: &PgPool,
     proposal_id: Uuid,
     envelope: &CommandEnvelope,
     proposal_ttl_secs: i64,
+    second_approver: Option<RiskTier>,
 ) -> anyhow::Result<Decided> {
     let decision = Decision::Approved {
         by: envelope.approval_ref.clone(),
@@ -1466,6 +1476,51 @@ pub async fn approve_remediation(
     if expire_proposals(&mut tx, proposal_ttl_secs, Some(proposal_id)).await? > 0 {
         tx.commit().await?;
         return Ok(Decided::Expired);
+    }
+    if second_approver.is_some_and(|tier| envelope.risk_tier >= tier) {
+        // The row lock serializes approvals of one proposal, so a concurrent
+        // first approval is seen below (after `control_state`: freeze's order).
+        let locked: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT proposal_created_at FROM remediation_records
+             WHERE proposal_id = $1 AND decision_state = 'pending' FOR UPDATE",
+        )
+        .bind(proposal_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("locking remediation")?;
+        let Some(created_at) = locked else {
+            tx.rollback().await?;
+            return not_pending(pool, proposal_id).await;
+        };
+        let actor = approver(&envelope.approval_ref);
+        // A static token or `insecure` is shared: whoever holds it may also be
+        // the other approver, so only named users count here.
+        if !actor.starts_with("user:") {
+            tx.rollback().await?;
+            return Ok(Decided::NamedApproverRequired);
+        }
+        let first: Option<String> = sqlx::query_scalar(
+            "SELECT actor FROM remediation_transitions
+             WHERE proposal_id = $1 AND kind = 'first_approval' LIMIT 1",
+        )
+        .bind(proposal_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("reading first approval")?;
+        match first {
+            None => {
+                let detail = serde_json::json!({ "risk_tier": envelope.risk_tier });
+                let key = (proposal_id, created_at);
+                append_transition(&mut tx, key, "first_approval", actor, Some(detail)).await?;
+                tx.commit().await?;
+                return Ok(Decided::AwaitingSecond);
+            }
+            Some(first) if first == actor => {
+                tx.rollback().await?;
+                return Ok(Decided::SameApprover);
+            }
+            Some(_) => {} // a second, different approver: approve as usual
+        }
     }
     let created_at: Option<DateTime<Utc>> = sqlx::query_scalar(
         r#"

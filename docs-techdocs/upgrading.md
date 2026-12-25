@@ -19,6 +19,22 @@ No action needed unless you want alerts.
   `/webhooks/*` route and answers `401`.
 - Events gain a source, `alert`. Nothing else changes.
 
+## Template dry-run and step preview ([#235](https://github.com/olafkfreund/ravn-agents/issues/235))
+
+No action needed; everything is additive.
+
+- `ravn-server templates test <dir> <event.json> [--policy <file>] [--auto]`
+  runs an event through the templates offline and prints the match, the
+  parameters, the policy decision and the exact steps. It exits 1 when the
+  server would make no proposal. See
+  [the template library](https://github.com/olafkfreund/ravn-agents/tree/main/examples/remediation-templates#test-a-template-before-you-ship-it).
+- `GET /api/remediations/{id}/preview` returns the steps approval would sign.
+  Viewers may call it; it answers 409 when the template is no longer loaded
+  or its version changed.
+- The portal's remediation detail drawer shows those steps, and ravn-mcp has a
+  read-only `preview_remediation` tool. Against an older server the portal
+  shows "No step preview" and the tool returns the server's 404 error.
+
 ## Policy rules scoped by template, labels and namespace ([#230](https://github.com/olafkfreund/ravn-agents/issues/230))
 
 - Existing policy files keep their decisions.

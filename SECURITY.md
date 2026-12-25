@@ -52,6 +52,10 @@ sandbox:
   serves plain HTTP: put a TLS reverse proxy in front.
 - Inference is off the detection hot path: a slow or compromised model degrades
   wording, never the alerting.
+- The control-plane API sends no CORS headers by default; the portal reaches it
+  on its own origin through its proxy. `RAVN_CORS_ORIGINS` lists the exact
+  origins that may call it from a browser. A wildcard is refused at startup and
+  credentials are never allowed (#210).
 
 ## Known gaps
 
@@ -63,8 +67,14 @@ sandbox:
   admin listed for it with `id:<uuid>`, and all node-agent pods share
   one rate-limit bucket); holders of the NATS password—or local processes on a
   NixOS control plane with default loopback NATS—can still publish as anyone.
-- The API uses a permissive CORS layer; a configured allow-list is planned
-  ([#210](https://github.com/olafkfreund/ravn-agents/issues/210)).
+- **CORS is not CSRF protection** (follow-up to
+  [#210](https://github.com/olafkfreund/ravn-agents/issues/210)). With no admin
+  or viewer token and no OIDC configured, a web page on any origin, opened in a
+  browser that can reach the API, can still open `/ws/events` and read the live
+  feed: WebSockets are outside CORS and the upgrade does not check `Origin`.
+  Such a page can also send a request that needs no preflight, for example a
+  body-less `POST /api/remediations/{id}/approve`, without reading the answer.
+  With a token or OIDC configured, both need the credential.
 - **No mTLS.** Enrollment issues each agent a client certificate, but nothing
   presents or verifies it. Over HTTP, agents authenticate with their per-agent
   bearer token; over NATS, the agent's default transport, there is no per-agent

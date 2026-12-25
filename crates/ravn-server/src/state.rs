@@ -90,6 +90,8 @@ pub struct AppState {
     /// API auth tokens (#26). Auth is enforced only when at least one is set.
     pub admin_token: Option<String>,
     pub viewer_token: Option<String>,
+    /// Origins allowed to call the API from a browser (#210); empty: no CORS headers.
+    pub cors_origins: Vec<axum::http::HeaderValue>,
     pub agent_lookup: AgentLookup,
     pub legacy_agent_auth: bool,
     pub legacy_warnings: Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, std::time::Instant>>>,

@@ -71,17 +71,13 @@ Agents connect **outbound only** (firewall-friendly) and publish to subjects lik
 boilerplate) and plain HTTPS+WebSocket (simplest, used as the M0 fallback).
 
 - **HTTP:** acknowledged after storage and retried from the outbox on failure.
-  A `429` or `503` answer ends the pass; the agent then waits before it sends
-  again (the answer's `Retry-After` in seconds, otherwise 2 s doubling to 60 s
-  with jitter; never more than 60 s), and events raised meanwhile stay in the
-  outbox.
 - **`nats://` and `ws://`:** at-most-once — the flush, or the socket write, is
   the only signal, and a failed insert drops the event.
 - **`ravn-k8s` publishers:** queue every event to a pod-local SQLite outbox
-  and retry from it with the same back-off on `429` and `503` (HTTP is
-  acknowledged after storage; NATS remains at-most-once: the flush is the only
-  signal). Events queued during an outage can arrive out of order. The queue
-  is lost when the pod is deleted or rescheduled.
+  and retry from it (HTTP is acknowledged after storage; NATS remains
+  at-most-once: the flush is the only signal). Events queued during an outage
+  can arrive out of order. The queue is lost when the pod is deleted or
+  rescheduled.
 
 ## Control plane — `ravn-server` (Rust + Axum)
 
@@ -120,6 +116,10 @@ boilerplate) and plain HTTPS+WebSocket (simplest, used as the M0 fallback).
     address with no authentication configured, unless `RAVN_INSECURE_NO_AUTH=1`
     is set for development (#169). The JWKS is loaded once at startup; runtime
     refresh is planned ([#215](https://github.com/olafkfreund/ravn-agents/issues/215)).
+  - **Browsers** get no CORS headers by default (the portal is same-origin
+    behind its proxy). `RAVN_CORS_ORIGINS` is a comma-separated list of exact
+    origins allowed to call the API from another origin; never a wildcard,
+    never credentials (#210).
 - Audit: every remediation state change is appended, with its actor, to a history
   table that the database protects from update, delete and truncate; changes to
   the kill switch and freeze are audited the same way. Approval, the signed

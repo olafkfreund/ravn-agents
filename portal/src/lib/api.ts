@@ -162,6 +162,8 @@ export interface RemediationRecord {
   command_id?: string | null;
   signature?: string | null;
   result?: ActionResult | null;
+  /** #234: whether the fault stayed away for the soak window after a success. */
+  effectiveness?: "soaking" | "effective" | "recurred" | null;
   updated_at: string;
 }
 

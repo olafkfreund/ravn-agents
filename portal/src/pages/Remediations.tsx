@@ -134,6 +134,11 @@ function ExecutionStatus({ record }: { record: RemediationRecord }) {
             </div>
           )}
           {result.detail && <p className="mt-1 text-fg-mute">{result.detail}</p>}
+          {record.effectiveness === "soaking" && <p className="mt-1 text-fg-mute">Watching for the fault to return</p>}
+          {record.effectiveness === "effective" && <p className="mt-1 text-fg-mute">Effective: the fault did not return</p>}
+          {record.effectiveness === "recurred" && (
+            <p className="mt-1 text-sev-error">Ineffective: the fault returned during the soak window</p>
+          )}
         </div>
       );
     case "failed":

@@ -31,6 +31,30 @@ No configuration change. See [Silences and maintenance windows](silences.md).
   migration must stay applied (the migrator refuses a missing migration).
   Silences do nothing under the older server.
 
+## A fix counts only if the fault stays away ([#234](https://github.com/olafkfreund/ravn-agents/issues/234))
+
+- After a remediation reports `succeeded`, the server watches
+  `RAVN_REMEDIATION_SOAK_SECS` (default `900`, `60` to `86400`) for the same
+  fault on the same host. If it returns inside that window, the record is
+  marked `recurred`; otherwise it reads `effective` once the window passes.
+  Records in `GET /api/remediations` gain an `effectiveness` field
+  (`soaking`, `effective` or `recurred`), shown in the portal.
+- With auto-remediation on: once `RAVN_REMEDIATION_RECUR_MAX` (default `1`, at
+  least `1`) remediations of one fault on one host with one template have
+  recurred since the last effective one, auto decisions for that fault wait
+  for a human. The hold is announced by a `Remediation ineffective` event and
+  counted in `ravn_circuit_breaker_trips_total`; a human-approved run that
+  soaks clean lets auto run again. If the recurrence check itself fails, that
+  event's auto decision also waits for a human and is counted in
+  `ravn_circuit_breaker_overflow_total`. With auto off (the default) only the
+  record and the knowledge base's recall change.
+- Migration 0014 adds two nullable columns to `remediation_records` (nothing
+  to backfill), but checking the new column's constraint scans the table
+  under a lock that blocks reads and writes, and building its index then
+  blocks writes, so upgrade in a quiet window. An older `ravn-server` refuses
+  to start once 0014 is applied: to roll back, keep the migration file or
+  delete its row with `DELETE FROM _sqlx_migrations WHERE version = 14;`.
+
 ## ravn-mcp over HTTP, and a system-health tool ([#257](https://github.com/olafkfreund/ravn-agents/issues/257))
 
 No action needed; stdio stays the default and HTTP is opt-in.

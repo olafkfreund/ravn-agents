@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 253
 author: olafkfreund
 intent: intent/2026-12-25-253-change-triage.md

@@ -357,6 +357,100 @@ timeout.
 
 ---
 
+## Verify a release
+
+Each GitHub Release carries, next to the three tarballs:
+
+| File | What it is |
+|---|---|
+| `ravn-vX.Y.Z.spdx.json` | SPDX JSON SBOM of the Rust dependencies |
+| `SHA256SUMS` | SHA-256 of the three tarballs and the SBOM |
+| `<file>.sigstore.json` | Keyless cosign signature bundle of `<file>` |
+| `ravn-vX.Y.Z-provenance.jsonl` | SLSA build provenance for every file in `SHA256SUMS` |
+| `ravn-vX.Y.Z-offline.tar.gz` | All of the above in one archive, for the air gap |
+
+Replace `vX.Y.Z` with the release tag. You need `cosign` v3, `gh` 2.107 or
+later (the version these commands were tested with; older releases may lack
+`gh attestation trusted-root` or `--custom-trusted-root`), `jq` and
+`sha256sum`; carry the `cosign` and `gh` binaries across the air gap too.
+
+The SBOM lists every crate in the workspace `Cargo.lock`, a superset of the
+Rust crates the three binaries link: a vulnerability scan of it can flag a
+crate the binaries do not contain, but never misses a Rust crate they do. It
+does not list what the static binaries link from outside `Cargo.lock`: musl
+libc, the Rust standard library and the SQLite C code that `ravnd` bundles
+through `libsqlite3-sys`.
+Track those through the Rust toolchain and crate versions of the release.
+
+The trusted root is what every offline check trusts. Fetch it on the
+connected machine from Sigstore through `gh`, never from inside the bundle:
+an archive cannot vouch for itself.
+
+### 1. On a connected machine
+
+```bash
+TAG=vX.Y.Z
+ID="https://github.com/olafkfreund/ravn-agents/.github/workflows/release-static.yml@refs/tags/${TAG}"
+ISSUER=https://token.actions.githubusercontent.com
+BASE="https://github.com/olafkfreund/ravn-agents/releases/download/${TAG}"
+
+curl -fsSLO "${BASE}/ravn-${TAG}-offline.tar.gz"
+curl -fsSLO "${BASE}/ravn-${TAG}-offline.tar.gz.sigstore.json"
+
+# Both Sigstore roots for gh; the public-good line alone for cosign.
+gh attestation trusted-root > trusted_root.jsonl
+jq -c 'select(any(.tlogs[]?; .baseUrl=="https://rekor.sigstore.dev"))' \
+  trusted_root.jsonl > trusted_root.json
+
+cosign verify-blob --bundle "ravn-${TAG}-offline.tar.gz.sigstore.json" \
+  --certificate-identity "$ID" --certificate-oidc-issuer "$ISSUER" \
+  "ravn-${TAG}-offline.tar.gz"
+```
+
+Carry `ravn-${TAG}-offline.tar.gz`, its `.sigstore.json`,
+`trusted_root.json` and `trusted_root.jsonl` across.
+
+### 2. On the air-gapped host
+
+Set `TAG`, `ID` and `ISSUER` as above, then:
+
+```bash
+cosign verify-blob --trusted-root trusted_root.json \
+  --bundle "ravn-${TAG}-offline.tar.gz.sigstore.json" \
+  --certificate-identity "$ID" --certificate-oidc-issuer "$ISSUER" \
+  "ravn-${TAG}-offline.tar.gz"
+
+mkdir "ravn-${TAG}" && tar -xzf "ravn-${TAG}-offline.tar.gz" -C "ravn-${TAG}"
+cd "ravn-${TAG}"
+
+sha256sum -c SHA256SUMS
+
+for b in *.sigstore.json; do
+  cosign verify-blob --trusted-root ../trusted_root.json --bundle "$b" \
+    --certificate-identity "$ID" --certificate-oidc-issuer "$ISSUER" \
+    "${b%.sigstore.json}"
+done
+
+for f in $(awk '{print $2}' SHA256SUMS); do
+  gh attestation verify "$f" --bundle "ravn-${TAG}-provenance.jsonl" \
+    --custom-trusted-root ../trusted_root.jsonl \
+    --repo olafkfreund/ravn-agents --cert-identity "$ID"
+done
+```
+
+Every `sha256sum` line must say `OK`, every `cosign` call `Verified OK`, and
+every `gh` call must exit 0. `--cert-identity` matches the whole signing
+identity, tag included, so a test run from a branch never passes.
+
+### 3. Online
+
+On a connected machine the same checks work without the trusted-root files:
+drop `--trusted-root` from `cosign verify-blob`, and drop `--bundle` and
+`--custom-trusted-root` from `gh attestation verify` (gh then fetches the
+attestation from GitHub and needs `gh auth login`).
+
+---
+
 ## Verification checklist
 
 After deployment, verify the following:
@@ -414,3 +508,4 @@ a fixed `RAVN_AGENT_ID`, an admin must first delete that agent
 | `crates/ravn-server/src/main.rs` | `load_jwks()` guard |
 | `nixos/modules/agent.nix` | `inference.model.path` vs `.url` |
 | `nixos/modules/control-plane.nix` | Enrollment CA wiring |
+| `.github/workflows/release-static.yml` | Release: SBOM, checksums, signatures, provenance, offline bundle |

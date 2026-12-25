@@ -19,6 +19,86 @@ No action needed unless you want alerts.
   `/webhooks/*` route and answers `401`.
 - Events gain a source, `alert`. Nothing else changes.
 
+## Blast-radius limits, and a breaker that survives restarts ([#229](https://github.com/olafkfreund/ravn-agents/issues/229))
+
+Applies when auto-remediation is on; with it off (the default) nothing
+changes.
+
+- Two new caps hold an `auto` decision for a human:
+  - `RAVN_REMEDIATION_AUTO_MAX_HOSTS` (default `5`, at least `1`): an auto
+    decision is queued only while fewer than this many other hosts have a
+    command outstanding (human approvals count too).
+  - `RAVN_REMEDIATION_AUTO_MAX_PERCENT` (default `25`, `1` to `100`) with
+    `RAVN_REMEDIATION_AUTO_GROUP_LABEL` (an agent label key, unset by
+    default): an auto decision is queued only while fewer than
+    `max(1, reporting members × percent / 100)` other members of the target's
+    group have a command outstanding. A group is the agents with the same
+    value of that label; agents without the label form one group; with no
+    label set the whole fleet is one group. Silent agents are not counted as
+    members. `100` turns the group cap off.
+- A human approval is never held by these limits or the breaker.
+- The per-`(host, template)` breaker (`RAVN_REMEDIATION_AUTO_MAX`,
+  `RAVN_REMEDIATION_AUTO_WINDOW_SECS`) now counts in Postgres, so it survives
+  a restart and is shared by every replica.
+- A held decision is left as a pending proposal, counted in
+  `ravn_circuit_breaker_trips_total`, and announced by an event whose title
+  names the reason (`Circuit breaker tripped`, `Fleet blast-radius cap
+  reached` or `Group blast-radius cap reached`).
+- `ravn_circuit_breaker_overflow_total` now counts auto decisions refused
+  because the limits could not be read from Postgres (including a wait of
+  over 5 s for another replica's lock); nothing auto-executes then. The 10,000-pair breaker table of #193 is gone.
+- Migration 0011 adds an index to `remediation_records`. It blocks writes to
+  that table while it builds, so upgrade in a quiet window. An older
+  `ravn-server` refuses to start once 0011 is applied: to roll back, keep the
+  migration file or delete its row with
+  `DELETE FROM _sqlx_migrations WHERE version = 11;`.
+
+## Outbound notifications ([#231](https://github.com/olafkfreund/ravn-agents/issues/231))
+
+Nothing changes unless you set `RAVN_NOTIFY_FILE`. Set, it names a TOML file
+of `[[sink]]` and `[[route]]` tables that sends notifications to webhook and
+ntfy sinks; see [`examples/notify.toml`](https://github.com/olafkfreund/ravn-agents/blob/main/examples/notify.toml).
+
+- Three kinds: `event` (every newly stored event; not a replay or a late
+  explanation), `proposal` (a remediation waiting for approval) and `auto` (a
+  remediation that was auto-executed). A route matches by `min_severity`,
+  `kinds` and a `host` glob; an absent field matches everything. Every
+  matching route counts, one copy per sink.
+- A webhook gets one JSON POST (`source`, `kind`, `severity`, `host`, `title`,
+  `event_id`, `proposal_id`, `occurred_at`); ntfy gets `<host>: <title>` with a
+  `Title` header and `Priority` 1-5 for `info`..`critical`. Host and title are
+  redacted before they leave.
+- Delivery is at most once: no retry and no outbox. A full queue (256) or a
+  sink that fails or takes over 10 s drops the notification; ingestion never
+  waits. `ravn_notifications_total{outcome="sent|failed|dropped"}` counts them.
+- Tokens come only from `token_file`, sent as `Authorization: Bearer`. With
+  systemd, `LoadCredential=notify-ops:/run/agenix/notify-ops` makes it
+  `/run/credentials/ravn-server.service/notify-ops`. A token needs an `https`
+  URL unless the host is `localhost` or a loopback address. URLs and tokens
+  are never logged.
+- A set but missing, unreadable or invalid file stops the start with a reason
+  that names the sink or route. Email (#239) and Slack (#240) are follow-ups.
+
+## Event search and paging ([#236](https://github.com/olafkfreund/ravn-agents/issues/236))
+
+- `GET /api/events` takes optional filters: `host`, `severity` (one name or a
+  comma list such as `error,critical`), `source`, `since` (inclusive) and
+  `until` (exclusive) as RFC 3339 times, and `q` (case-insensitive text in the
+  title or host, at most 200 characters). For older events pass `before_at`
+  and `before_id`, the `occurred_at` and `id` of the last event of the
+  previous page. Pages follow the agent's `occurred_at`, so an event that
+  arrives late with an older time lands in a page already read; read that
+  time range again to see it. The MCP tool `list_recent_events` takes the
+  same arguments, and the portal Events page searches on the server and
+  loads older pages.
+- The response is unchanged, a JSON array of events, newest first; events with
+  the same `occurred_at` are now ordered by `id`. A request with only `limit`
+  works as before.
+- Migration 0011 builds two indexes on every event partition at the first
+  start of the new `ravn-server`. Event inserts wait while it runs (about
+  1.5 s per 700,000 events, measured); agents keep events in their outbox
+  meanwhile. When the table is large, upgrade at a quiet moment.
+
 ## The control plane follows IdP key rotation ([#215](https://github.com/olafkfreund/ravn-agents/issues/215))
 
 Applies to a `ravn-server` with a JWKS source for the portal

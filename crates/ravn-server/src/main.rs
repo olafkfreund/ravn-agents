@@ -15,6 +15,7 @@ mod inference;
 mod ingest;
 mod knowledge;
 mod metrics;
+mod notify;
 mod policy;
 mod remediation;
 mod state;
@@ -236,6 +237,23 @@ async fn main() -> anyhow::Result<()> {
             policy::Policy::default()
         }
     };
+    // Outbound notifications (#231): off unless RAVN_NOTIFY_FILE is set; a set
+    // but bad file stops the start.
+    let (notifier, delivery) = match &config.notify_file {
+        Some(path) => {
+            let routing = notify::load_file(std::path::Path::new(path))
+                .context("loading notification routing")?;
+            let (notifier, delivery) = notify::channel(routing);
+            (
+                Some(std::sync::Arc::new(notifier)),
+                Some(std::sync::Arc::new(tokio::sync::Mutex::new(delivery))),
+            )
+        }
+        None => {
+            tracing::info!("notifications off — set RAVN_NOTIFY_FILE to enable");
+            (None, None)
+        }
+    };
     // Kill switch and freeze (#169): `RAVN_REMEDIATION_AUTO` only seeds the row.
     db::seed_control_state(&pool, config.policy.auto_enabled)
         .await
@@ -253,15 +271,17 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         auto_remediation = control.auto_remediation,
         freeze = control.freeze,
-        max = config.policy.auto_max,
-        window_secs = config.policy.auto_window_secs,
+        max = config.policy.limits.max_auto,
+        window_secs = config.policy.limits.window.as_secs(),
+        max_hosts = config.policy.limits.max_hosts,
+        max_percent = config.policy.limits.max_percent,
+        group_label = config.policy.limits.group_label.as_deref(),
         "remediation controls loaded"
     );
     let policy = std::sync::Arc::new(policy::PolicyEngine::new(
         policy_doc,
         config.policy.auto_enabled,
-        config.policy.auto_max,
-        std::time::Duration::from_secs(config.policy.auto_window_secs),
+        config.policy.limits.clone(),
     ));
 
     let metrics = std::sync::Arc::new(metrics::Metrics::new());
@@ -306,6 +326,7 @@ async fn main() -> anyhow::Result<()> {
         settings_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         auth_throttle: Default::default(),
         tasks: Default::default(),
+        notifier,
     };
 
     // In force (and on the gauges) before anything is ingested; then follow
@@ -329,6 +350,14 @@ async fn main() -> anyhow::Result<()> {
     state::supervise("proposal_expiry", Default::default(), move || {
         expire_stale_proposals(store.clone())
     });
+    // Notification delivery (#231). Not a /ready check: a dead sink must not
+    // take the API out of service.
+    if let Some(delivery) = delivery {
+        let metrics = app_state.metrics.clone();
+        state::supervise("notify", Default::default(), move || {
+            notify::run(delivery.clone(), metrics.clone())
+        });
+    }
 
     // Daily event partitions and retention (#211). Not part of /ready: late
     // retention must not take the API out of service.

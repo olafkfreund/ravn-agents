@@ -32,7 +32,8 @@ use uuid::Uuid;
 
 use crate::command::CommandSigner;
 use crate::db::{self, Decided, ResultOutcome, Transition};
-use crate::policy::PolicyDecision;
+use crate::notify::{Kind, Notification};
+use crate::policy::{BlastLimits, Hold, PolicyDecision};
 
 // ---------------------------------------------------------------------------
 // Typed field accessor (#151)
@@ -206,7 +207,7 @@ fn is_label_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn severity_str(s: ravn_core::Severity) -> &'static str {
+pub(crate) fn severity_str(s: ravn_core::Severity) -> &'static str {
     use ravn_core::Severity::*;
     match s {
         Info => "info",
@@ -579,14 +580,15 @@ impl RemediationStore {
         }
     }
 
-    /// Insert a policy-auto-approved record and queue its command. Returns the
-    /// proposal id, or `None` if nothing was written (dedup or error).
+    /// Insert a policy-auto-approved record and queue its command, unless a
+    /// blast-radius limit holds it for a human (#229).
     pub async fn insert_auto_approved(
         &self,
         proposal: RemediationProposal,
         envelope: &CommandEnvelope,
         fault_signature: String,
-    ) -> Option<Uuid> {
+        limits: &BlastLimits,
+    ) -> AutoOutcome {
         let key = DedupKey::from_proposal(&proposal);
         let id = proposal.id;
         match db::insert_auto_approved_remediation(
@@ -595,13 +597,16 @@ impl RemediationStore {
             &key.0,
             envelope,
             &fault_signature,
+            limits,
         )
         .await
         {
-            Ok(inserted) => inserted.then_some(id),
+            Ok(db::AutoApproval::Queued) => AutoOutcome::Queued(id),
+            Ok(db::AutoApproval::Skipped) => AutoOutcome::Skipped,
+            Ok(db::AutoApproval::Held(h)) => AutoOutcome::Held(h),
             Err(e) => {
                 tracing::warn!(error = %e, proposal = %id, "failed to insert auto-approved remediation");
-                None
+                AutoOutcome::Failed
             }
         }
     }
@@ -664,6 +669,19 @@ impl RemediationStore {
     }
 }
 
+/// What became of a policy `auto` decision (#229).
+#[derive(Debug, PartialEq, Eq)]
+pub enum AutoOutcome {
+    /// Recorded as approved and its command queued.
+    Queued(Uuid),
+    /// Nothing new was written (dedup, or a stale control snapshot).
+    Skipped,
+    /// A blast-radius limit held it as a pending proposal.
+    Held(Hold),
+    /// The limits could not be read: nothing was queued (fail closed).
+    Failed,
+}
+
 // ── prepare ──────────────────────────────────────────────────────────────────
 
 /// Prepare hook, called best-effort after a message is persisted (#115). Matches
@@ -721,23 +739,11 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
         proposal.rationale = format!("{} {}", proposal.rationale, note);
     }
 
-    let result = state
+    let decision = state
         .policy
-        .evaluate(&event.host, template.risk_tier, &template_id, Utc::now());
+        .evaluate(&event.host, template.risk_tier, &template_id);
 
-    // #149: emit the circuit-breaker trip metric + a self-observability Ravn
-    // event so the portal shows the alert and Grafana can graph it.
-    if result.breaker_tripped {
-        state.metrics.circuit_breaker_trips.inc();
-        emit_breaker_trip_event(state, &event.host, &template_id);
-    }
-    if result.breaker_full {
-        state.metrics.circuit_breaker_overflow.inc();
-        // Debug, not warn: one line per event under a host flood; the metric carries it.
-        tracing::debug!(template = %template_id, "circuit breaker cannot track this host; auto downgraded to approve");
-    }
-
-    match result.decision {
+    match decision {
         PolicyDecision::Forbid => {
             tracing::info!(template = %template_id, host = %event.host, "remediation forbidden by policy");
             state.metrics.record_remediation_proposed("forbid");
@@ -746,11 +752,11 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
             state.metrics.record_remediation_proposed("approve");
             if let Some(id) = state.remediations.insert(proposal, signature).await {
                 tracing::info!(proposal = %id, template = %template_id, host = %event.host, "remediation proposed (awaiting approval)");
+                state.notify(|| Notification::remediation(Kind::Proposal, event, id, &template_id));
             }
         }
         PolicyDecision::Auto => {
-            state.metrics.record_remediation_proposed("auto");
-            auto_execute(
+            if let Some(id) = auto_execute(
                 state,
                 template,
                 proposal,
@@ -759,6 +765,9 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
                 signature,
             )
             .await
+            {
+                state.notify(|| Notification::remediation(Kind::Auto, event, id, &template_id));
+            }
         }
     }
 }
@@ -766,7 +775,12 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
 /// Emit a synthetic Ravn event that records a circuit-breaker trip as a
 /// first-class fleet event (#149). Self-observability: Ravn alerts on itself.
 /// Best-effort — never panics or blocks the ingestion path.
-fn emit_breaker_trip_event(state: &crate::state::AppState, host: &str, template_id: &str) {
+pub(crate) fn emit_breaker_trip_event(
+    state: &crate::state::AppState,
+    host: &str,
+    template_id: &str,
+    label: &str,
+) {
     use ravn_core::{AgentId, Event, Payload, Severity};
     use uuid::Uuid;
 
@@ -780,9 +794,7 @@ fn emit_breaker_trip_event(state: &crate::state::AppState, host: &str, template_
         agent_id,
         host: host.to_string(),
         severity: Severity::Warning,
-        title: format!(
-            "Circuit breaker tripped: auto→approve for template {template_id} on {host}"
-        ),
+        title: format!("{label}: auto→approve for template {template_id} on {host}"),
         category_hints: vec!["ravn:self".to_string(), "circuit-breaker".to_string()],
         payload: Payload::CircuitBreakerTrip(ravn_core::CircuitBreakerTripPayload {
             host: host.to_string(),
@@ -793,6 +805,7 @@ fn emit_breaker_trip_event(state: &crate::state::AppState, host: &str, template_
     // for an in-memory self-observability ping).
     let stored = crate::db::synthetic_event_to_stored(&event);
     let _ = state.events_tx.send(stored);
+    state.notify(|| Notification::event(&event));
     tracing::warn!(
         host,
         template = template_id,
@@ -803,6 +816,7 @@ fn emit_breaker_trip_event(state: &crate::state::AppState, host: &str, template_
 /// Sign, record and queue a policy-auto-approved remediation. Best-effort: a
 /// build failure is logged and dropped (it must never disturb ingestion).
 /// #149: build failures increment `ravn_command_channel_errors_total`.
+/// The proposal id when it was recorded (#231 notifies on it).
 async fn auto_execute(
     state: &crate::state::AppState,
     template: &Template,
@@ -810,7 +824,7 @@ async fn auto_execute(
     template_id: &str,
     host: &str,
     fault_signature: String,
-) {
+) -> Option<Uuid> {
     let envelope = match build_command(
         &proposal,
         template,
@@ -822,17 +836,40 @@ async fn auto_execute(
         Err(e) => {
             tracing::warn!(%e, template = %template_id, host, "could not build auto-remediation command");
             state.metrics.command_channel_errors.inc();
-            return;
+            return None;
         }
     };
     let command_id = envelope.command_id;
-    if let Some(id) = state
+    let outcome = state
         .remediations
-        .insert_auto_approved(proposal, &envelope, fault_signature)
-        .await
-    {
-        tracing::info!(proposal = %id, %command_id, template = %template_id, host, "remediation auto-executed by policy");
+        .insert_auto_approved(proposal, &envelope, fault_signature, state.policy.limits())
+        .await;
+    record_auto_outcome(state, outcome, command_id, template_id, host)
+}
+
+/// Count and report what became of an auto decision (#149, #229).
+pub(crate) fn record_auto_outcome(
+    state: &crate::state::AppState,
+    outcome: AutoOutcome,
+    command_id: Uuid,
+    template_id: &str,
+    host: &str,
+) -> Option<Uuid> {
+    match outcome {
+        AutoOutcome::Queued(id) => {
+            state.metrics.record_remediation_proposed("auto");
+            tracing::info!(proposal = %id, %command_id, template = %template_id, host, "remediation auto-executed by policy");
+            return Some(id);
+        }
+        AutoOutcome::Held(h) => {
+            state.metrics.record_remediation_proposed("approve");
+            state.metrics.circuit_breaker_trips.inc();
+            emit_breaker_trip_event(state, host, template_id, h.label());
+        }
+        AutoOutcome::Skipped => {}
+        AutoOutcome::Failed => state.metrics.circuit_breaker_overflow.inc(),
     }
+    None
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -1645,15 +1682,15 @@ pub(crate) mod tests {
         let env = || envelope(&p, &signer(), ApprovalRef::PolicyAuto);
         assert_eq!(
             store
-                .insert_auto_approved(p.clone(), &env(), String::new())
+                .insert_auto_approved(p.clone(), &env(), String::new(), &no_limits())
                 .await,
-            Some(p.id)
+            AutoOutcome::Queued(p.id)
         );
         assert_eq!(
             store
-                .insert_auto_approved(p.clone(), &env(), String::new())
+                .insert_auto_approved(p.clone(), &env(), String::new(), &no_limits())
                 .await,
-            None
+            AutoOutcome::Skipped
         );
         assert_eq!(count(&pool, "remediation_commands", p.id).await, 1);
         let kinds: Vec<_> = store
@@ -1674,9 +1711,9 @@ pub(crate) mod tests {
         let env = envelope(&replica, &signer(), ApprovalRef::PolicyAuto);
         assert_eq!(
             store
-                .insert_auto_approved(replica.clone(), &env, String::new())
+                .insert_auto_approved(replica.clone(), &env, String::new(), &no_limits())
                 .await,
-            None
+            AutoOutcome::Skipped
         );
         assert_eq!(store.insert(replica, String::new()).await, None);
         // The claim was released, so the next occurrence is not deduplicated.
@@ -1696,14 +1733,16 @@ pub(crate) mod tests {
                     ..p.clone()
                 };
                 let env = envelope(&p, &signer(), ApprovalRef::PolicyAuto);
-                tokio::spawn(
-                    async move { store.insert_auto_approved(p, &env, String::new()).await },
-                )
+                tokio::spawn(async move {
+                    store
+                        .insert_auto_approved(p, &env, String::new(), &no_limits())
+                        .await
+                })
             })
             .collect();
         let mut won = 0;
         for task in tasks {
-            won += usize::from(task.await.unwrap().is_some());
+            won += usize::from(matches!(task.await.unwrap(), AutoOutcome::Queued(_)));
         }
         assert_eq!(won, 1);
     }
@@ -1721,10 +1760,11 @@ pub(crate) mod tests {
         // A pending fault also holds back an automatic run of the same fix.
         let twin = again(&p);
         let env = envelope(&twin, &signer(), ApprovalRef::PolicyAuto);
-        assert!(b
-            .insert_auto_approved(twin, &env, String::new())
-            .await
-            .is_none());
+        assert!(
+            b.insert_auto_approved(twin, &env, String::new(), &no_limits())
+                .await
+                == AutoOutcome::Skipped
+        );
 
         let env = envelope(&p, &signer(), ApprovalRef::PolicyAuto);
         assert_eq!(a.approve(p.id, &env).await.unwrap(), Decided::Done);
@@ -1817,10 +1857,12 @@ pub(crate) mod tests {
         let (old, new) = (signer(), signer());
         let p = fault();
         let env = envelope(&p, &old, ApprovalRef::PolicyAuto);
-        store
-            .insert_auto_approved(p.clone(), &env, String::new())
-            .await
-            .unwrap();
+        assert!(matches!(
+            store
+                .insert_auto_approved(p.clone(), &env, String::new(), &no_limits())
+                .await,
+            AutoOutcome::Queued(_)
+        ));
 
         assert_eq!(
             crate::db::expire_unverifiable(&pool, old.kids())
@@ -1860,10 +1902,12 @@ pub(crate) mod tests {
         let (waiting, queued) = (fault(), fault());
         store.insert(waiting.clone(), String::new()).await.unwrap();
         let env = envelope(&queued, &signer(), ApprovalRef::PolicyAuto);
-        store
-            .insert_auto_approved(queued.clone(), &env, String::new())
-            .await
-            .unwrap();
+        assert!(matches!(
+            store
+                .insert_auto_approved(queued.clone(), &env, String::new(), &no_limits())
+                .await,
+            AutoOutcome::Queued(_)
+        ));
         sqlx::query(
             r#"INSERT INTO control_state (id, auto_remediation, "freeze", version, updated_by)
                        VALUES (1, false, true, 1, 'test')"#,
@@ -1895,9 +1939,9 @@ pub(crate) mod tests {
             let env = envelope(&held, &signer(), ApprovalRef::PolicyAuto);
             assert_eq!(
                 store
-                    .insert_auto_approved(held.clone(), &env, String::new())
+                    .insert_auto_approved(held.clone(), &env, String::new(), &no_limits())
                     .await,
-                None
+                AutoOutcome::Skipped
             );
             assert_eq!(count(&pool, "remediation_commands", held.id).await, 0);
             assert_eq!(count(&pool, "pending_faults", held.id).await, 1);
@@ -2205,5 +2249,320 @@ pub(crate) mod tests {
         assert_eq!(created, None, "an aborted migration leaves nothing behind");
 
         drop_scratch_db(admin, pool, name).await;
+    }
+
+    // ── Blast-radius limits (#229) ──────────────────────────────────────────
+
+    /// Limits no test on the shared database can reach.
+    pub(crate) fn no_limits() -> BlastLimits {
+        BlastLimits {
+            max_auto: u32::MAX,
+            window: std::time::Duration::from_secs(300),
+            max_hosts: u32::MAX,
+            max_percent: 100,
+            group_label: None,
+        }
+    }
+
+    /// A migrated pool on a schema of its own, so no other test's commands count.
+    async fn blast_pool() -> PgPool {
+        let pool = crate::db::tests::own_schema().await;
+        crate::db::migrate(&pool).await.expect("migrate");
+        pool
+    }
+
+    /// A reporting agent, optionally labelled and optionally silent.
+    async fn agent(pool: &PgPool, label: Option<(&str, &str)>, silent: bool) -> Uuid {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO agents (agent_id, host, silent_since)
+             VALUES ($1, $2, CASE WHEN $3 THEN now() END)",
+        )
+        .bind(id)
+        .bind(format!("h-{id}"))
+        .bind(silent)
+        .execute(pool)
+        .await
+        .unwrap();
+        if let Some((key, value)) = label {
+            sqlx::query("INSERT INTO agent_labels (agent_id, key, value) VALUES ($1, $2, $3)")
+                .bind(id)
+                .bind(key)
+                .bind(value)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        id
+    }
+
+    /// A fault of `unit` on `agent`, detected now.
+    fn on(agent: Uuid, unit: &str) -> RemediationProposal {
+        RemediationProposal {
+            created_at: Utc::now(),
+            agent_id: AgentId(agent),
+            host: format!("h-{agent}"),
+            ..proposal(&[("unit", unit)])
+        }
+    }
+
+    async fn auto(
+        store: &RemediationStore,
+        p: &RemediationProposal,
+        limits: &BlastLimits,
+    ) -> AutoOutcome {
+        let env = envelope(p, &signer(), ApprovalRef::PolicyAuto);
+        store
+            .insert_auto_approved(p.clone(), &env, String::new(), limits)
+            .await
+    }
+
+    async fn decision_state(pool: &PgPool, p: &RemediationProposal) -> String {
+        sqlx::query_scalar("SELECT decision_state FROM remediation_records WHERE proposal_id = $1")
+            .bind(p.id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// The same event handled by another replica: a new proposal id.
+    fn replayed(p: &RemediationProposal) -> RemediationProposal {
+        RemediationProposal {
+            id: Uuid::now_v7(),
+            ..p.clone()
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn breaker_survives_a_restart() {
+        let pool = blast_pool().await;
+        let limits = BlastLimits {
+            max_auto: 2,
+            ..no_limits()
+        };
+        let a = agent(&pool, None, false).await;
+        // Only policy approvals count: a human approval and a pending proposal do not.
+        let human = Decision::Approved {
+            by: ApprovalRef::Human {
+                user: "alice".into(),
+                approved_at: Utc::now(),
+            },
+        };
+        seed(
+            &pool,
+            &on(a, "human.service"),
+            &human,
+            None,
+            Utc::now(),
+            Utc::now(),
+        )
+        .await;
+        let waiting = on(a, "waiting.service");
+        seed(
+            &pool,
+            &waiting,
+            &Decision::Pending,
+            None,
+            Utc::now(),
+            Utc::now(),
+        )
+        .await;
+        let store = RemediationStore::new(pool.clone());
+        let first = on(a, "one.service");
+        let second = on(a, "two.service");
+        assert!(matches!(
+            auto(&store, &first, &limits).await,
+            AutoOutcome::Queued(_)
+        ));
+        assert!(matches!(
+            auto(&store, &second, &limits).await,
+            AutoOutcome::Queued(_)
+        ));
+
+        // A restart, or another replica: a new pool and store.
+        let other = PgPool::connect_with((*pool.connect_options()).clone())
+            .await
+            .unwrap();
+        let store = RemediationStore::new(other.clone());
+        let third = on(a, "three.service");
+        assert_eq!(
+            auto(&store, &third, &limits).await,
+            AutoOutcome::Held(Hold::Breaker)
+        );
+        assert_eq!(decision_state(&pool, &third).await, "pending");
+        // The second event again, as another replica builds it: nothing new.
+        assert_eq!(
+            auto(&store, &replayed(&second), &limits).await,
+            AutoOutcome::Skipped
+        );
+
+        sqlx::query("UPDATE remediation_records SET inserted_at = now() - interval '1 hour'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            auto(&store, &on(a, "four.service"), &limits).await,
+            AutoOutcome::Queued(_)
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn fleet_cap_holds_extra_hosts() {
+        let pool = blast_pool().await;
+        let limits = BlastLimits {
+            max_hosts: 2,
+            ..no_limits()
+        };
+        let store = RemediationStore::new(pool.clone());
+        let (a, b, c) = (
+            agent(&pool, None, false).await,
+            agent(&pool, None, false).await,
+            agent(&pool, None, false).await,
+        );
+        assert!(matches!(
+            auto(&store, &on(a, "x.service"), &limits).await,
+            AutoOutcome::Queued(_)
+        ));
+        assert!(matches!(
+            auto(&store, &on(b, "x.service"), &limits).await,
+            AutoOutcome::Queued(_)
+        ));
+        let held = on(c, "x.service");
+        assert_eq!(
+            auto(&store, &held, &limits).await,
+            AutoOutcome::Held(Hold::FleetCap)
+        );
+        assert_eq!(decision_state(&pool, &held).await, "pending");
+        // The fault already waits for a human: nothing new.
+        assert_eq!(
+            auto(&store, &replayed(&held), &limits).await,
+            AutoOutcome::Skipped
+        );
+
+        sqlx::query("UPDATE remediation_commands SET completed_at = now() WHERE agent_id = $1")
+            .bind(a)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            auto(&store, &on(c, "y.service"), &limits).await,
+            AutoOutcome::Queued(_)
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn group_cap_follows_the_label() {
+        let pool = blast_pool().await;
+        let limits = BlastLimits {
+            max_percent: 50,
+            group_label: Some("role".into()),
+            ..no_limits()
+        };
+        let store = RemediationStore::new(pool.clone());
+        let web = Some(("role", "web"));
+        let w1 = agent(&pool, web, false).await;
+        let w2 = agent(&pool, web, false).await;
+        agent(&pool, web, true).await;
+        agent(&pool, web, true).await;
+        let d1 = agent(&pool, Some(("role", "db")), false).await;
+        let u1 = agent(&pool, None, false).await;
+        let u2 = agent(&pool, None, false).await;
+        // Two reporting web hosts at 50 %: one under remediation at a time.
+        assert!(matches!(
+            auto(&store, &on(w1, "x.service"), &limits).await,
+            AutoOutcome::Queued(_)
+        ));
+        assert_eq!(
+            auto(&store, &on(w2, "x.service"), &limits).await,
+            AutoOutcome::Held(Hold::GroupCap)
+        );
+        assert!(matches!(
+            auto(&store, &on(d1, "x.service"), &limits).await,
+            AutoOutcome::Queued(_)
+        ));
+        // Hosts without the label form one group.
+        assert!(matches!(
+            auto(&store, &on(u1, "x.service"), &limits).await,
+            AutoOutcome::Queued(_)
+        ));
+        assert_eq!(
+            auto(&store, &on(u2, "x.service"), &limits).await,
+            AutoOutcome::Held(Hold::GroupCap)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn auto_approvals_wait_for_the_lock() {
+        let pool = blast_pool().await;
+        let limits = BlastLimits {
+            max_hosts: 1,
+            ..no_limits()
+        };
+        let (a, b) = (
+            agent(&pool, None, false).await,
+            agent(&pool, None, false).await,
+        );
+        // Another replica holds the lock while it queues a command for b.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(229, hashtext(current_schema()))")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO remediation_commands
+                 (command_id, proposal_id, proposal_created_at, agent_id, envelope, expires_at)
+             VALUES (gen_random_uuid(), gen_random_uuid(), now(), $1, '{}', now() + interval '10 minutes')",
+        )
+        .bind(b)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+
+        let store = RemediationStore::new(pool.clone());
+        let mut call =
+            tokio::spawn(async move { auto(&store, &on(a, "x.service"), &limits).await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut call)
+                .await
+                .is_err(),
+            "the auto-approval must wait for the lock"
+        );
+        tx.commit().await.unwrap();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, AutoOutcome::Held(Hold::FleetCap));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn a_stalled_lock_holder_fails_closed() {
+        let pool = blast_pool().await;
+        let a = agent(&pool, None, false).await;
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(229, hashtext(current_schema()))")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let store = RemediationStore::new(pool.clone());
+        let p = on(a, "x.service");
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            auto(&store, &p, &no_limits()),
+        )
+        .await
+        .expect("the lock wait must time out");
+        assert_eq!(outcome, AutoOutcome::Failed);
+        tx.rollback().await.unwrap();
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM remediation_records")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "nothing is recorded or queued");
     }
 }

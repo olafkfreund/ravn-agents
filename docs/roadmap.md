@@ -146,9 +146,10 @@ From the 2026-12-25 gap research. #210, #211, #212 and #213 are done (see
 
 **How.** Alertmanager / webhook ingest in: done in
 [#232](https://github.com/olafkfreund/ravn-agents/issues/232), see
-[Alert Ingest](alert-ingest.md). Still planned: external alert sinks (ntfy, webhook, email, Slack) with routing rules by
-severity/category — **not yet wired**: there is no alert-routing backend endpoint
-today, and the portal does not yet expose routing configuration. Plus richer portal
+[Alert Ingest](alert-ingest.md). External alert sinks with routing rules by
+severity, kind and host — webhook and ntfy sinks shipped (#231, `RAVN_NOTIFY_FILE`);
+email (#239) and Slack (#240) remain, and routes are configured on the server, not in
+the portal. Plus richer portal
 dashboards, incident grouping, silences and maintenance windows, and ChatOps
 approvals (review items F1–F8). Beyond this: more detection taps, more remediation templates, more models.
 

@@ -145,11 +145,12 @@ Detection closes the loop, under human control by default. The cycle is
   exactly the typed capability (e.g. restart a unit) — never arbitrary shell.
 - **Reflect.** The actuator verifies the new state and reports a result; the agent
   records it in an **at-most-once** idempotency ledger so a command never runs twice.
-- **Review.** A **default-deny** policy engine plus a circuit breaker (tracking
-  at most 10,000 `(host, template)` pairs before requiring approval) gate what may
-  run; an optional policy can auto-approve low-risk actions, and a kill switch
-  stops auto-approval at runtime; a fleet freeze also blocks approvals and
-  command delivery. Retrospectives feed a per-environment **knowledge
+- **Review.** A **default-deny** policy engine plus blast-radius limits kept in
+  Postgres (a per-`(host, template)` circuit breaker and fleet and label-group
+  caps on concurrent auto-remediation) gate what may run; an optional policy can
+  auto-approve low-risk actions, and a kill switch stops auto-approval at
+  runtime; a fleet freeze also blocks approvals and command delivery.
+  Retrospectives feed a per-environment **knowledge
   base** (markdown with deterministic recall).
 
 The detection path is unchanged: the model still never decides whether something is
@@ -187,18 +188,23 @@ Vite + Tailwind + TanStack Query, WebSocket for live updates.
   **Settings** — the auto-remediation kill switch and the fleet freeze. The
   knowledge-source card stores its values on the server, where
   `scripts/knowledge-mcp.py` reads them. There is no enrollment-token or user management in the
-  portal. *Alert routing is planned, not yet wired — see "Output / alerting"
-  below.*
+  portal. Alert routing is configured on the server with `RAVN_NOTIFY_FILE`;
+  the card says so — see "Output / alerting" below.
 
 Full-Rust alternative (Leptos/Dioxus) is viable but React Flow's maturity wins for
 the topology view.
 
 ## Output / alerting
 
-Today the control plane fans messages to the **in-app live feed** (and the metrics
-endpoint). External alert sinks (ntfy, webhook, email, Slack) with routing rules by
-severity/category are **planned for M7 and not yet wired** — there is no alert-routing
-backend endpoint or portal configuration for them yet.
+The control plane fans messages to the **in-app live feed** and the metrics
+endpoint, and, when `RAVN_NOTIFY_FILE` names a routing file, to outbound **webhook
+and ntfy sinks** (#231). Routes select by minimum severity, kind (`event` for every
+newly stored event, `proposal` for a remediation awaiting approval, `auto` for an
+auto-executed one) and host glob. Only redacted titles leave the server; delivery is
+at most once from a bounded queue, counted in `ravn_notifications_total`. The format
+is in [`examples/notify.toml`](https://github.com/olafkfreund/ravn-agents/blob/main/examples/notify.toml) and the
+[upgrade notes](upgrading.md). Email (#239) and Slack (#240) sinks are follow-ups;
+routes are not editable in the portal.
 
 ## Cross-cutting
 

@@ -17,7 +17,7 @@ use sqlx::{FromRow, PgConnection, PgExecutor, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::policy::ControlSnapshot;
+use crate::policy::{BlastCounts, BlastLimits, ControlSnapshot, Hold};
 
 /// A persisted event as returned by the read API.
 ///
@@ -76,6 +76,8 @@ const EVENT_PARTITIONS_AHEAD: u64 = 2;
 /// Advisory-lock key, paired with the schema: one replica maintains one
 /// `events` table at a time.
 const EVENT_PARTITION_LOCK: i32 = 211;
+/// Advisory lock class that serialises auto-approvals across replicas (#229).
+const BLAST_RADIUS_LOCK: i32 = 229;
 
 /// The day of a daily partition, from its name: `events_p` plus exactly
 /// eight digits that form a date. chrono alone also takes a sign and
@@ -368,23 +370,73 @@ pub fn synthetic_event_to_stored(ev: &ravn_core::Event) -> StoredEvent {
     }
 }
 
-/// Fetch the most recent events, newest first.
-pub async fn recent_events(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<StoredEvent>> {
-    let rows = sqlx::query_as::<_, StoredEvent>(
-        r#"
-        SELECT id, occurred_at, observed_at, received_at, agent_id, host,
-               severity, source, title, category_hints, payload, explanation
-        FROM events
-        ORDER BY occurred_at DESC
-        LIMIT $1
-        "#,
-    )
-    .bind(limit)
-    .fetch_all(pool)
-    .await
-    .context("querying recent events")?;
+/// Filters and cursor of the event list (#236); `None` or empty is "any".
+#[derive(Debug, Default)]
+pub struct EventQuery {
+    pub host: Option<String>,
+    pub severities: Vec<String>,
+    pub source: Option<String>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+    pub text: Option<String>,
+    pub before: Option<(DateTime<Utc>, Uuid)>,
+    pub limit: i64,
+}
 
-    Ok(rows)
+/// Events matching `q`, newest first (`occurred_at DESC, id DESC`).
+pub async fn list_events(pool: &PgPool, q: &EventQuery) -> anyhow::Result<Vec<StoredEvent>> {
+    let mut sql = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "SELECT id, occurred_at, observed_at, received_at, agent_id, host, \
+         severity, source, title, category_hints, payload, explanation \
+         FROM events WHERE true",
+    );
+    // Only present filters, so each combination is planned with its values.
+    if let Some(host) = &q.host {
+        sql.push(" AND host = ").push_bind(host);
+    }
+    if !q.severities.is_empty() {
+        sql.push(" AND severity = ANY(")
+            .push_bind(&q.severities)
+            .push(")");
+    }
+    if let Some(source) = &q.source {
+        sql.push(" AND source = ").push_bind(source);
+    }
+    if let Some(since) = q.since {
+        sql.push(" AND occurred_at >= ").push_bind(since);
+    }
+    if let Some(until) = q.until {
+        sql.push(" AND occurred_at < ").push_bind(until);
+    }
+    if let Some(text) = &q.text {
+        sql.push(" AND (strpos(lower(title), lower(")
+            .push_bind(text)
+            .push(")) > 0 OR strpos(lower(host), lower(")
+            .push_bind(text)
+            .push(")) > 0)");
+    }
+    if let Some((at, id)) = q.before {
+        // The plain bound prunes newer partitions; the row compare breaks ties.
+        sql.push(" AND occurred_at <= ")
+            .push_bind(at)
+            .push(" AND (occurred_at, id) < (")
+            .push_bind(at)
+            .push(", ")
+            .push_bind(id)
+            .push(")");
+    }
+    sql.push(" ORDER BY occurred_at DESC, id DESC LIMIT ")
+        .push_bind(q.limit);
+    // Read-only: the transaction only scopes the timeout and is dropped without commit.
+    let mut tx = pool.begin().await.context("starting event list")?;
+    // shortcut: a rare `text` with no time range walks the whole index and is cut at 5 s; add pg_trgm if searches time out.
+    sqlx::query("SET LOCAL statement_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    sql.build_query_as::<StoredEvent>()
+        .fetch_all(&mut *tx)
+        .await
+        .context("listing events")
 }
 
 /// A single event, or `None` if unknown.
@@ -1197,21 +1249,84 @@ pub async fn insert_remediation(
     Ok(true)
 }
 
-/// Record a policy-approved proposal and queue its command, atomically.
-/// `false` if nothing was auto-approved: the fault is already pending, this event
-/// or proposal was recorded before, or the database says frozen or auto off (then
-/// the proposal is left pending for a human; this replica's snapshot was stale).
+/// What [`insert_auto_approved_remediation`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AutoApproval {
+    /// Recorded as approved and its command queued.
+    Queued,
+    /// Nothing new: the fault is already pending, this event or proposal was
+    /// recorded before, or the database says frozen or auto off (then the
+    /// proposal is left pending for a human; this replica's snapshot was stale).
+    Skipped,
+    /// A blast-radius limit was reached: recorded as a pending proposal (#229).
+    Held(Hold),
+}
+
+/// The counts the blast-radius limits are checked against (#229).
+async fn blast_counts(
+    conn: &mut PgConnection,
+    p: &RemediationProposal,
+    limits: &BlastLimits,
+) -> anyhow::Result<BlastCounts> {
+    let (host_hits, fleet_busy, group_size, group_busy) =
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "WITH busy AS (
+                 SELECT DISTINCT agent_id FROM remediation_commands
+                  WHERE completed_at IS NULL AND expires_at > now()),
+             grp AS (
+                 SELECT a.agent_id, a.silent_since FROM agents a
+                  WHERE (SELECT value FROM agent_labels l WHERE l.agent_id = a.agent_id AND l.key = $5)
+                        IS NOT DISTINCT FROM
+                        (SELECT value FROM agent_labels l WHERE l.agent_id = $4 AND l.key = $5))
+             SELECT
+                 (SELECT count(*) FROM remediation_records
+                   WHERE host = $1 AND template_id = $2
+                     AND decision_json -> 'by' ->> 'kind' = 'policy_auto'
+                     AND inserted_at > now() - make_interval(secs => $3)),
+                 (SELECT count(*) FROM busy WHERE agent_id <> $4),
+                 (SELECT count(*) FROM grp WHERE silent_since IS NULL),
+                 (SELECT count(*) FROM grp JOIN busy USING (agent_id) WHERE agent_id <> $4)",
+        )
+        .bind(&p.host)
+        .bind(&p.template_id)
+        .bind(limits.window.as_secs_f64())
+        .bind(p.agent_id.0)
+        .bind(limits.group_label.as_deref())
+        .fetch_one(conn)
+        .await
+        .context("counting the blast radius")?;
+    Ok(BlastCounts {
+        host_hits,
+        fleet_busy,
+        group_size,
+        group_busy,
+    })
+}
+
+/// Record a policy-approved proposal and queue its command, atomically, unless
+/// a blast-radius limit holds it for a human (#229). See [`AutoApproval`].
 pub async fn insert_auto_approved_remediation(
     pool: &PgPool,
     proposal: &RemediationProposal,
     dedup_key: &str,
     envelope: &CommandEnvelope,
     fault_signature: &str,
-) -> anyhow::Result<bool> {
+    limits: &BlastLimits,
+) -> anyhow::Result<AutoApproval> {
     let decision = Decision::Approved {
         by: envelope.approval_ref.clone(),
     };
     let mut tx = pool.begin().await?;
+    // A stalled holder must not pin every replica's pool connections: fail closed.
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    // Every replica's auto-approvals count and insert one at a time (#229).
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_schema()))")
+        .bind(BLAST_RADIUS_LOCK)
+        .execute(&mut *tx)
+        .await
+        .context("taking the blast-radius lock")?;
     // `FOR SHARE` holds a concurrent control change back until this commits.
     let allowed: Option<bool> = sqlx::query_scalar(
         r#"SELECT auto_remediation AND NOT "freeze" FROM control_state WHERE id = 1 FOR SHARE"#,
@@ -1222,7 +1337,18 @@ pub async fn insert_auto_approved_remediation(
     if allowed == Some(false) {
         drop(tx);
         insert_remediation(pool, proposal, dedup_key, fault_signature).await?;
-        return Ok(false);
+        return Ok(AutoApproval::Skipped);
+    }
+    if let Some(hold) = limits.hold(blast_counts(&mut tx, proposal, limits).await?) {
+        drop(tx);
+        // `false`: another replica handled this event, or the fault already
+        // waits; nothing new was proposed, so no trip to report.
+        let proposed = insert_remediation(pool, proposal, dedup_key, fault_signature).await?;
+        return Ok(if proposed {
+            AutoApproval::Held(hold)
+        } else {
+            AutoApproval::Skipped
+        });
     }
     if !claim_fault(&mut tx, dedup_key, proposal).await?
         || !insert_record(
@@ -1234,7 +1360,7 @@ pub async fn insert_auto_approved_remediation(
         )
         .await?
     {
-        return Ok(false);
+        return Ok(AutoApproval::Skipped);
     }
     release_fault(&mut tx, proposal.id).await?;
     let key = (proposal.id, proposal.created_at);
@@ -1244,7 +1370,7 @@ pub async fn insert_auto_approved_remediation(
     append_transition(&mut tx, key, "approved", actor, Some(detail)).await?;
     enqueue_command(&mut tx, key, envelope).await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(AutoApproval::Queued)
 }
 
 /// Approve a pending proposal and queue its command, atomically: of any number
@@ -1682,7 +1808,7 @@ mod agent_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ravn_core::{Severity, Source};
 
@@ -1718,7 +1844,7 @@ mod tests {
 
     /// A pool on a new schema of the live database: these tests replace and
     /// drop partitions of `events`, which the other live tests share.
-    async fn own_schema() -> PgPool {
+    pub(crate) async fn own_schema() -> PgPool {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL required");
         let schema = format!("event_partitions_{}", Uuid::now_v7().simple());
         sqlx::query(&format!("CREATE SCHEMA {schema}"))
@@ -1749,6 +1875,80 @@ mod tests {
             .fetch_all(pool)
             .await
             .unwrap()
+    }
+
+    /// Both #236 indexes exist on `events` and every partition, and the
+    /// newest-first page, alone and per host, is read from them.
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn event_search_indexes() {
+        let (admin, pool, name) = crate::remediation::tests::migrated_scratch_db().await;
+        maintain_event_partitions(&pool, 30, Utc::now())
+            .await
+            .unwrap();
+        let on_parent: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_indexes WHERE tablename = 'events' \
+             AND indexname IN ('events_occurred_id_idx', 'events_host_occurred_id_idx')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(on_parent, 2);
+        let partitions: Vec<String> = sqlx::query_scalar(
+            "SELECT c.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid \
+             WHERE i.inhparent = 'events'::regclass",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(partitions.len() > 1, "{partitions:?}");
+        for table in &partitions {
+            let defs: Vec<String> =
+                sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE tablename = $1")
+                    .bind(table)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            for cols in [
+                "(occurred_at DESC, id DESC)",
+                "(host, occurred_at DESC, id DESC)",
+            ] {
+                assert!(
+                    defs.iter().any(|d| d.ends_with(cols)),
+                    "{table} has no index on {cols}: {defs:?}"
+                );
+            }
+        }
+        // `title` is in neither index, so the plan cannot be an Index Only Scan.
+        // Every partition index of the host index also contains `occurred_at_id`.
+        for (sql, host_index) in [
+            (
+                "EXPLAIN SELECT title FROM events ORDER BY occurred_at DESC, id DESC LIMIT 50",
+                false,
+            ),
+            (
+                "EXPLAIN SELECT title FROM events WHERE host = 'h1' \
+                 ORDER BY occurred_at DESC, id DESC LIMIT 50",
+                true,
+            ),
+        ] {
+            let mut tx = pool.begin().await.unwrap();
+            for set in [
+                "SET LOCAL enable_seqscan = off",
+                "SET LOCAL enable_sort = off",
+            ] {
+                sqlx::query(set).execute(&mut *tx).await.unwrap();
+            }
+            let plan: Vec<String> = sqlx::query_scalar(sql).fetch_all(&mut *tx).await.unwrap();
+            let plan = plan.join("\n");
+            assert!(
+                plan.contains("Index Scan")
+                    && plan.contains("occurred_at_id")
+                    && plan.contains("host_occurred_at_id") == host_index,
+                "{sql}:\n{plan}"
+            );
+        }
+        crate::remediation::tests::drop_scratch_db(admin, pool, name).await;
     }
 
     /// A database from before #211 with events from 400 days ago, from today

@@ -18,6 +18,8 @@ cd "$(dirname "$0")/.."
 image=postgres:17-alpine
 # The tables migrations 0007 and 0015 guard with ravn_append_only(), in name order.
 audit_tables="control_state_audit remediation_transitions silence_audit"
+# The tables the #255 hash chain covers; silence_audit (#233) joins it in #282.
+chain_tables="control_state_audit remediation_transitions"
 src=ravn-brc-$$-src dst=ravn-brc-$$-dst
 work=$(mktemp -d)
 trap 'docker rm -fv "$src" "$dst" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
@@ -107,8 +109,8 @@ SQL
   chained=$(sql "$src" -c "SELECT string_agg(DISTINCT c.relname, ' ' ORDER BY c.relname)
       FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_proc p ON p.oid = t.tgfoid
      WHERE p.proname = 'ravn_audit_chain'")
-  [ "$chained" = "$audit_tables" ] ||
-    fail "chained tables are '$chained', this script checks '$audit_tables': chain the new table"
+  [ "$chained" = "$chain_tables" ] ||
+    fail "chained tables are '$chained', this script checks '$chain_tables': update chain_tables"
   counts "$src" > "$work/src.counts"
   if empty=$(grep '|0$' "$work/src.counts"); then
     fail "no sample rows in: $(echo "$empty" | cut -d'|' -f1 | tr '\n' ' '): add some above"
@@ -132,7 +134,7 @@ else
 fi
 
 # Recompute every row_hash and check each link to the row before.
-for t in $audit_tables; do
+for t in $chain_tables; do
   if [ -z "$(sql "$dst" -c "SELECT to_regprocedure('ravn_audit_canonical($t)')")" ]; then
     echo "skip: the restored $t predates the audit chain (#255)"
     continue

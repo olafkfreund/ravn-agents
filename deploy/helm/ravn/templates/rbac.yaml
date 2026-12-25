@@ -20,8 +20,9 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 ---
-# ClusterRole: read-only access to core/v1 Events, Pods, and the events.k8s.io
-# Events API. No write verbs — the controller is detection-only.
+# ClusterRole: read-only access to core/v1 Events, Pods, Namespaces, the
+# events.k8s.io Events API, and the Deployments, PVCs and HPAs the health
+# checks read (#248). No write verbs — the controller is detection-only.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -36,6 +37,22 @@ rules:
   - apiGroups: ["events.k8s.io"]
     resources: ["events"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch"]
+  {{- if .Values.controller.healthChecks.tlsSecrets }}
+  # Opt-in TLS expiry check (#248). RBAC cannot narrow this to type
+  # kubernetes.io/tls: it lets the controller list every Secret, data included.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["list"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

@@ -40,8 +40,15 @@ sandbox:
 ### Least privilege & network
 
 - The Kubernetes controller and node-agent use a **read-only** ClusterRole
-  (`get`, `list`, `watch`). The optional executor may `get`, `list` and `delete`
-  pods and `get` and `patch` deployments. The Helm chart
+  (`get`, `list`, `watch`). The controller also reads Deployments, PVCs and
+  HPAs for its health checks (#248). The opt-in TLS expiry check
+  (`controller.healthChecks.tlsSecrets=true`, or
+  `k8s/rbac/controller-tls-secrets-rbac.yaml`) adds `list` on Secrets, which
+  RBAC cannot narrow to `kubernetes.io/tls`: the controller can then read every
+  Secret **cluster-wide** (both grants are ClusterRoles, even with
+  `RAVN_K8S_NAMESPACE` set). It requests only TLS Secrets, parses only
+  `tls.crt` and never logs or sends Secret data. The optional executor may
+  `get`, `list` and `delete` pods and `get` and `patch` deployments. The Helm chart
   (`executor.enabled=true`) grants this **cluster-wide** through a ClusterRole,
   `kube-system` included; the raw manifests in `k8s/rbac/executor-rbac.yaml`
   grant it per namespace through Roles.
@@ -62,8 +69,19 @@ sandbox:
   on its own origin through its proxy. `RAVN_CORS_ORIGINS` lists the exact
   origins that may call it from a browser. A wildcard is refused at startup and
   credentials are never allowed (#210).
+- `ravn-mcp --listen` (Streamable HTTP, #257) binds loopback for a bare port,
+  refuses a non-loopback address without `--allowed-hosts`, requires a listed
+  bearer token on every request (compared in constant time; `read` or `mutate`
+  scope, and `mutate` still needs `--allow-mutations`), answers 403 to an
+  unlisted `Origin` or `Host`, and serves plain HTTP: put a TLS reverse proxy
+  in front.
 
 ## Known gaps
+
+- **`ravn-mcp` over HTTP (#257):** no throttle on failed authentication; the
+  control plane attributes every HTTP caller's action to `ravn-mcp`'s own
+  token, so the caller's name is only in `ravn-mcp`'s log; the binary does not
+  check the tokens file's mode (keep it `chmod 600`).
 
 - **Publisher identity limits (#178):** host agents publish over HTTP(S) with
   per-agent tokens (recommend a TLS proxy, as plain `http://` exposes tokens on

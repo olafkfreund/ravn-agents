@@ -229,6 +229,10 @@ mod tests {
             Severity::Warning
         );
         assert_eq!(kube_severity_for_reason("Started"), Severity::Info);
+        assert_eq!(
+            kube_severity_for_reason("ProgressDeadlineExceeded"),
+            Severity::Error
+        );
         // Unknown reasons are visible but not alarming.
         assert_eq!(kube_severity_for_reason("SomethingNew"), Severity::Warning);
     }

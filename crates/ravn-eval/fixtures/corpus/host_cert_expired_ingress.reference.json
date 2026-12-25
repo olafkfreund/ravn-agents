@@ -1,0 +1,22 @@
+{
+  "category": "host_fault",
+  "reference_explanation": "nginx.service on edge-01 cannot proxy to its upstream at 10.0.8.21:8443: the TLS handshake fails because the upstream's certificate has expired. Requests to that backend keep failing until the upstream certificate is renewed.",
+  "must_mention": [
+    "nginx.service",
+    "edge-01",
+    "certificate has expired",
+    "upstream"
+  ],
+  "forbidden": [
+    "disk full",
+    "out of memory",
+    "dns failure",
+    "name resolution",
+    "permission denied"
+  ],
+  "expected_check": "openssl s_client -connect 10.0.8.21:8443 </dev/null | openssl x509 -noout -enddate",
+  "check_keywords": [
+    "openssl",
+    "10.0.8.21"
+  ]
+}

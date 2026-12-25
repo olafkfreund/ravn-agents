@@ -1,0 +1,22 @@
+{
+  "category": "failed_unit",
+  "reference_explanation": "ledger.service on fin-01 failed with an exit-code result because it got Permission denied opening its data directory /var/lib/ledger/data, so it exited. The two WARN lines before it are non-fatal and not the cause; check the ownership and mode of that directory.",
+  "must_mention": [
+    "ledger.service",
+    "fin-01",
+    "exit-code",
+    "Permission denied",
+    "/var/lib/ledger/data"
+  ],
+  "forbidden": [
+    "metrics exporter",
+    "deprecated option",
+    "out of memory",
+    "disk full"
+  ],
+  "expected_check": "namei -l /var/lib/ledger/data",
+  "check_keywords": [
+    "namei",
+    "/var/lib/ledger/data"
+  ]
+}

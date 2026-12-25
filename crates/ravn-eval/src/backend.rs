@@ -282,6 +282,18 @@ impl RecordedBackend {
         self.read_recording(fixture_name)
     }
 
+    /// Whether this run holds a recording for `fixture_name`. Only a missing
+    /// file is `false`: a dangling symlink counts as present (so its read
+    /// fails), and any other error is returned rather than skipping the case.
+    pub fn has_recording(&self, fixture_name: &str) -> Result<bool> {
+        let path = self.dir.join(format!("{fixture_name}.txt"));
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("checking recording {}", path.display())),
+        }
+    }
+
     fn read_recording(&self, key: &str) -> Result<Completion> {
         let path = self.dir.join(format!("{key}.txt"));
         let content = std::fs::read_to_string(&path)
@@ -319,5 +331,40 @@ mod tests {
         let c = backend.complete_named("failed_unit_nginx").expect("replay");
         assert!(!c.content.trim().is_empty());
         assert!(c.latency_ms > 0.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn has_recording_tells_absent_from_present() {
+        let real = RecordedBackend::load(&RecordedBackend::recordings_dir().join("qwen3-1.7b"))
+            .expect("load recording");
+        let dir = std::env::temp_dir().join(format!("ravn-eval-has-rec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("present.txt"), "ok").unwrap();
+        let _ = std::fs::remove_file(dir.join("broken.txt"));
+        std::os::unix::fs::symlink(dir.join("missing-target"), dir.join("broken.txt")).unwrap();
+        let backend = RecordedBackend {
+            dir: dir.clone(),
+            ..real
+        };
+
+        assert!(backend.has_recording("present").unwrap());
+        assert!(!backend.has_recording("absent").unwrap());
+        assert!(
+            backend.has_recording("broken").unwrap(),
+            "a dangling symlink is not skipped"
+        );
+        assert!(
+            backend.complete_named("broken").is_err(),
+            "and its read still fails"
+        );
+        // Any error but NotFound is returned, not skipped: a file where the
+        // run directory should be gives NotADirectory, even as root.
+        let not_a_dir = RecordedBackend {
+            dir: dir.join("present.txt"),
+            ..backend
+        };
+        assert!(not_a_dir.has_recording("x").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

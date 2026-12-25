@@ -1,0 +1,28 @@
+{
+  "id": "019ed100-1000-7000-8000-00000000000b",
+  "occurred_at": "2026-06-16T03:12:09Z",
+  "observed_at": "2026-06-16T03:12:09Z",
+  "agent_id": "019ed100-0000-7000-8000-0000000000aa",
+  "host": "batch-01",
+  "severity": "critical",
+  "title": "unit failed: report-batch.service",
+  "category_hints": [
+    "batch",
+    "systemd",
+    "memory"
+  ],
+  "payload": {
+    "kind": "failed_unit",
+    "unit": "report-batch.service",
+    "result": "oom-kill",
+    "recent_log": [
+      "java[7731]: [gc] GC(412) Pause Young (G1 Evacuation Pause) 3890M->3702M(4096M) 48.211ms",
+      "java[7731]: [gc] GC(413) Pause Full (G1 Compaction Pause) 4021M->3987M(4096M) 1834.902ms",
+      "disk-monitor[1204]: /var disk usage 81%",
+      "java[7731]: [gc] GC(414) Pause Full (G1 Compaction Pause) 4090M->4071M(4096M) 2210.447ms",
+      "kernel: Out of memory: Killed process 7731 (java) total-vm:9120MB, anon-rss:4410MB",
+      "systemd[1]: report-batch.service: A process of this unit has been killed by the OOM killer.",
+      "systemd[1]: report-batch.service: Failed with result 'oom-kill'."
+    ]
+  }
+}

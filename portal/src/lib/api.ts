@@ -162,6 +162,8 @@ export interface RemediationRecord {
   command_id?: string | null;
   signature?: string | null;
   result?: ActionResult | null;
+  /** #234: whether the fault stayed away for the soak window after a success. */
+  effectiveness?: "soaking" | "effective" | "recurred" | null;
   updated_at: string;
 }
 
@@ -366,6 +368,66 @@ export async function putControl(patch: ControlPatch): Promise<ControlState> {
     body: JSON.stringify(patch),
   });
   return (await res.json()) as ControlState;
+}
+
+/** What an operator silence matches (#233); every present field must match. */
+export interface SilenceMatchers {
+  host?: string;
+  labels?: Record<string, string>;
+  template?: string;
+  source?: string;
+  namespace?: string;
+}
+
+export type SilenceKind = "silence" | "maintenance";
+
+export interface Silence {
+  id: string;
+  kind: SilenceKind;
+  matchers: SilenceMatchers;
+  starts_at: string;
+  ends_at: string;
+  reason: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SilenceSpec {
+  kind: SilenceKind;
+  matchers: SilenceMatchers;
+  starts_at?: string;
+  ends_at: string;
+  reason: string;
+}
+
+/** Active, scheduled and recently ended silences and maintenance windows. */
+export async function listSilences(): Promise<Silence[]> {
+  const res = await remediationFetch("/api/silences");
+  return (await res.json()) as Silence[];
+}
+
+/** Create a silence (admin only). A refused body throws the server's reason. */
+export async function createSilence(spec: SilenceSpec): Promise<Silence> {
+  const token = getToken();
+  const res = await fetch("/api/silences", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(spec),
+  });
+  if (res.status === 401) clearToken();
+  // remediationFetch drops the body of a 400 or 422, and here it is the reason.
+  if (res.status === 400 || res.status === 422) throw new Error(await res.text());
+  if (!res.ok) throw new Error(`could not create the silence (${res.status})`);
+  return (await res.json()) as Silence;
+}
+
+/** Delete a silence (admin only). */
+export async function deleteSilence(id: string): Promise<void> {
+  await remediationFetch(`/api/silences/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 /** Fetch system settings with authentication. */

@@ -26,6 +26,66 @@ usage, TLS certificate expiry, clock sync, DNS/TCP probes) and `oom_kill`
   the sandbox limits.
 - No change to the `ravnd` unit or the NixOS module.
 
+## Silences and maintenance windows ([#233](https://github.com/olafkfreund/ravn-agents/issues/233))
+
+No configuration change. See [Silences and maintenance windows](silences.md).
+
+- Migration `0015_silences.sql` adds the `silences` table, the append-only
+  `silence_audit` table and a nullable `events.silenced_by` column. The column
+  has no default, so Postgres only changes metadata, even on a large
+  `events` table.
+- New endpoints: `GET`, `POST /api/silences` and `PUT`, `DELETE
+  /api/silences/{id}`. Writes need an admin.
+- Ravn sends no `event`, `proposal` or `auto` notification for what a silence
+  matches, and holds a matched `auto` for approval. With no silence, nothing
+  changes.
+- `ravn_notifications_total` has a new outcome, `silenced`.
+- MCP: an eighth read-only tool, `list_silences`. Clients that pin the tool
+  count must allow for it.
+- Rolling upgrades: a replica still on the older server ignores silences and
+  can auto-run a remediation a silence matches. Finish the upgrade before you
+  rely on a silence.
+- Backups: `silence_audit` is checked by `scripts/backup-restore-check.sh`
+  like the other audit tables.
+- Rollback: an older `ravn-server` ignores the tables and the column, but the
+  migration must stay applied (the migrator refuses a missing migration).
+  Silences do nothing under the older server.
+
+## A fix counts only if the fault stays away ([#234](https://github.com/olafkfreund/ravn-agents/issues/234))
+
+- After a remediation reports `succeeded`, the server watches
+  `RAVN_REMEDIATION_SOAK_SECS` (default `900`, `60` to `86400`) for the same
+  fault on the same host. If it returns inside that window, the record is
+  marked `recurred`; otherwise it reads `effective` once the window passes.
+  Records in `GET /api/remediations` gain an `effectiveness` field
+  (`soaking`, `effective` or `recurred`), shown in the portal.
+- With auto-remediation on: once `RAVN_REMEDIATION_RECUR_MAX` (default `1`, at
+  least `1`) remediations of one fault on one host with one template have
+  recurred since the last effective one, auto decisions for that fault wait
+  for a human. The hold is announced by a `Remediation ineffective` event and
+  counted in `ravn_circuit_breaker_trips_total`; a human-approved run that
+  soaks clean lets auto run again. If the recurrence check itself fails, that
+  event's auto decision also waits for a human and is counted in
+  `ravn_circuit_breaker_overflow_total`. With auto off (the default) only the
+  record and the knowledge base's recall change.
+- Migration 0014 adds two nullable columns to `remediation_records` (nothing
+  to backfill), but checking the new column's constraint scans the table
+  under a lock that blocks reads and writes, and building its index then
+  blocks writes, so upgrade in a quiet window. An older `ravn-server` refuses
+  to start once 0014 is applied: to roll back, keep the migration file or
+  delete its row with `DELETE FROM _sqlx_migrations WHERE version = 14;`.
+
+## ravn-mcp over HTTP, and a system-health tool ([#257](https://github.com/olafkfreund/ravn-agents/issues/257))
+
+No action needed; stdio stays the default and HTTP is opt-in.
+
+- `ravn-mcp --listen ADDR --http-tokens-file PATH` serves Streamable HTTP at
+  `/mcp` with per-caller bearer tokens (`read` or `mutate` scope). New env vars:
+  `RAVN_MCP_LISTEN`, `RAVN_MCP_HTTP_TOKENS_FILE`, `RAVN_MCP_ALLOWED_HOSTS`,
+  `RAVN_MCP_ALLOWED_ORIGINS`. See [the MCP server guide](mcp-server.md#setup-http).
+- A seventh read-only tool, `get_system_health`, relays
+  `/api/system/health`. Clients that pin the tool count must allow for it.
+
 ## Alerts from Alertmanager and a generic webhook ([#232](https://github.com/olafkfreund/ravn-agents/issues/232))
 
 No action needed unless you want alerts.

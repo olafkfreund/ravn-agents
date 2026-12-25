@@ -14,7 +14,7 @@
 //!
 //! **Default-deny:** anything not explicitly matched by an `auto` rule requires
 //! approval. With no policy file set, every match is `approve` — P1 behaviour is
-//! exactly preserved. Three hard guardrails sit on top of the rules:
+//! exactly preserved. Four hard guardrails sit on top of the rules:
 //!
 //! 1. **Kill switch and freeze** (#169): auto-remediation off, or the fleet
 //!    frozen, forces every decision to `approve`, fleet-wide. Both live in the
@@ -27,7 +27,11 @@
 //!    remediation and a cap per label group. They are checked in Postgres when
 //!    the command is queued (`db::insert_auto_approved_remediation`), so they
 //!    hold across restarts and replicas; a reached limit leaves the decision
-//!    pending for a human.
+//!    pending for a human. Checked first: a fault whose remediation on this
+//!    host recurred inside its soak window since the last effective one (#234).
+//! 4. **Silences and maintenance windows** (#233): an operator silence that
+//!    matches holds an `auto` for approval, in `remediation::prepare` and again
+//!    inside the auto-approval transaction (`crate::silence`).
 //!
 //! Policy-file *signing* (so a tampered policy cannot silently widen
 //! auto-execution) is a follow-up; this PR covers evaluation, the auto path, the
@@ -193,6 +197,9 @@ pub struct BlastLimits {
     pub max_percent: u32,
     /// The agent label key that forms groups; `None` = the whole fleet.
     pub group_label: Option<String>,
+    /// Most recurred remediations of one fault on one host since its last
+    /// effective one (#234).
+    pub max_recurred: u32,
 }
 
 /// What Postgres counted for one auto-approval (#229).
@@ -206,11 +213,15 @@ pub struct BlastCounts {
     pub group_size: i64,
     /// Other members of that group with an outstanding command.
     pub group_busy: i64,
+    /// Recurred remediations of this fault since its last effective one (#234).
+    pub recurred: i64,
 }
 
 /// Why an auto decision was held for a human (#229).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hold {
+    /// The fault came back after its remediation (#234).
+    Ineffective,
     Breaker,
     FleetCap,
     GroupCap,
@@ -220,6 +231,7 @@ impl Hold {
     /// The trip event's title prefix.
     pub fn label(self) -> &'static str {
         match self {
+            Hold::Ineffective => "Remediation ineffective",
             Hold::Breaker => "Circuit breaker tripped",
             Hold::FleetCap => "Fleet blast-radius cap reached",
             Hold::GroupCap => "Group blast-radius cap reached",
@@ -228,8 +240,12 @@ impl Hold {
 }
 
 impl BlastLimits {
-    /// The first limit `c` reaches: breaker, then fleet cap, then group cap.
+    /// The first limit `c` reaches: an ineffective fix, then breaker, then
+    /// fleet cap, then group cap.
     pub fn hold(&self, c: BlastCounts) -> Option<Hold> {
+        if c.recurred >= i64::from(self.max_recurred) {
+            return Some(Hold::Ineffective);
+        }
         if c.host_hits >= i64::from(self.max_auto) {
             return Some(Hold::Breaker);
         }
@@ -388,6 +404,7 @@ mod tests {
             max_auto: 2,
             max_hosts: 3,
             max_percent: 25,
+            max_recurred: 1,
             ..Default::default()
         };
         let c = |host_hits, fleet_busy, group_size, group_busy| BlastCounts {
@@ -395,6 +412,7 @@ mod tests {
             fleet_busy,
             group_size,
             group_busy,
+            recurred: 0,
         };
         assert_eq!(limits.hold(c(0, 0, 0, 0)), None);
         assert_eq!(limits.hold(c(2, 0, 0, 0)), Some(Hold::Breaker));
@@ -407,9 +425,25 @@ mod tests {
         assert_eq!(limits.hold(c(0, 0, 1, 1)), Some(Hold::GroupCap));
         let off = BlastLimits {
             max_percent: 100,
-            ..limits
+            ..limits.clone()
         };
         assert_eq!(off.hold(c(0, 0, 1, 5)), None);
+        // An ineffective fix holds first (#234).
+        let recurred = BlastCounts {
+            recurred: 1,
+            ..c(0, 0, 0, 0)
+        };
+        assert_eq!(limits.hold(recurred), Some(Hold::Ineffective));
+        let both = BlastCounts {
+            recurred: 1,
+            ..c(2, 0, 0, 0)
+        };
+        assert_eq!(limits.hold(both), Some(Hold::Ineffective));
+        // The derived default holds everything: fail closed.
+        assert_eq!(
+            BlastLimits::default().hold(BlastCounts::default()),
+            Some(Hold::Ineffective)
+        );
     }
 
     #[test]

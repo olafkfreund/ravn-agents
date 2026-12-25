@@ -154,11 +154,16 @@ Detection closes the loop, under human control by default. The cycle is
   exactly the typed capability (e.g. restart a unit) — never arbitrary shell.
 - **Reflect.** The actuator verifies the new state and reports a result; the agent
   records it in an **at-most-once** idempotency ledger so a command never runs twice.
+  After a success the server watches a soak window for the same fault on the same
+  host: a fault that returns marks the record `recurred`, and further auto runs of
+  that fix wait for a human until one soaks clean.
 - **Review.** A **default-deny** policy engine plus blast-radius limits kept in
   Postgres (a per-`(host, template)` circuit breaker and fleet and label-group
   caps on concurrent auto-remediation) gate what may run; an optional policy can
   auto-approve low-risk actions, and a kill switch stops auto-approval at
   runtime; a fleet freeze also blocks approvals and command delivery.
+  Operator [silences and maintenance windows](silences.md) quiet the
+  notifications of what they match and hold its auto-approvals for a human.
   Retrospectives feed a per-environment **knowledge
   base** (markdown with deterministic recall).
 

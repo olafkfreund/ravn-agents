@@ -182,6 +182,16 @@ impl AppState {
         }
     }
 
+    /// Count a notification an operator silence held back (#233).
+    pub fn silenced(&self) {
+        if self.notifier.is_some() {
+            self.metrics
+                .notifications
+                .with_label_values(&["silenced"])
+                .inc();
+        }
+    }
+
     /// Put the stored controls in force (ignored when stale) and show them.
     pub fn apply_control(&self, snapshot: ControlSnapshot) {
         self.policy.apply_if_newer(snapshot);

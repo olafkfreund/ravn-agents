@@ -75,8 +75,10 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
+# Equivalent to @system-service minus @privileged and @resources. One "~"
+# negates the whole list; a second one is not a known group and is ignored.
 SystemCallFilter=@system-service
-SystemCallFilter=~@privileged ~@resources
+SystemCallFilter=~@privileged @resources
 UMask=0077
 
 [Install]

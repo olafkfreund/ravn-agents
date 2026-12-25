@@ -422,10 +422,34 @@ mod tests {
         assert_eq!(decoded.uptime_secs, 42);
     }
 
+    /// 429 and 503 ask the sender to slow down; `Retry-After` in seconds is
+    /// passed on, a date is not (#206).
     #[tokio::test]
-    async fn http_transport_retries_on_503_and_403() {
+    async fn http_transport_backs_off_on_429_and_503() {
+        use ravn_agent::buffer::Overloaded;
+        for (header, retry_after) in [
+            ("Retry-After: 7\r\n", Some(Duration::from_secs(7))),
+            ("", None),
+            ("Retry-After: Wed, 21 Oct 2026 07:28:00 GMT\r\n", None),
+        ] {
+            let (base, handle) = spawn_http_stub(vec![429, 503], header).await;
+            let transport =
+                Transport::connect(&base, Uuid::now_v7(), "real-host", Some("tok-busy".into()))
+                    .await
+                    .unwrap();
+            for status in [429, 503] {
+                let error = transport.publish(&sample_message()).await.expect_err("must stay buffered");
+                let overloaded = error.downcast_ref::<Overloaded>().unwrap_or_else(|| panic!("{status}: {error}"));
+                assert_eq!(overloaded.1, retry_after, "{status} with {header:?}");
+            }
+            assert_eq!(handle.await.unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_transport_retries_on_403() {
         // 200 is not "stored": a wrong server answering it must not lose the alarm.
-        let (base, handle) = spawn_http_stub(vec![503, 403, 200, 302], "").await;
+        let (base, handle) = spawn_http_stub(vec![403, 200, 302], "").await;
         let agent_id = Uuid::now_v7();
         let transport =
             Transport::connect(&base, agent_id, "real-host", Some("tok-err".into()))
@@ -433,13 +457,12 @@ mod tests {
                 .unwrap();
         let msg = sample_message();
 
-        let error = transport.publish(&msg).await.expect_err("503 must return Err to buffer");
+        let error = transport.publish(&msg).await.expect_err("403 must return Err to buffer");
         assert!(error.is::<Refused>(), "an HTTP status is an answer");
-        assert!(transport.publish(&msg).await.is_err(), "403 must return Err to buffer");
         assert!(transport.publish(&msg).await.is_err(), "only 202 means stored");
         assert!(transport.publish(&msg).await.is_err(), "a redirect is not followed");
         let seen = handle.await.unwrap();
-        assert_eq!(seen.len(), 4);
+        assert_eq!(seen.len(), 3);
     }
 
     #[tokio::test]

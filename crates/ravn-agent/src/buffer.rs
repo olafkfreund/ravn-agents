@@ -17,8 +17,9 @@ use rusqlite::{params, Connection};
 use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
 
-/// The server answered and did not store this payload. Any other publish error,
-/// including a gateway's 502 or 504, means the server was not reached.
+/// The server answered and did not store this payload. An [`Overloaded`] error
+/// means it asked the sender to slow down; any other publish error, including a
+/// gateway's 502 or 504, means the server was not reached.
 #[derive(Debug)]
 pub struct Refused(pub String);
 
@@ -30,9 +31,24 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// The server, or a proxy in front of it, answered 429 or 503: it is rate
+/// limiting or overloaded. The second field is the answer's `Retry-After`.
+/// Ends the pass; the drain backs off (#206).
+#[derive(Debug)]
+pub struct Overloaded(pub String, pub Option<Duration>);
+
+impl std::fmt::Display for Overloaded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Overloaded {}
+
 /// Judge the control plane's answer to a publish: `Ok` means the entry can be
-/// removed, a [`Refused`] error that it was answered but not stored, any other
-/// error that the server was not reached.
+/// removed, a [`Refused`] error that it was answered but not stored, an
+/// [`Overloaded`] error that the sender must slow down, any other error that
+/// the server was not reached.
 pub fn ack(url: &str, response: &reqwest::Response) -> anyhow::Result<()> {
     let status = response.status();
     if status == reqwest::StatusCode::ACCEPTED {
@@ -47,12 +63,23 @@ pub fn ack(url: &str, response: &reqwest::Response) -> anyhow::Result<()> {
         return Ok(());
     }
     let failure = format!("POST {url} failed ({status})");
-    // A gateway that cannot reach the server. 503 is the server's own
-    // per-entry insert failure, so it stays a refusal.
-    if matches!(status.as_u16(), 502 | 504) {
-        anyhow::bail!(failure);
+    match status.as_u16() {
+        // A gateway that cannot reach the server.
+        502 | 504 => anyhow::bail!(failure),
+        // Rate limited (429) or overloaded (503: the server could not store
+        // the entry, or a proxy has no backend). More requests make it worse.
+        429 | 503 => {
+            // shortcut: only the seconds form of Retry-After is read; a date
+            // falls back to the computed wait. Parse it if a proxy sends one.
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+                .map(Duration::from_secs);
+            Err(Overloaded(failure, retry_after).into())
+        }
+        _ => Err(Refused(failure).into()),
     }
-    Err(Refused(failure).into())
 }
 
 // Both walk the `outbox_age` index: a sort would spill to a temporary file,
@@ -204,39 +231,78 @@ where
     }
 }
 
-/// Publish the outbox, continuing after the first `skip` entries, so a refused
-/// entry never blocks the queue. An entry is removed only once published.
-/// A refused entry is passed over; an unreachable server ends the pass. Returns
-/// `false` when the caller should back off: unreachable, or nothing delivered.
-pub async fn drain<F, Fut>(buffer: &Buffer, skip: &mut usize, mut publish: F) -> bool
+/// The wait after a pass that did not reach the server or delivered nothing.
+const RETRY: Duration = Duration::from_secs(1);
+/// The wait after the first overloaded answer; it doubles with each further one.
+const OVERLOAD_BASE: Duration = Duration::from_secs(2);
+/// The longest wait, computed or asked for with `Retry-After`: an alarm must
+/// not sit in the outbox for longer once the server has recovered.
+const OVERLOAD_MAX: Duration = Duration::from_secs(60);
+
+/// Where the drain is between passes.
+#[derive(Default)]
+pub struct Cursor {
+    /// Entries passed over; the retry tick sets it back to 0.
+    pub skip: usize,
+    /// Overloaded answers since the last delivery.
+    overloaded: u32,
+}
+
+/// The wait after the `overloaded`-th overloaded answer in a row: the server's
+/// `Retry-After` if it sent one, else 2 s doubling to 60 s, of which a random
+/// half to all is taken, so a fleet that was turned away together does not come
+/// back together.
+fn backoff(overloaded: u32, retry_after: Option<Duration>) -> Duration {
+    let wait = retry_after.unwrap_or_else(|| {
+        let full = OVERLOAD_BASE.saturating_mul(1 << (overloaded.max(1) - 1).min(16));
+        full.min(OVERLOAD_MAX).mul_f64(rand::Rng::gen_range(&mut rand::thread_rng(), 0.5..=1.0))
+    });
+    wait.clamp(RETRY, OVERLOAD_MAX)
+}
+
+/// Publish the outbox, continuing after the first `cursor.skip` entries, so a
+/// refused entry never blocks the queue. An entry is removed only once
+/// published. A refused entry is passed over; an unreachable or overloaded
+/// server ends the pass. Returns how long the caller must wait before the next
+/// pass: `None` when there is nothing left to try before a wake-up or the tick.
+pub async fn drain<F, Fut>(buffer: &Buffer, cursor: &mut Cursor, mut publish: F) -> Option<Duration>
 where
     F: FnMut(Message) -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
 {
     let (mut delivered, mut failed) = (false, false);
     loop {
-        let batch = match buffer.drain_batch(*skip, 100) {
-            Ok(batch) if batch.is_empty() => return delivered || !failed,
+        let batch = match buffer.drain_batch(cursor.skip, 100) {
+            Ok(batch) if batch.is_empty() => return (failed && !delivered).then_some(RETRY),
             Ok(batch) => batch,
             Err(error) => {
                 tracing::warn!(%error, "outbox read failed");
-                return false;
+                return Some(RETRY);
             }
         };
         for (id, stored, message) in batch {
             if let Err(error) = publish(message).await {
-                *skip += 1;
+                // An overloaded answer passes the entry over too: a 503 can be
+                // about this entry alone, and it must not block the others.
+                cursor.skip += 1;
                 failed = true;
                 tracing::warn!(%error, event_id = %id, "publish failed; kept in outbox");
                 if error.is::<Refused>() {
                     continue;
                 }
-                return false;
+                let Some(Overloaded(_, retry_after)) = error.downcast_ref() else {
+                    return Some(RETRY);
+                };
+                cursor.overloaded = cursor.overloaded.saturating_add(1);
+                let wait = backoff(cursor.overloaded, *retry_after);
+                tracing::warn!(retry_in_secs = wait.as_secs(), "control plane overloaded; backing off");
+                return Some(wait);
             }
             delivered = true;
+            cursor.overloaded = 0;
             // Skip it too, or a delete that keeps failing resends it every second.
             if let Err(error) = buffer.delete(&id, &stored) {
-                *skip += 1;
+                cursor.skip += 1;
                 tracing::warn!(%error, event_id = %id, "outbox delete failed");
             }
         }
@@ -253,15 +319,16 @@ where
     let mut tick = tokio::time::interval(retry_every);
     // Ticks missed during an outage must not fire back to back.
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut skip = 0;
+    let mut cursor = Cursor::default();
     loop {
-        if drain(buffer, &mut skip, &mut publish).await {
-            tokio::select! {
+        match drain(buffer, &mut cursor, &mut publish).await {
+            None => tokio::select! {
                 _ = wake.notified() => {}
-                _ = tick.tick() => skip = 0,
-            }
-        } else {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+                _ = tick.tick() => cursor.skip = 0,
+            },
+            // A wake-up does not cut the wait short: new events must not reach
+            // a server that asked for time.
+            Some(wait) => tokio::time::sleep(wait).await,
         }
     }
 }
@@ -380,6 +447,66 @@ mod tests {
                 .collect::<Result<_, _>>()
                 .unwrap();
             assert!(!plan.iter().any(|row| row.contains("TEMP B-TREE")), "{sql}: {plan:?}");
+        }
+    }
+
+    fn busy(retry_after: Option<u64>) -> anyhow::Error {
+        Overloaded("busy".into(), retry_after.map(Duration::from_secs)).into()
+    }
+
+    /// One request per pass while the server is overloaded, and the wait grows (#206).
+    #[tokio::test]
+    async fn overloaded_answer_ends_the_pass_and_the_wait_grows() {
+        let b = buf(100);
+        for _ in 0..8 {
+            b.enqueue(&msg()).unwrap();
+        }
+        let (mut cursor, mut attempts) = (Cursor::default(), 0);
+        for full in [2, 4, 8, 16, 32, 60, 60].map(Duration::from_secs) {
+            let wait = drain(&b, &mut cursor, |_| {
+                attempts += 1;
+                async { Err(busy(None)) }
+            })
+            .await
+            .expect("an overloaded pass asks for a wait");
+            assert!(full / 2 <= wait && wait <= full, "{wait:?} is not half to all of {full:?}");
+        }
+        assert_eq!(attempts, 7);
+        assert_eq!(b.len().unwrap(), 8);
+    }
+
+    #[tokio::test]
+    async fn retry_after_is_honoured_within_bounds() {
+        let b = buf(100);
+        for _ in 0..3 {
+            b.enqueue(&msg()).unwrap();
+        }
+        let mut cursor = Cursor::default();
+        for (asked, wait) in [(7, 7), (3600, 60), (0, 1)] {
+            let pass = drain(&b, &mut cursor, |_| async move { Err(busy(Some(asked))) }).await;
+            assert_eq!(pass, Some(Duration::from_secs(wait)), "Retry-After: {asked}");
+        }
+    }
+
+    /// A 503 can be about one entry alone: it must not hold back the others
+    /// (#190), and what they deliver starts the wait small again.
+    #[tokio::test]
+    async fn overloaded_entry_does_not_block_and_a_delivery_resets_the_wait() {
+        let b = buf(100);
+        let stuck = msg();
+        b.enqueue(&stuck).unwrap();
+        let publish = |m: Message| {
+            let ok = m.event.id != stuck.event.id;
+            async move { if ok { Ok(()) } else { Err(busy(None)) } }
+        };
+        let mut cursor = Cursor::default();
+        for _ in 0..4 {
+            b.enqueue(&msg()).unwrap();
+            let wait = drain(&b, &mut cursor, publish).await.expect("the stuck entry is answered 503");
+            assert!(wait <= OVERLOAD_BASE, "{wait:?}: the delivery did not reset the wait");
+            assert_eq!(drain(&b, &mut cursor, publish).await, None, "the stuck entry blocks the next");
+            assert_eq!(b.len().unwrap(), 1);
+            cursor.skip = 0; // the retry tick
         }
     }
 

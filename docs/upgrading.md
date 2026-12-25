@@ -28,6 +28,28 @@ RAVN_CORS_ORIGINS=https://portal.example.com,http://localhost:5173
   `systemd.services.ravn-server.environment.RAVN_CORS_ORIGINS = "https://portal.example.com";`.
 - Agents, `curl` and the MCP server are not affected.
 
+## Agents back off on 429 and 503 ([#206](https://github.com/olafkfreund/ravn-agents/issues/206))
+
+No action needed; agents and server can be upgraded in any order.
+
+- `ravnd` (HTTP) and the Kubernetes agents (HTTP ingest) stop sending when the
+  control plane, or a proxy in front of it, answers `429` or `503`, and wait
+  1 s to 60 s before the next request. A `Retry-After` given in seconds is
+  honoured up to 60 s.
+- The agent log shows `control plane overloaded; backing off` with
+  `retry_in_secs`.
+- Events raised meanwhile queue in the outbox (`RAVN_BUFFER_MAX`) and can
+  arrive up to 60 s after the control plane has recovered.
+- An entry the control plane keeps answering `503` (it could not store it)
+  stays queued and is tried again. On an agent that delivers nothing else in
+  between, the wait for that entry grows to 30 to 60 s, and an event raised
+  during the wait is sent when it ends: up to 60 s late although the control
+  plane is healthy. The log line above repeats for as long as this lasts.
+- An agent sees `429` when it sends faster than the server's
+  `RAVN_INGEST_RATE_LIMIT_CAPACITY` (`100`) and
+  `RAVN_INGEST_RATE_LIMIT_REFILL_RATE` (`10` per second) allow, typically while
+  it drains a backlog after an outage.
+
 ## The control-plane unit denies `@resources` ([#207](https://github.com/olafkfreund/ravn-agents/issues/207))
 
 Hosts that run the control plane from `dist/systemd/ravn-server.service`:

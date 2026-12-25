@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 210
 author: olafkfreund
 intent: intent/2026-12-25-210-cors-allowlist.md

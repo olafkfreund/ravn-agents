@@ -3,7 +3,8 @@
 //! Prepare (in `remediation.rs`) matches a curated [`Template`] to a fault; this
 //! module decides *what happens next* without the LLM ever touching the choice.
 //! A per-environment policy file (`RAVN_POLICY_FILE`, optional) maps
-//! `{risk_tier × scope}` to one of [`PolicyDecision::Auto`],
+//! `{risk_tier × scope}` (scope: host, template, agent labels and K8s
+//! namespace, #230) to one of [`PolicyDecision::Auto`],
 //! [`PolicyDecision::Approve`], or [`PolicyDecision::Forbid`]:
 //!
 //! - `auto` → the control plane immediately signs and enqueues the command and
@@ -32,6 +33,7 @@
 //! auto-execution) is a follow-up; this PR covers evaluation, the auto path, the
 //! circuit breaker, and the kill switch.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -52,35 +54,67 @@ pub enum PolicyDecision {
 }
 
 /// One declarative policy rule: a `{tier × scope}` match mapped to a decision.
-/// Scope is deliberately simple — an optional host glob plus the tier. A rule
-/// with no `host` matches every host.
+/// Scope is a host glob, a template glob, label selectors and a namespace glob
+/// (#230), ANDed with the tier; an absent key matches anything.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyRule {
     /// Optional host glob (e.g. `web-*`, `*.prod`). Absent → matches any host.
     #[serde(default)]
     pub host: Option<String>,
+    /// Optional template-id glob (e.g. `nginx-*`). Absent → any template.
+    #[serde(default)]
+    pub template: Option<String>,
+    /// Agent labels that must all be present with these exact values.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Optional K8s namespace glob; never matches an event without a namespace.
+    #[serde(default)]
+    pub namespace: Option<String>,
     /// The risk tier this rule applies to.
     pub tier: RiskTier,
     /// The decision to take when the rule matches.
     pub decision: PolicyDecision,
 }
 
+/// What one policy decision is about: the matched remediation's target.
+#[derive(Debug, Clone, Copy)]
+pub struct Target<'a> {
+    pub host: &'a str,
+    pub template_id: &'a str,
+    pub namespace: Option<&'a str>,
+    pub labels: &'a BTreeMap<String, String>,
+}
+
 impl PolicyRule {
-    /// Whether this rule applies to `(host, tier)`.
-    fn matches(&self, host: &str, tier: RiskTier) -> bool {
+    /// Whether this rule applies to `(target, tier)`.
+    fn matches(&self, t: &Target<'_>, tier: RiskTier) -> bool {
         self.tier == tier
             && self
                 .host
                 .as_deref()
-                .map(|g| glob_match(g, host))
+                .map(|g| glob_match(g, t.host))
                 .unwrap_or(true)
+            && self
+                .template
+                .as_deref()
+                .map(|g| glob_match(g, t.template_id))
+                .unwrap_or(true)
+            && self
+                .namespace
+                .as_deref()
+                .map(|g| t.namespace.is_some_and(|ns| glob_match(g, ns)))
+                .unwrap_or(true)
+            && self.labels.iter().all(|(k, v)| t.labels.get(k) == Some(v))
     }
 }
 
 /// The declarative policy: an ordered list of rules. The **first** matching rule
-/// wins; an unmatched `{host, tier}` defaults to [`PolicyDecision::Approve`]
-/// (default-deny — nothing auto-executes unless a rule says so).
+/// wins, so put narrower rules first; an unmatched target defaults to
+/// [`PolicyDecision::Approve`] (default-deny — nothing auto-executes unless a
+/// rule says so). Unknown keys are refused, so a typo cannot widen a rule.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Policy {
     #[serde(default, rename = "rule")]
     rules: Vec<PolicyRule>,
@@ -99,6 +133,9 @@ impl Policy {
                         tracing::warn!(
                             tier = ?rule.tier,
                             host = rule.host.as_deref().unwrap_or("*"),
+                            template = rule.template.as_deref().unwrap_or("*"),
+                            labels = ?rule.labels,
+                            namespace = rule.namespace.as_deref().unwrap_or("*"),
                             "policy rule auto-approves a non-safe tier; it has no effect (only `safe` auto-executes)"
                         );
                     }
@@ -121,12 +158,12 @@ impl Policy {
         }
     }
 
-    /// The raw rule decision for `(host, tier)` before any guardrail is applied.
+    /// The raw rule decision for `(target, tier)` before any guardrail is applied.
     /// First matching rule wins; no match → `approve` (default-deny).
-    fn decide(&self, host: &str, tier: RiskTier) -> PolicyDecision {
+    fn decide(&self, t: &Target<'_>, tier: RiskTier) -> PolicyDecision {
         self.rules
             .iter()
-            .find(|r| r.matches(host, tier))
+            .find(|r| r.matches(t, tier))
             .map(|r| r.decision)
             .unwrap_or(PolicyDecision::Approve)
     }
@@ -237,6 +274,11 @@ impl PolicyEngine {
         &self.limits
     }
 
+    /// Whether any rule selects on labels; prepare reads labels only then.
+    pub fn uses_labels(&self) -> bool {
+        self.policy.rules.iter().any(|r| !r.labels.is_empty())
+    }
+
     /// The controls currently in force.
     pub fn control(&self) -> ControlSnapshot {
         *self.control.lock().expect("control state poisoned")
@@ -254,24 +296,24 @@ impl PolicyEngine {
     /// Decide what to do with a matched remediation, applying the in-process
     /// guardrails: kill switch → safe-only auto → policy rule. The blast-radius
     /// limits are checked in Postgres when an `auto` command is queued (#229).
-    pub fn evaluate(&self, host: &str, tier: RiskTier, template_id: &str) -> PolicyDecision {
+    pub fn evaluate(&self, t: &Target<'_>, tier: RiskTier) -> PolicyDecision {
         // Kill switch and freeze force everything to manual approval.
         let control = self.control();
         if !control.auto_remediation || control.freeze {
-            return match self.policy.decide(host, tier) {
+            return match self.policy.decide(t, tier) {
                 PolicyDecision::Forbid => PolicyDecision::Forbid,
                 _ => PolicyDecision::Approve,
             };
         }
 
-        let mut decision = self.policy.decide(host, tier);
+        let mut decision = self.policy.decide(t, tier);
 
         // Only `safe` auto-executes (#169): `guarded` and `dangerous` always
         // wait for a human, regardless of the rule.
         if decision == PolicyDecision::Auto && tier != RiskTier::Safe {
             tracing::warn!(
-                host,
-                template = template_id,
+                host = t.host,
+                template = t.template_id,
                 ?tier,
                 "policy auto for non-safe tier downgraded to approve"
             );
@@ -331,7 +373,13 @@ mod tests {
 
     /// Shorthand for [`PolicyEngine::evaluate`].
     fn decide(eng: &PolicyEngine, host: &str, tier: RiskTier, tmpl: &str) -> PolicyDecision {
-        eng.evaluate(host, tier, tmpl)
+        let target = Target {
+            host,
+            template_id: tmpl,
+            namespace: None,
+            labels: &BTreeMap::new(),
+        };
+        eng.evaluate(&target, tier)
     }
 
     #[test]
@@ -393,6 +441,26 @@ mod tests {
             decide(&eng, "any-host", RiskTier::Guarded, "t"),
             PolicyDecision::Approve
         );
+        // #230: PostgreSQL asks even on the web fleet; shop pods on staging auto-run.
+        assert_eq!(
+            decide(&eng, "web-1", RiskTier::Safe, "postgresql-restart"),
+            PolicyDecision::Approve
+        );
+        let staging = BTreeMap::from([("env".to_string(), "staging".to_string())]);
+        let pod = |labels| Target {
+            host: "k8s",
+            template_id: "k8s-pod-restart",
+            namespace: Some("shop"),
+            labels,
+        };
+        assert_eq!(
+            eng.evaluate(&pod(&staging), RiskTier::Safe),
+            PolicyDecision::Auto
+        );
+        assert_eq!(
+            eng.evaluate(&pod(&BTreeMap::new()), RiskTier::Safe),
+            PolicyDecision::Approve
+        );
         // A missing file is the default-deny policy: everything approves.
         let missing = Policy::load_file(std::path::Path::new("/no/such/policy.toml")).unwrap();
         let eng = PolicyEngine::new(
@@ -408,6 +476,165 @@ mod tests {
             decide(&eng, "web-1", RiskTier::Safe, "t"),
             PolicyDecision::Approve
         );
+    }
+
+    #[test]
+    fn unknown_rule_key_is_rejected() {
+        let src = r#"[[rule]]
+                     hots = "web-*"
+                     tier = "safe"
+                     decision = "auto""#;
+        assert!(toml::from_str::<Policy>(src).is_err());
+    }
+
+    #[test]
+    fn unknown_top_level_key_is_rejected() {
+        let src = r#"[[rules]]
+                     tier = "safe"
+                     decision = "auto""#;
+        assert!(toml::from_str::<Policy>(src).is_err());
+    }
+
+    fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn scope_keys_narrow_a_rule() {
+        let eng = engine(
+            r#"[[rule]]
+               template = "postgresql-*"
+               tier = "safe"
+               decision = "approve"
+               [[rule]]
+               labels = { role = "web", env = "prod" }
+               tier = "safe"
+               decision = "auto"
+               [[rule]]
+               namespace = "shop*"
+               tier = "safe"
+               decision = "forbid""#,
+            true,
+            5,
+        );
+        let eval = |tmpl: &str, l: &BTreeMap<String, String>, ns: Option<&str>| {
+            let t = Target {
+                host: "host-1",
+                template_id: tmpl,
+                namespace: ns,
+                labels: l,
+            };
+            eng.evaluate(&t, RiskTier::Safe)
+        };
+        let web_prod = labels(&[("role", "web"), ("env", "prod")]);
+        let none = BTreeMap::new();
+        use PolicyDecision::*;
+        assert_eq!(eval("postgresql-restart", &web_prod, None), Approve);
+        assert_eq!(eval("nginx-restart", &web_prod, None), Auto);
+        assert_eq!(
+            eval("nginx-restart", &labels(&[("role", "web")]), None),
+            Approve
+        );
+        assert_eq!(
+            eval(
+                "nginx-restart",
+                &labels(&[("role", "db"), ("env", "prod")]),
+                None
+            ),
+            Approve
+        );
+        assert_eq!(eval("nginx-restart", &none, Some("shop-eu")), Forbid);
+        assert_eq!(eval("nginx-restart", &none, Some("other")), Approve);
+        assert_eq!(eval("nginx-restart", &none, None), Approve);
+    }
+
+    /// The rules of `policy/example.toml` before #230 (comments dropped).
+    const PRE_230_EXAMPLE: &str = r#"
+[[rule]]
+host = "web-*"
+tier = "safe"
+decision = "auto"
+
+[[rule]]
+tier = "guarded"
+decision = "approve"
+
+[[rule]]
+host = "db-*"
+tier = "dangerous"
+decision = "forbid"
+"#;
+
+    fn dev_policy() -> Policy {
+        let path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../policy/dev.toml"
+        ));
+        Policy::load_file(path).expect("load dev policy")
+    }
+
+    #[test]
+    fn pre_230_policy_keeps_its_decisions() {
+        use PolicyDecision::*;
+        let example = toml::from_str::<Policy>(PRE_230_EXAMPLE).expect("parse example");
+        let web = labels(&[("role", "web")]);
+        let none = BTreeMap::new();
+        let contexts: [(&BTreeMap<String, String>, Option<&str>); 2] =
+            [(&none, None), (&web, Some("shop"))];
+        let limits = || BlastLimits {
+            max_auto: 5,
+            window: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let example = PolicyEngine::new(example, true, limits());
+        let dev = PolicyEngine::new(dev_policy(), true, limits());
+        for host in ["web-1", "db-1", "other"] {
+            for tier in [RiskTier::Safe, RiskTier::Guarded, RiskTier::Dangerous] {
+                for tmpl in ["t", "postgresql-restart"] {
+                    for (l, ns) in contexts {
+                        let t = Target {
+                            host,
+                            template_id: tmpl,
+                            namespace: ns,
+                            labels: l,
+                        };
+                        let want = match (host, tier) {
+                            ("web-1", RiskTier::Safe) => Auto,
+                            ("db-1", RiskTier::Dangerous) => Forbid,
+                            _ => Approve,
+                        };
+                        assert_eq!(example.evaluate(&t, tier), want, "{host} {tier:?} {tmpl}");
+                        let want = if tier == RiskTier::Safe {
+                            Auto
+                        } else {
+                            Approve
+                        };
+                        assert_eq!(dev.evaluate(&t, tier), want, "dev {host} {tier:?} {tmpl}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uses_labels_only_with_label_rules() {
+        // Pre-#230 files have no label rules; the current example has one.
+        let uses = |p: Policy| PolicyEngine::new(p, true, BlastLimits::default()).uses_labels();
+        assert!(!uses(toml::from_str(PRE_230_EXAMPLE).unwrap()));
+        assert!(!uses(dev_policy()));
+        let example = Policy::load_file(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../policy/example.toml"
+        )))
+        .expect("load example policy");
+        assert!(uses(example));
+        let rule =
+            |l: &str| format!("[[rule]]\nlabels = {l}\ntier = \"safe\"\ndecision = \"auto\"");
+        assert!(engine(&rule(r#"{ role = "web" }"#), true, 5).uses_labels());
+        assert!(!engine(&rule("{}"), true, 5).uses_labels());
     }
 
     #[test]

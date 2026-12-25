@@ -1,7 +1,13 @@
 # Example remediation policy (#116). Point RAVN_POLICY_FILE at a per-env file
-# like this one. The policy is DEFAULT-DENY: any {host, risk_tier} not matched
-# by an `auto` rule requires human approval. `forbid` produces no proposal at
-# all. Rules are evaluated top-to-bottom; the FIRST match wins.
+# like this one. The policy is DEFAULT-DENY: anything not matched by an `auto`
+# rule requires human approval. `forbid` produces no proposal at all.
+#
+# A rule has `tier` and `decision`, and may narrow its scope with `host` (host
+# glob), `template` (template-id glob), `labels` (agent labels that must all
+# match exactly) and `namespace` (K8s namespace glob; never matches an event
+# without one) (#230). An absent key matches anything. Rules are evaluated
+# top-to-bottom and the FIRST match wins, so put narrower rules first. An
+# unknown or misspelled key stops ravn-server from starting.
 #
 # Guardrails always apply on top of these rules:
 #   - the global kill switch (`auto_remediation` in PUT /api/control) and the
@@ -15,10 +21,18 @@
 #   - a fleet cap holds `auto` while RAVN_REMEDIATION_AUTO_MAX_HOSTS other hosts
 #     have a command outstanding, and a group cap while
 #     RAVN_REMEDIATION_AUTO_MAX_PERCENT of the target's group (agents sharing
-#     its RAVN_REMEDIATION_AUTO_GROUP_LABEL value) do.
+#     its RAVN_REMEDIATION_AUTO_GROUP_LABEL value) do;
+#   - agent labels are set by admins (PUT /api/agents/{id}/labels); with
+#     `labels` rules, a relabel can change what auto-runs.
 #
 # NOTE: policy-file *signing* (so a tampered policy cannot widen auto-execution)
 # is a follow-up; this file is loaded as-is for now.
+
+# Ask before restarting PostgreSQL anywhere, even on the web fleet.
+[[rule]]
+template = "postgresql-*"
+tier = "safe"
+decision = "approve"
 
 # Auto-restart safe, idempotent remediations on the web fleet.
 [[rule]]
@@ -36,3 +50,11 @@ decision = "approve"
 host = "db-*"
 tier = "dangerous"
 decision = "forbid"
+
+# Auto-restart crashed pods in the shop namespace on staging clusters
+# (labels are the reporting agent's; for K8s events, the controller's).
+[[rule]]
+namespace = "shop"
+labels = { env = "staging" }
+tier = "safe"
+decision = "auto"

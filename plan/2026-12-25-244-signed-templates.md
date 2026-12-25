@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 244
 author: olafkfreund
 spec: spec/2026-12-25-244-signed-templates.md

@@ -34,6 +34,7 @@ use crate::command::CommandSigner;
 use crate::db::{self, Decided, ResultOutcome, Transition};
 use crate::notify::{Kind, Notification};
 use crate::policy::{BlastLimits, Hold, PolicyDecision, Target};
+use crate::silence::Subject;
 
 // ---------------------------------------------------------------------------
 // Typed field accessor (#151)
@@ -232,6 +233,8 @@ fn payload_kind_str(p: &Payload) -> &'static str {
         // completeness.
         Payload::CircuitBreakerTrip(_) => "circuit_breaker_trip",
         Payload::AgentSilence(_) => "agent_silence",
+        Payload::HostCheck(_) => "host_check",
+        Payload::OomKill(_) => "oom_kill",
         Payload::Alert(_) => "alert",
     }
 }
@@ -661,6 +664,7 @@ impl RemediationStore {
         envelope: &CommandEnvelope,
         fault_signature: String,
         limits: &BlastLimits,
+        subject: &Subject<'_>,
     ) -> AutoOutcome {
         let key = DedupKey::from_proposal(&proposal);
         let id = proposal.id;
@@ -671,6 +675,7 @@ impl RemediationStore {
             envelope,
             &fault_signature,
             limits,
+            subject,
         )
         .await
         {
@@ -844,7 +849,12 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
         proposal.rationale = format!("{} {}", proposal.rationale, note);
     }
 
-    let labels = if state.policy.uses_labels() {
+    // Read fresh for each fault (#233, D6); an error holds `auto` below.
+    let silences = db::active_silences(&state.pool).await;
+    let silences_use_labels = silences
+        .as_ref()
+        .is_ok_and(|s| crate::silence::any_uses_labels(s));
+    let labels = if state.policy.uses_labels() || silences_use_labels {
         match db::agent_labels(&state.pool, event.agent_id.0).await {
             Ok(labels) => labels,
             Err(e) => {
@@ -862,7 +872,22 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
         namespace: event_field(event, "payload.namespace"),
         labels: &labels,
     };
-    let decision = state.policy.evaluate(&target, template.risk_tier);
+    let source = db::enum_str(&event.source());
+    let subject = Subject {
+        host: &event.host,
+        source: &source,
+        template: Some(&template_id),
+        namespace: target.namespace,
+        labels: &labels,
+    };
+    let held = silences.map(|s| crate::silence::first_match(&s, &subject));
+    let raw = state.policy.evaluate(&target, template.risk_tier);
+    let decision = hold_for_silence(raw, &held);
+    // Some(id): a silence matched, so this remediation sends no notification.
+    let silenced = held.as_ref().ok().copied().flatten();
+    if let (PolicyDecision::Auto, Some(id)) = (raw, silenced) {
+        proposal.rationale = format!("{} auto-execution held by silence {id}", proposal.rationale);
+    }
 
     // An unmarked recurrence must not auto-run: fail closed, as for the limits (#234).
     let decision = if marked.is_none() && decision == PolicyDecision::Auto {
@@ -880,7 +905,13 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
             state.metrics.record_remediation_proposed("approve");
             if let Some(id) = state.remediations.insert(proposal, signature).await {
                 tracing::info!(proposal = %id, template = %template_id, host = %event.host, "remediation proposed (awaiting approval)");
-                state.notify(|| Notification::remediation(Kind::Proposal, event, id, &template_id));
+                if silenced.is_some() {
+                    state.silenced();
+                } else {
+                    state.notify(|| {
+                        Notification::remediation(Kind::Proposal, event, id, &template_id)
+                    });
+                }
             }
         }
         PolicyDecision::Auto => {
@@ -891,12 +922,29 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
                 &template_id,
                 &event.host,
                 signature,
+                &subject,
             )
             .await
             {
                 state.notify(|| Notification::remediation(Kind::Auto, event, id, &template_id));
             }
         }
+    }
+}
+
+/// A silence holds a policy `auto` for a human (#233, D5); so do silences
+/// that cannot be read (fail closed, D7). Every other decision passes.
+fn hold_for_silence(
+    decision: PolicyDecision,
+    held: &anyhow::Result<Option<Uuid>>,
+) -> PolicyDecision {
+    match (decision, held) {
+        (PolicyDecision::Auto, Ok(Some(_))) => PolicyDecision::Approve,
+        (PolicyDecision::Auto, Err(e)) => {
+            tracing::warn!(%e, "silences unreadable; auto held for approval");
+            PolicyDecision::Approve
+        }
+        (d, _) => d,
     }
 }
 
@@ -952,6 +1000,7 @@ async fn auto_execute(
     template_id: &str,
     host: &str,
     fault_signature: String,
+    subject: &Subject<'_>,
 ) -> Option<Uuid> {
     let envelope = match build_command(
         &proposal,
@@ -970,7 +1019,13 @@ async fn auto_execute(
     let command_id = envelope.command_id;
     let outcome = state
         .remediations
-        .insert_auto_approved(proposal, &envelope, fault_signature, state.policy.limits())
+        .insert_auto_approved(
+            proposal,
+            &envelope,
+            fault_signature,
+            state.policy.limits(),
+            subject,
+        )
         .await;
     record_auto_outcome(state, outcome, command_id, template_id, host)
 }
@@ -1859,13 +1914,25 @@ pub(crate) mod tests {
         let env = || envelope(&p, &signer(), ApprovalRef::PolicyAuto);
         assert_eq!(
             store
-                .insert_auto_approved(p.clone(), &env(), String::new(), &no_limits())
+                .insert_auto_approved(
+                    p.clone(),
+                    &env(),
+                    String::new(),
+                    &no_limits(),
+                    &no_silence()
+                )
                 .await,
             AutoOutcome::Queued(p.id)
         );
         assert_eq!(
             store
-                .insert_auto_approved(p.clone(), &env(), String::new(), &no_limits())
+                .insert_auto_approved(
+                    p.clone(),
+                    &env(),
+                    String::new(),
+                    &no_limits(),
+                    &no_silence()
+                )
                 .await,
             AutoOutcome::Skipped
         );
@@ -1888,7 +1955,13 @@ pub(crate) mod tests {
         let env = envelope(&replica, &signer(), ApprovalRef::PolicyAuto);
         assert_eq!(
             store
-                .insert_auto_approved(replica.clone(), &env, String::new(), &no_limits())
+                .insert_auto_approved(
+                    replica.clone(),
+                    &env,
+                    String::new(),
+                    &no_limits(),
+                    &no_silence()
+                )
                 .await,
             AutoOutcome::Skipped
         );
@@ -1912,7 +1985,7 @@ pub(crate) mod tests {
                 let env = envelope(&p, &signer(), ApprovalRef::PolicyAuto);
                 tokio::spawn(async move {
                     store
-                        .insert_auto_approved(p, &env, String::new(), &no_limits())
+                        .insert_auto_approved(p, &env, String::new(), &no_limits(), &no_silence())
                         .await
                 })
             })
@@ -1938,7 +2011,7 @@ pub(crate) mod tests {
         let twin = again(&p);
         let env = envelope(&twin, &signer(), ApprovalRef::PolicyAuto);
         assert!(
-            b.insert_auto_approved(twin, &env, String::new(), &no_limits())
+            b.insert_auto_approved(twin, &env, String::new(), &no_limits(), &no_silence())
                 .await
                 == AutoOutcome::Skipped
         );
@@ -2163,6 +2236,96 @@ pub(crate) mod tests {
         drop_scratch_db(admin, pool, name).await;
     }
 
+    /// The auto transaction re-reads the silences under the lock, labels
+    /// included, so a silence written after prepare still holds (#233, D6).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn silence_checked_inside_the_auto_transaction() {
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let store = RemediationStore::new(pool.clone());
+        let sig = signer();
+        let silence = |matchers: serde_json::Value| crate::silence::SilenceSpec {
+            kind: crate::silence::Kind::Silence,
+            matchers: serde_json::from_value(matchers).unwrap(),
+            starts_at: None,
+            ends_at: Utc::now() + Duration::hours(1),
+            reason: "patching".into(),
+        };
+        crate::db::create_silence(&pool, "t", &silence(serde_json::json!({"host": "h"})))
+            .await
+            .unwrap();
+        let on = |host: &str| RemediationProposal {
+            host: host.into(),
+            agent_id: AgentId(Uuid::now_v7()),
+            ..fault()
+        };
+        // Prepare saw no label silence, so it passes no labels.
+        let none = BTreeMap::new();
+        let auto = |p: RemediationProposal| {
+            let env = envelope(&p, &sig, ApprovalRef::PolicyAuto);
+            let store = &store;
+            let none = &none;
+            async move {
+                let subject = Subject {
+                    host: &p.host,
+                    source: "failed_unit",
+                    template: Some(&p.template_id),
+                    namespace: None,
+                    labels: none,
+                };
+                let id = p.id;
+                let out = store
+                    .insert_auto_approved(p.clone(), &env, String::new(), &no_limits(), &subject)
+                    .await;
+                (out, id)
+            }
+        };
+
+        let (out, id) = auto(on("h")).await;
+        assert_eq!(out, AutoOutcome::Skipped);
+        assert_eq!(count(&pool, "remediation_commands", id).await, 0);
+        assert_eq!(store.list(10, None, true).await.unwrap().len(), 1);
+
+        let g = on("g");
+        let (out, id) = auto(g.clone()).await;
+        assert_eq!(out, AutoOutcome::Queued(id));
+
+        crate::db::record_heartbeat(&pool, &crate::ingest::tests::heartbeat(g.agent_id.0, "g"))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO agent_labels (agent_id, key, value) VALUES ($1, 'env', 'prod')")
+            .bind(g.agent_id.0)
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::db::create_silence(
+            &pool,
+            "t",
+            &silence(serde_json::json!({"labels": {"env": "prod"}})),
+        )
+        .await
+        .unwrap();
+        let next = RemediationProposal {
+            params: [("unit".to_string(), "other.service".to_string())].into(),
+            ..again(&g)
+        };
+        let (out, id) = auto(next).await;
+        assert_eq!(out, AutoOutcome::Skipped);
+        assert_eq!(count(&pool, "remediation_commands", id).await, 0);
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[test]
+    fn unreadable_silences_hold_auto() {
+        use PolicyDecision::*;
+        let unreadable = || Err(anyhow::anyhow!("db down"));
+        assert_eq!(hold_for_silence(Auto, &unreadable()), Approve);
+        assert_eq!(hold_for_silence(Auto, &Ok(Some(Uuid::nil()))), Approve);
+        assert_eq!(hold_for_silence(Auto, &Ok(None)), Auto);
+        assert_eq!(hold_for_silence(Approve, &unreadable()), Approve);
+        assert_eq!(hold_for_silence(Forbid, &Ok(Some(Uuid::nil()))), Forbid);
+    }
+
     #[tokio::test]
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
     async fn unverifiable_on_key_change() {
@@ -2173,7 +2336,7 @@ pub(crate) mod tests {
         let env = envelope(&p, &old, ApprovalRef::PolicyAuto);
         assert!(matches!(
             store
-                .insert_auto_approved(p.clone(), &env, String::new(), &no_limits())
+                .insert_auto_approved(p.clone(), &env, String::new(), &no_limits(), &no_silence())
                 .await,
             AutoOutcome::Queued(_)
         ));
@@ -2218,7 +2381,13 @@ pub(crate) mod tests {
         let env = envelope(&queued, &signer(), ApprovalRef::PolicyAuto);
         assert!(matches!(
             store
-                .insert_auto_approved(queued.clone(), &env, String::new(), &no_limits())
+                .insert_auto_approved(
+                    queued.clone(),
+                    &env,
+                    String::new(),
+                    &no_limits(),
+                    &no_silence()
+                )
                 .await,
             AutoOutcome::Queued(_)
         ));
@@ -2253,7 +2422,13 @@ pub(crate) mod tests {
             let env = envelope(&held, &signer(), ApprovalRef::PolicyAuto);
             assert_eq!(
                 store
-                    .insert_auto_approved(held.clone(), &env, String::new(), &no_limits())
+                    .insert_auto_approved(
+                        held.clone(),
+                        &env,
+                        String::new(),
+                        &no_limits(),
+                        &no_silence()
+                    )
                     .await,
                 AutoOutcome::Skipped
             );
@@ -2567,6 +2742,18 @@ pub(crate) mod tests {
 
     // ── Blast-radius limits (#229) ──────────────────────────────────────────
 
+    /// A subject that no test silence matches; the tests that use it write none.
+    pub(crate) fn no_silence() -> Subject<'static> {
+        static NO_LABELS: BTreeMap<String, String> = BTreeMap::new();
+        Subject {
+            host: "",
+            source: "",
+            template: None,
+            namespace: None,
+            labels: &NO_LABELS,
+        }
+    }
+
     /// Limits no test on the shared database can reach.
     pub(crate) fn no_limits() -> BlastLimits {
         BlastLimits {
@@ -2588,7 +2775,7 @@ pub(crate) mod tests {
     ) -> Uuid {
         let env = envelope(p, &signer(), ApprovalRef::PolicyAuto);
         let out = store
-            .insert_auto_approved(p.clone(), &env, signature.into(), limits)
+            .insert_auto_approved(p.clone(), &env, signature.into(), limits, &no_silence())
             .await;
         assert_eq!(out, AutoOutcome::Queued(p.id));
         env.command_id
@@ -2746,7 +2933,7 @@ pub(crate) mod tests {
         let env = envelope(&held, &signer(), ApprovalRef::PolicyAuto);
         assert_eq!(
             store
-                .insert_auto_approved(held.clone(), &env, sig.into(), &limits)
+                .insert_auto_approved(held.clone(), &env, sig.into(), &limits, &no_silence())
                 .await,
             AutoOutcome::Held(Hold::Ineffective)
         );
@@ -2838,7 +3025,7 @@ pub(crate) mod tests {
     ) -> AutoOutcome {
         let env = envelope(p, &signer(), ApprovalRef::PolicyAuto);
         store
-            .insert_auto_approved(p.clone(), &env, String::new(), limits)
+            .insert_auto_approved(p.clone(), &env, String::new(), limits, &no_silence())
             .await
     }
 

@@ -464,6 +464,85 @@
           }
         },
         {
+          "description": "A host health check changed state (#249): disk, inodes, cert, clock or probe.",
+          "type": "object",
+          "required": [
+            "check",
+            "detail",
+            "kind",
+            "recovered",
+            "target"
+          ],
+          "properties": {
+            "check": {
+              "description": "`disk`, `inodes`, `cert`, `clock` or `probe`.",
+              "type": "string"
+            },
+            "detail": {
+              "description": "Human-readable measurement, e.g. `93.1% used (threshold 90%)`.",
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "host_check"
+              ]
+            },
+            "recovered": {
+              "description": "`false`: the check went bad (or changed how bad). `true`: it is healthy again.",
+              "type": "boolean"
+            },
+            "target": {
+              "description": "What was checked: a mount point, a cert file or `host:port`, `ntp`, a probe `host:port`.",
+              "type": "string"
+            },
+            "value": {
+              "description": "The measured number when there is one: percent used, days left.",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            }
+          },
+          "additionalProperties": true
+        },
+        {
+          "description": "The kernel OOM killer killed a process (#249).",
+          "type": "object",
+          "required": [
+            "kind",
+            "message",
+            "process"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "oom_kill"
+              ]
+            },
+            "message": {
+              "description": "The kernel line.",
+              "type": "string"
+            },
+            "pid": {
+              "description": "The killed process's pid.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0.0
+            },
+            "process": {
+              "description": "The killed process's name, as the kernel prints it (truncated to 15 bytes).",
+              "type": "string"
+            }
+          },
+          "additionalProperties": true
+        },
+        {
           "description": "An alert from Alertmanager or the generic webhook (#232). Raised by the control plane's alert endpoints, never sent by an agent.",
           "type": "object",
           "required": [

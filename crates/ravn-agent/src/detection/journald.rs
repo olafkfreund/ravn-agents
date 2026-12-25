@@ -32,19 +32,14 @@ pub struct JournaldTap {
     /// host shares a kernel with co-located containers (e.g. the all-in-one demo)
     /// and their OOM/trace spam would otherwise drown out service events.
     pub skip_kernel: bool,
+    /// Turn kernel OOM kills into `oom_kill` events (#249).
+    pub oom_enable: bool,
 }
 
 impl JournaldTap {
     /// Stream journal entries until the channel closes or journalctl exits.
     pub async fn run(&self, tx: Sender<Message>) -> anyhow::Result<()> {
-        // Auth events are often info/notice, so when auth detection is on we
-        // stream down to info and filter generic entries in-process.
-        let stream_priority = if self.auth_enable {
-            self.min_priority.max(6)
-        } else {
-            self.min_priority
-        };
-
+        let stream_priority = self.stream_priority();
         let mut child = Command::new("journalctl")
             .args([
                 "--follow",
@@ -81,8 +76,29 @@ impl JournaldTap {
         Ok(())
     }
 
-    /// Classify a record: auth/SSH/audit first (#12), else the generic mapping.
-    fn classify(&self, rec: &Map<String, Value>) -> Option<Event> {
+    /// Classify a record: kernel OOM kills (#249), auth/SSH/audit (#12), else
+    /// the generic mapping.
+    /// The `journalctl --priority` to stream at, so every enabled classifier sees its entries.
+    fn stream_priority(&self) -> u8 {
+        let mut priority = self.min_priority;
+        // Auth events are often info/notice, so when auth detection is on we
+        // stream down to info and filter generic entries in-process.
+        if self.auth_enable {
+            priority = priority.max(6);
+        }
+        // Kernel OOM lines are priority 3 (err).
+        if self.oom_enable {
+            priority = priority.max(3);
+        }
+        priority
+    }
+
+    pub(crate) fn classify(&self, rec: &Map<String, Value>) -> Option<Event> {
+        if self.oom_enable && !self.skip_kernel {
+            if let Some(event) = super::oom::classify(rec, self.agent_id, &self.host) {
+                return Some(event);
+            }
+        }
         if self.auth_enable {
             if let Some(event) = super::auth::classify(rec, self.agent_id, &self.host) {
                 return Some(event);
@@ -178,6 +194,7 @@ mod tests {
             min_priority: 4,
             auth_enable: false,
             skip_kernel: false,
+            oom_enable: false,
         }
     }
 
@@ -186,6 +203,19 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), Value::from(*v)))
             .collect()
+    }
+
+    #[test]
+    fn stream_priority_reaches_every_enabled_classifier() {
+        let mut t = tap();
+        t.min_priority = 2;
+        assert_eq!(t.stream_priority(), 2);
+        t.oom_enable = true;
+        assert_eq!(t.stream_priority(), 3, "OOM lines are priority 3");
+        t.min_priority = 5;
+        assert_eq!(t.stream_priority(), 5);
+        t.auth_enable = true;
+        assert_eq!(t.stream_priority(), 6);
     }
 
     #[test]

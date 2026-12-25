@@ -18,6 +18,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::policy::{BlastCounts, BlastLimits, ControlSnapshot, Hold};
+use crate::silence::{Silence, SilenceSpec, Subject};
 
 /// A persisted event as returned by the read API.
 ///
@@ -42,6 +43,8 @@ pub struct StoredEvent {
     /// LLM explanation (`ravn_core::Explanation`) as JSON, if present.
     #[schema(value_type = Object)]
     pub explanation: Option<serde_json::Value>,
+    /// The operator silence that quieted this event at ingest (#233).
+    pub silenced_by: Option<Uuid>,
 }
 
 /// Connect to PostgreSQL and verify the connection.
@@ -198,16 +201,21 @@ pub async fn maintain_event_partitions(
         .context("committing event partition maintenance")
 }
 
-/// Persist a message. Idempotent: a duplicate `(id, occurred_at)` is ignored.
-/// `true` when the row is new.
-pub async fn insert_message<'e>(pool: impl PgExecutor<'e>, msg: &Message) -> anyhow::Result<bool> {
+/// Persist a message, marked with the silence that quieted it (#233).
+/// Idempotent: a duplicate `(id, occurred_at)` is ignored. `true` when the row
+/// is new.
+pub async fn insert_message<'e>(
+    pool: impl PgExecutor<'e>,
+    msg: &Message,
+    silenced_by: Option<Uuid>,
+) -> anyhow::Result<bool> {
     let ev = &msg.event;
     let result = sqlx::query(
         r#"
         INSERT INTO events
             (id, occurred_at, observed_at, agent_id, host, severity, source,
-             title, category_hints, payload, explanation)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             title, category_hints, payload, explanation, silenced_by)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         ON CONFLICT (id, occurred_at) DO NOTHING
         "#,
     )
@@ -222,6 +230,7 @@ pub async fn insert_message<'e>(pool: impl PgExecutor<'e>, msg: &Message) -> any
     .bind(&ev.category_hints)
     .bind(sqlx::types::Json(&ev.payload))
     .bind(msg.explanation.as_ref().map(sqlx::types::Json))
+    .bind(silenced_by)
     .execute(pool)
     .await
     .context("inserting event")?;
@@ -346,6 +355,7 @@ pub fn message_to_stored(msg: &Message) -> StoredEvent {
             .explanation
             .as_ref()
             .map(|e| serde_json::to_value(e).unwrap_or(serde_json::Value::Null)),
+        silenced_by: None,
     }
 }
 
@@ -367,6 +377,7 @@ pub fn synthetic_event_to_stored(ev: &ravn_core::Event) -> StoredEvent {
         category_hints: ev.category_hints.clone(),
         payload: serde_json::to_value(&ev.payload).unwrap_or(serde_json::Value::Null),
         explanation: None,
+        silenced_by: None,
     }
 }
 
@@ -387,7 +398,7 @@ pub struct EventQuery {
 pub async fn list_events(pool: &PgPool, q: &EventQuery) -> anyhow::Result<Vec<StoredEvent>> {
     let mut sql = sqlx::QueryBuilder::<sqlx::Postgres>::new(
         "SELECT id, occurred_at, observed_at, received_at, agent_id, host, \
-         severity, source, title, category_hints, payload, explanation \
+         severity, source, title, category_hints, payload, explanation, silenced_by \
          FROM events WHERE true",
     );
     // Only present filters, so each combination is planned with its values.
@@ -444,7 +455,7 @@ pub async fn get_event(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<StoredE
     sqlx::query_as::<_, StoredEvent>(
         r#"
         SELECT id, occurred_at, observed_at, received_at, agent_id, host,
-               severity, source, title, category_hints, payload, explanation
+               severity, source, title, category_hints, payload, explanation, silenced_by
         FROM events
         WHERE id = $1
         "#,
@@ -634,7 +645,10 @@ pub async fn list_agents(pool: &PgPool) -> anyhow::Result<Vec<Agent>> {
 }
 
 /// One agent's labels (empty for an unknown or unlabelled agent).
-pub async fn agent_labels(pool: &PgPool, id: Uuid) -> anyhow::Result<BTreeMap<String, String>> {
+pub async fn agent_labels<'e>(
+    pool: impl PgExecutor<'e>,
+    id: Uuid,
+) -> anyhow::Result<BTreeMap<String, String>> {
     let labels = sqlx::query_as::<_, LabelRow>(
         "SELECT agent_id, key, value FROM agent_labels WHERE agent_id = $1",
     )
@@ -912,7 +926,7 @@ pub async fn topology(pool: &PgPool, group_by: Option<&str>) -> anyhow::Result<T
 
 /// Render a fieldless serde enum (Severity, Source) as its wire string,
 /// e.g. `Severity::Warning -> "warning"`.
-fn enum_str<T: Serialize>(value: &T) -> String {
+pub(crate) fn enum_str<T: Serialize>(value: &T) -> String {
     serde_json::to_value(value)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -1278,8 +1292,9 @@ pub enum AutoApproval {
     /// Recorded as approved and its command queued.
     Queued,
     /// Nothing new: the fault is already pending, this event or proposal was
-    /// recorded before, or the database says frozen or auto off (then the
-    /// proposal is left pending for a human; this replica's snapshot was stale).
+    /// recorded before, or the database says frozen or auto off, or a silence
+    /// matches (then the proposal is left pending for a human; this replica's
+    /// snapshot was stale, or the silence was written after prepare, #233).
     Skipped,
     /// A blast-radius limit was reached: recorded as a pending proposal (#229).
     Held(Hold),
@@ -1346,6 +1361,7 @@ pub async fn insert_auto_approved_remediation(
     envelope: &CommandEnvelope,
     fault_signature: &str,
     limits: &BlastLimits,
+    subject: &Subject<'_>,
 ) -> anyhow::Result<AutoApproval> {
     let decision = Decision::Approved {
         by: envelope.approval_ref.clone(),
@@ -1372,6 +1388,26 @@ pub async fn insert_auto_approved_remediation(
         drop(tx);
         insert_remediation(pool, proposal, dedup_key, fault_signature).await?;
         return Ok(AutoApproval::Skipped);
+    }
+    // A silence written before this lock was taken holds it (#233, D6).
+    let active = active_silences(&mut *tx).await?;
+    if !active.is_empty() {
+        // Prepare reads labels only when policy or a silence it saw used them.
+        let fresh;
+        let subject = if crate::silence::any_uses_labels(&active) {
+            fresh = agent_labels(&mut *tx, proposal.agent_id.0).await?;
+            Subject {
+                labels: &fresh,
+                ..*subject
+            }
+        } else {
+            *subject
+        };
+        if crate::silence::first_match(&active, &subject).is_some() {
+            drop(tx);
+            insert_remediation(pool, proposal, dedup_key, fault_signature).await?;
+            return Ok(AutoApproval::Skipped);
+        }
     }
     let counts = blast_counts(&mut tx, proposal, limits, fault_signature).await?;
     if let Some(hold) = limits.hold(counts) {
@@ -1792,6 +1828,141 @@ pub async fn update_control_state(
         .context("auditing control state change")?;
     tx.commit().await?;
     Ok(new)
+}
+
+/// The silences in force now, by the database clock, in `starts_at, id`
+/// order (#233).
+pub async fn active_silences<'e>(db: impl PgExecutor<'e>) -> anyhow::Result<Vec<Silence>> {
+    sqlx::query_as(
+        "SELECT * FROM silences WHERE starts_at <= now() AND now() < ends_at ORDER BY starts_at, id",
+    )
+    .fetch_all(db)
+    .await
+    .context("reading active silences")
+}
+
+/// Active, scheduled and recently ended silences, newest start first (#233).
+pub async fn list_silences(pool: &PgPool) -> anyhow::Result<Vec<Silence>> {
+    // shortcut: no purge, rows are hand-made; add one to the retention job if they pile up
+    sqlx::query_as(
+        "SELECT * FROM silences WHERE ends_at > now() - interval '7 days' \
+         ORDER BY starts_at DESC, id",
+    )
+    .fetch_all(pool)
+    .await
+    .context("listing silences")
+}
+
+/// Open a silence write: it takes the auto-approval lock, so once it commits
+/// no auto-approval on any replica decides against the old set (#233, D6).
+async fn begin_silence_write(
+    pool: &PgPool,
+) -> anyhow::Result<sqlx::Transaction<'_, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_schema()))")
+        .bind(BLAST_RADIUS_LOCK)
+        .execute(&mut *tx)
+        .await
+        .context("taking the blast-radius lock")?;
+    Ok(tx)
+}
+
+async fn audit_silence(
+    conn: &mut PgConnection,
+    actor: &str,
+    id: Uuid,
+    old: Option<&Silence>,
+    new: Option<&Silence>,
+) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO silence_audit (actor, silence_id, old, new) VALUES ($1, $2, $3, $4)")
+        .bind(actor)
+        .bind(id)
+        .bind(old.map(sqlx::types::Json))
+        .bind(new.map(sqlx::types::Json))
+        .execute(conn)
+        .await
+        .context("auditing silence change")?;
+    Ok(())
+}
+
+/// Create a validated silence and audit it, atomically.
+pub async fn create_silence(
+    pool: &PgPool,
+    actor: &str,
+    spec: &SilenceSpec,
+) -> anyhow::Result<Silence> {
+    let mut tx = begin_silence_write(pool).await?;
+    let new: Silence = sqlx::query_as(
+        "INSERT INTO silences (id, kind, matchers, starts_at, ends_at, reason, created_by) \
+         VALUES ($1, $2, $3, coalesce($4, now()), $5, $6, $7) RETURNING *",
+    )
+    .bind(Uuid::now_v7())
+    .bind(spec.kind.as_str())
+    .bind(sqlx::types::Json(&spec.matchers))
+    .bind(spec.starts_at)
+    .bind(spec.ends_at)
+    .bind(&spec.reason)
+    .bind(actor)
+    .fetch_one(&mut *tx)
+    .await
+    .context("creating silence")?;
+    audit_silence(&mut tx, actor, new.id, None, Some(&new)).await?;
+    tx.commit().await?;
+    Ok(new)
+}
+
+/// Replace a silence's fields (not its creator) and audit it; `None` for an
+/// unknown id.
+pub async fn update_silence(
+    pool: &PgPool,
+    actor: &str,
+    id: Uuid,
+    spec: &SilenceSpec,
+) -> anyhow::Result<Option<Silence>> {
+    let mut tx = begin_silence_write(pool).await?;
+    let Some(old) = sqlx::query_as::<_, Silence>("SELECT * FROM silences WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("reading silence")?
+    else {
+        return Ok(None);
+    };
+    let new: Silence = sqlx::query_as(
+        "UPDATE silences SET kind = $2, matchers = $3, starts_at = coalesce($4, now()), \
+         ends_at = $5, reason = $6, updated_at = now() WHERE id = $1 RETURNING *",
+    )
+    .bind(id)
+    .bind(spec.kind.as_str())
+    .bind(sqlx::types::Json(&spec.matchers))
+    .bind(spec.starts_at)
+    .bind(spec.ends_at)
+    .bind(&spec.reason)
+    .fetch_one(&mut *tx)
+    .await
+    .context("updating silence")?;
+    audit_silence(&mut tx, actor, id, Some(&old), Some(&new)).await?;
+    tx.commit().await?;
+    Ok(Some(new))
+}
+
+/// Delete a silence and audit it; `false` for an unknown id.
+pub async fn delete_silence(pool: &PgPool, actor: &str, id: Uuid) -> anyhow::Result<bool> {
+    let mut tx = begin_silence_write(pool).await?;
+    let Some(old) = sqlx::query_as::<_, Silence>("DELETE FROM silences WHERE id = $1 RETURNING *")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("deleting silence")?
+    else {
+        return Ok(false);
+    };
+    audit_silence(&mut tx, actor, id, Some(&old), None).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// The agent's outstanding commands, oldest first; none while the fleet is
@@ -2335,6 +2506,86 @@ pub(crate) mod tests {
         assert_eq!(daily_partitions(&pool).await.len(), 3);
     }
 
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn silence_writes_are_audited_and_append_only() {
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        use crate::silence::{Kind, Matchers};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let spec = |reason: &str| SilenceSpec {
+            kind: Kind::Silence,
+            matchers: Matchers {
+                host: Some("web-*".into()),
+                ..Default::default()
+            },
+            starts_at: None,
+            ends_at: Utc::now() + Duration::hours(1),
+            reason: reason.into(),
+        };
+        let made = create_silence(&pool, "alice", &spec("patching"))
+            .await
+            .unwrap();
+        assert_eq!(made.created_by, "alice");
+        assert_eq!(active_silences(&pool).await.unwrap().len(), 1);
+        let changed = update_silence(&pool, "bob", made.id, &spec("longer"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (changed.reason.as_str(), changed.created_by.as_str()),
+            ("longer", "alice")
+        );
+        assert!(update_silence(&pool, "bob", Uuid::now_v7(), &spec("x"))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(delete_silence(&pool, "carol", made.id).await.unwrap());
+        assert!(!delete_silence(&pool, "carol", made.id).await.unwrap());
+        assert!(list_silences(&pool).await.unwrap().is_empty());
+
+        let audit: Vec<(String, bool, bool)> = sqlx::query_as(
+            "SELECT actor, old IS NOT NULL, new IS NOT NULL FROM silence_audit ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            audit,
+            [
+                ("alice".into(), false, true),
+                ("bob".into(), true, true),
+                ("carol".into(), true, false)
+            ]
+        );
+        let tamper = sqlx::query("UPDATE silence_audit SET actor = 'x'")
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert!(
+            tamper.to_string().contains("silence_audit is append-only"),
+            "{tamper}"
+        );
+
+        let msg = Message::new(ravn_core::Event {
+            id: Uuid::now_v7(),
+            occurred_at: Utc::now(),
+            observed_at: Utc::now(),
+            agent_id: ravn_core::AgentId(Uuid::now_v7()),
+            host: "web-1".into(),
+            severity: Severity::Warning,
+            title: "marked".into(),
+            category_hints: vec![],
+            payload: ravn_core::Payload::Journald(ravn_core::JournaldPayload {
+                message: "m".into(),
+                ..Default::default()
+            }),
+        });
+        insert_message(&pool, &msg, Some(made.id)).await.unwrap();
+        let stored = get_event(&pool, msg.event.id).await.unwrap().unwrap();
+        assert_eq!(stored.silenced_by, Some(made.id));
+        drop_scratch_db(admin, pool, name).await;
+    }
+
     // ── Open alerts (#232) ──────────────────────────────────────────────────
 
     #[tokio::test]
@@ -2450,7 +2701,7 @@ pub(crate) mod tests {
         use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
         let (admin, pool, name) = migrated_scratch_db().await;
         let mut msg = crate::ingest::tests::message(Uuid::now_v7(), "web-01");
-        insert_message(&pool, &msg).await.unwrap();
+        insert_message(&pool, &msg, None).await.unwrap();
         let ev = &msg.event;
         assert!(
             resolve_event(&pool, ev.id, ev.occurred_at, "resolved: x", &ev.payload)

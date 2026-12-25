@@ -49,6 +49,7 @@ the action path):
 | `list_remediation_proposals` | Remediation records, newest first, by default only those awaiting a decision (`pending_only`, default `true`). Optional `limit` (1–500, default 100) and `before` (proposal ID cursor). Read-only — does **not** approve or reject. Returns `{"proposals": [...]}`. |
 | `preview_remediation` | The exact steps, preconditions, verify check and rollback that approving proposal `id` would sign. Errors when the template changed since the proposal. Read-only — signs and runs nothing. Returns `{"preview": {...}}`; the resolved values carry event-derived text and come back marked untrusted. |
 | `get_system_health` | The control plane's `/api/system/health` counters: kill switch active, inference configured, circuit-breaker trips, remediation outcomes by status, inference timeouts and command-channel errors since startup. No arguments. |
+| `list_silences` | Operator silences and maintenance windows: active, scheduled and ended in the last 7 days. Returns `{"silences": [...]}`; each `reason` comes back marked untrusted. Events carry `silenced_by` when a silence quieted them. |
 
 ### Mutating (gated behind `--allow-mutations` + an admin or operator credential)
 
@@ -161,7 +162,7 @@ printf '%s\n' \
 ```
 
 You should see an `initialize` result followed by a `tools/list` result listing
-the seven read-only tools.
+the eight read-only tools.
 
 ---
 

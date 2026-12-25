@@ -26,7 +26,7 @@ pub use payload::{
 pub use redact::redact;
 pub use remediation::{
     is_valid_k8s_label, is_valid_k8s_subdomain, ActionResult, ActionStatus, ApprovalRef,
-    Capability, CommandEnvelope, Condition, Decision, ParamType, ParameterSpec,
+    Capability, CommandEnvelope, Condition, Decision, Effectiveness, ParamType, ParameterSpec,
     RemediationProposal, RemediationRecord, RenderError, RiskTier, Rollback, Template,
     TemplateError, TemplateMatch, Verify,
 };

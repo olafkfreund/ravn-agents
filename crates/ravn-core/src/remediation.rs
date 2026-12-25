@@ -666,6 +666,18 @@ pub enum Decision {
     Expired { at: DateTime<Utc> },
 }
 
+/// Whether a succeeded remediation's fault stayed away (#234).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Effectiveness {
+    /// Inside the soak window; the fault has not returned yet.
+    Soaking,
+    /// The soak window passed and the fault did not return.
+    Effective,
+    /// The same fault returned on the same host inside the soak window.
+    Recurred,
+}
+
 /// The immutable audit trail of a remediation's whole lifecycle (#115).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RemediationRecord {
@@ -680,6 +692,9 @@ pub struct RemediationRecord {
     /// The execution result, once reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<ActionResult>,
+    /// Whether the fault stayed away after a `succeeded` result (#234).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effectiveness: Option<Effectiveness>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -698,6 +713,26 @@ mod tests {
         assert_eq!(v, serde_json::json!({ "decision": "pending" }));
         let back: Decision = serde_json::from_value(v).unwrap();
         assert_eq!(back, Decision::Pending);
+    }
+
+    #[test]
+    fn record_effectiveness_wire_shape() {
+        let v = serde_json::json!({
+            "proposal": {
+                "id": Uuid::nil(), "event_id": Uuid::nil(), "agent_id": Uuid::nil(),
+                "host": "h", "template_id": "t", "template_version": 1,
+                "risk_tier": "safe", "rationale": "r",
+                "created_at": "2026-12-25T00:00:00Z"
+            },
+            "decision": { "decision": "pending" },
+            "updated_at": "2026-12-25T00:00:00Z"
+        });
+        let mut record: RemediationRecord = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(record.effectiveness, None);
+        assert_eq!(serde_json::to_value(&record).unwrap(), v);
+        record.effectiveness = Some(Effectiveness::Recurred);
+        let out = serde_json::to_value(&record).unwrap();
+        assert_eq!(out["effectiveness"], "recurred");
     }
 
     #[test]

@@ -235,7 +235,8 @@ async fn main() -> anyhow::Result<()> {
     // Durable remediation store (#143), backed by Postgres.
     let remediations = std::sync::Arc::new(
         remediation::RemediationStore::new(pool.clone())
-            .with_proposal_ttl(config.proposal_ttl_secs),
+            .with_proposal_ttl(config.proposal_ttl_secs)
+            .with_soak_secs(config.soak_secs),
     );
 
     // Remediation knowledge base (#118): per-env markdown wiki for deterministic

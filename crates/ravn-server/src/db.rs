@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use anyhow::Context;
 use chrono::{DateTime, Days, Duration, NaiveDate, NaiveTime, Utc};
 use ravn_core::{
-    ActionResult, ApprovalRef, CommandEnvelope, Decision, Heartbeat, Message, RemediationProposal,
-    RemediationRecord,
+    ActionResult, ActionStatus, ApprovalRef, CommandEnvelope, Decision, Effectiveness, Heartbeat,
+    Message, RemediationProposal, RemediationRecord,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
@@ -938,8 +938,14 @@ struct RemediationRow {
     command_signature: Option<String>,
     result_json: Option<serde_json::Value>,
     fault_signature: String,
+    /// Derived: `soaking` past `soak_until` reads `effective` (#234).
+    effectiveness: Option<String>,
     updated_at: DateTime<Utc>,
 }
+
+/// The read form of `effectiveness`: `effective` is never stored (#234).
+const EFFECTIVENESS_SQL: &str = "CASE WHEN effectiveness = 'soaking' AND soak_until < now() \
+     THEN 'effective' ELSE effectiveness END AS effectiveness";
 
 impl RemediationRow {
     /// Reconstruct the full [`RemediationRecord`] from stored JSON columns.
@@ -959,6 +965,12 @@ impl RemediationRow {
             command_id: self.command_id,
             signature: self.command_signature,
             result,
+            effectiveness: match self.effectiveness.as_deref() {
+                Some("soaking") => Some(Effectiveness::Soaking),
+                Some("effective") => Some(Effectiveness::Effective),
+                Some("recurred") => Some(Effectiveness::Recurred),
+                _ => None,
+            },
             updated_at: self.updated_at,
         })
     }
@@ -1271,9 +1283,10 @@ async fn blast_counts(
     conn: &mut PgConnection,
     p: &RemediationProposal,
     limits: &BlastLimits,
+    fault_signature: &str,
 ) -> anyhow::Result<BlastCounts> {
-    let (host_hits, fleet_busy, group_size, group_busy) =
-        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+    let (host_hits, fleet_busy, group_size, group_busy, recurred) =
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
             "WITH busy AS (
                  SELECT DISTINCT agent_id FROM remediation_commands
                   WHERE completed_at IS NULL AND expires_at > now()),
@@ -1289,13 +1302,22 @@ async fn blast_counts(
                      AND inserted_at > now() - make_interval(secs => $3)),
                  (SELECT count(*) FROM busy WHERE agent_id <> $4),
                  (SELECT count(*) FROM grp WHERE silent_since IS NULL),
-                 (SELECT count(*) FROM grp JOIN busy USING (agent_id) WHERE agent_id <> $4)",
+                 (SELECT count(*) FROM grp JOIN busy USING (agent_id) WHERE agent_id <> $4),
+                 (SELECT count(*) FROM remediation_records
+                   WHERE host = $1 AND template_id = $2 AND fault_signature = $6
+                     AND effectiveness = 'recurred'
+                     AND inserted_at > coalesce(
+                         (SELECT max(inserted_at) FROM remediation_records
+                           WHERE host = $1 AND template_id = $2 AND fault_signature = $6
+                             AND effectiveness = 'soaking' AND soak_until < now()),
+                         '-infinity'))",
         )
         .bind(&p.host)
         .bind(&p.template_id)
         .bind(limits.window.as_secs_f64())
         .bind(p.agent_id.0)
         .bind(limits.group_label.as_deref())
+        .bind(fault_signature)
         .fetch_one(conn)
         .await
         .context("counting the blast radius")?;
@@ -1304,6 +1326,7 @@ async fn blast_counts(
         fleet_busy,
         group_size,
         group_busy,
+        recurred,
     })
 }
 
@@ -1343,7 +1366,8 @@ pub async fn insert_auto_approved_remediation(
         insert_remediation(pool, proposal, dedup_key, fault_signature).await?;
         return Ok(AutoApproval::Skipped);
     }
-    if let Some(hold) = limits.hold(blast_counts(&mut tx, proposal, limits).await?) {
+    let counts = blast_counts(&mut tx, proposal, limits, fault_signature).await?;
+    if let Some(hold) = limits.hold(counts) {
         drop(tx);
         // `false`: another replica handled this event, or the fault already
         // waits; nothing new was proposed, so no trip to report.
@@ -1500,6 +1524,7 @@ pub async fn record_remediation_result(
     agent_id: Uuid,
     actor: &str,
     result: &ActionResult,
+    soak_secs: i64,
 ) -> anyhow::Result<ResultOutcome> {
     let mut tx = pool.begin().await?;
     let owned: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(
@@ -1514,22 +1539,28 @@ pub async fn record_remediation_result(
     let Some(key) = owned else {
         return Ok(ResultOutcome::NotOwner);
     };
-    let row = sqlx::query_as::<_, RemediationRow>(
+    let row = sqlx::query_as::<_, RemediationRow>(&format!(
         r#"
         UPDATE remediation_records
-        SET    result_json = $3,
-               updated_at  = now()
+        SET    result_json   = $3,
+               effectiveness = CASE WHEN $4 THEN 'soaking' END,
+               soak_until    = CASE WHEN $4 THEN $5::timestamptz + make_interval(secs => $6) END,
+               updated_at    = now()
         WHERE  proposal_id = $1 AND proposal_created_at = $2 AND result_json IS NULL
         RETURNING
             proposal_id, proposal_created_at, proposal,
             decision_state, decision_json,
             command_id, command_signature, result_json,
-            fault_signature, updated_at
-        "#,
-    )
+            fault_signature, {EFFECTIVENESS_SQL}, updated_at
+        "#
+    ))
     .bind(key.0)
     .bind(key.1)
     .bind(sqlx::types::Json(result))
+    // The soak window opens on success, on the agent's clock (#234).
+    .bind(result.status == ActionStatus::Succeeded)
+    .bind(result.finished_at)
+    .bind(soak_secs as f64)
     .fetch_optional(&mut *tx)
     .await
     .context("recording remediation result")?;
@@ -1560,6 +1591,44 @@ pub async fn record_remediation_result(
     };
     tx.commit().await?;
     Ok(outcome)
+}
+
+/// Mark the soaking records of this fault on this host `recurred` when the
+/// event occurred inside their soak window, with one transition each (#234).
+/// One statement: every replica runs it, the row lock and the `soaking`
+/// re-check let the first win. Returns how many records it marked.
+pub async fn mark_recurrence(
+    pool: &PgPool,
+    host: &str,
+    fault_signature: &str,
+    event_id: Uuid,
+    occurred_at: DateTime<Utc>,
+) -> anyhow::Result<u64> {
+    if fault_signature.is_empty() {
+        return Ok(0);
+    }
+    let marked = sqlx::query(
+        "WITH hit AS (
+             UPDATE remediation_records
+                SET effectiveness = 'recurred', updated_at = now()
+              WHERE host = $1 AND fault_signature = $2 AND effectiveness = 'soaking'
+                AND (result_json ->> 'finished_at')::timestamptz < $3
+                AND soak_until >= $3
+          RETURNING proposal_id, proposal_created_at)
+         INSERT INTO remediation_transitions
+                (proposal_id, proposal_created_at, kind, actor, detail)
+         SELECT proposal_id, proposal_created_at, 'recurred', 'system',
+                jsonb_build_object('event_id', $4::uuid, 'occurred_at', $3)
+           FROM hit",
+    )
+    .bind(host)
+    .bind(fault_signature)
+    .bind(occurred_at)
+    .bind(event_id)
+    .execute(pool)
+    .await
+    .context("marking a recurrence")?;
+    Ok(marked.rows_affected())
 }
 
 /// Close a command so it is no longer delivered.
@@ -1742,12 +1811,12 @@ pub async fn list_remediation_records(
     before: Option<Uuid>,
     pending: bool,
 ) -> anyhow::Result<Vec<RemediationRecord>> {
-    let rows = sqlx::query_as::<_, RemediationRow>(
+    let rows = sqlx::query_as::<_, RemediationRow>(&format!(
         r#"
         SELECT proposal_id, proposal_created_at, proposal,
                decision_state, decision_json,
                command_id, command_signature, result_json,
-               fault_signature, updated_at
+               fault_signature, {EFFECTIVENESS_SQL}, updated_at
         FROM   remediation_records
         WHERE  ($1::uuid IS NULL OR (proposal_created_at, proposal_id) <
                    (SELECT proposal_created_at, proposal_id FROM remediation_records
@@ -1755,8 +1824,8 @@ pub async fn list_remediation_records(
           AND  (NOT $2 OR decision_state = 'pending')
         ORDER  BY proposal_created_at DESC, proposal_id DESC
         LIMIT  $3
-        "#,
-    )
+        "#
+    ))
     .bind(before)
     .bind(pending)
     .bind(limit)

@@ -6,6 +6,34 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Agent silence events ([#212](https://github.com/olafkfreund/ravn-agents/issues/212))
+
+Before you upgrade the control plane, delete the agents you have
+decommissioned (`DELETE /api/agents/{id}`): each agent that is already
+offline raises one event, one window after the new version starts.
+
+- The control plane stores an `agent went silent: <host>` event (source
+  `ravn_internal`, severity `error`) when an agent that sends heartbeats
+  reports nothing, neither a heartbeat nor an event, for
+  `RAVN_AGENT_SILENT_SECS`. It stores `agent is back: <host>` (`notice`) when
+  the agent reports again. Both are ordinary stored events: the portal's event
+  list, the live feed and the MCP tools show them.
+- `RAVN_AGENT_SILENT_SECS` is a control-plane setting. The default is `300`;
+  `0` turns the events off; any other value below `60` is read as `60`. Keep
+  it at least four times the largest `RAVN_HEARTBEAT_SECS` (default `15`) of
+  your agents, or an agent raises both events over and over.
+- Nothing is raised in the first window after the control plane starts, or
+  while NATS or the database is down: a replica calls an agent silent only
+  after it has been able to hear heartbeats for a whole window. A silent agent
+  is then reported late, not lost.
+- Publishers that never send a heartbeat (the Kubernetes controller and node
+  agent, `ravn-k8s`) are not covered.
+- The event never starts a remediation, and a template whose `source` is
+  `ravn_internal` no longer matches any event.
+- The migration adds the column `agents.silent_since`. A control plane of the
+  previous version that is already running keeps working beside it, but does
+  not start again on the migrated database.
+
 ## Pending proposals expire ([#208](https://github.com/olafkfreund/ravn-agents/issues/208))
 
 - **A pending proposal expires** when it is older than

@@ -30,6 +30,9 @@ pub enum Payload {
     /// Emitted by the control plane itself when an `auto` rule is downgraded to
     /// `approve` due to rate-limiting on a `(host, template)` pair.
     CircuitBreakerTrip(CircuitBreakerTripPayload),
+    /// A registered agent stopped reporting, or reported again (#212). Raised
+    /// by the control plane, never sent by an agent.
+    AgentSilence(AgentSilencePayload),
 }
 
 impl Payload {
@@ -44,6 +47,7 @@ impl Payload {
             Payload::KubeWorkload(_) => Source::KubeWorkload,
             Payload::KubeNode(_) => Source::KubeNode,
             Payload::CircuitBreakerTrip(_) => Source::RavnInternal,
+            Payload::AgentSilence(_) => Source::RavnInternal,
         }
     }
 }
@@ -177,6 +181,18 @@ pub struct CircuitBreakerTripPayload {
     pub host: String,
     /// The remediation template that was being evaluated.
     pub template_id: String,
+}
+
+/// Self-observability payload: an agent went silent or reported again (#212).
+/// Source is [`Source::RavnInternal`]; the event carries the agent's id and host.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AgentSilencePayload {
+    /// `false`: the agent went silent. `true`: it reported again.
+    pub recovered: bool,
+    /// The agent's last heartbeat or event when this was raised.
+    pub last_seen: chrono::DateTime<chrono::Utc>,
+    /// The window (seconds) without a report that counts as silent.
+    pub window_secs: u64,
 }
 
 /// Deterministic severity for a Kubernetes event/condition reason (#54).

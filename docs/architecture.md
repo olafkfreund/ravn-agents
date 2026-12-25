@@ -85,14 +85,16 @@ boilerplate) and plain HTTPS+WebSocket (simplest, used as the M0 fallback).
   table range-partitioned on `occurred_at`. Today it has one catch-all partition
   and nothing prunes it; time-bucketed partitions and retention are planned
   ([#211](https://github.com/olafkfreund/ravn-agents/issues/211)).
-- Domain: **Agents** (registry, last-seen, health; no event is raised when an
-  agent goes silent — planned ([#212](https://github.com/olafkfreund/ravn-agents/issues/212))), **Events/Messages**,
+- Domain: **Agents** (registry, last-seen, health), **Events/Messages**,
   **Categories** (user-defined tags + a chosen grouping dimension for the diagram),
   **Remediations** (proposals, decisions, signed commands, results).
 - **K8s-event explanations:** asynchronously, off the ingest path, the control
   plane asks the inference endpoint to explain bare cluster events and attaches the
   result when it returns. Host events are explained on the agent; cluster events
   here — same model, consistent wording.
+- **Agent silence:** one stored event when a heartbeating agent stops reporting
+  and one when it returns ([#212](https://github.com/olafkfreund/ravn-agents/issues/212)); see
+  [Upgrading](upgrading.md).
 - API: REST, a WebSocket (`/ws/events`) for the live feed, and an OpenAPI spec at
   `/openapi.json`.
 - Auth: three publisher identities, each bound where it enters (#178):

@@ -202,6 +202,7 @@ fn payload_kind_str(p: &Payload) -> &'static str {
         // never reaches template matching, but the kind string is defined for
         // completeness.
         Payload::CircuitBreakerTrip(_) => "circuit_breaker_trip",
+        Payload::AgentSilence(_) => "agent_silence",
     }
 }
 
@@ -269,6 +270,10 @@ impl TemplateRegistry {
     /// normal ingestion path (#151).
     pub fn match_event(&self, event: &Event) -> Option<&Template> {
         let source = event.source();
+        // Control-plane events report on Ravn itself; they are never a fault to remediate (#212).
+        if source == ravn_core::Source::RavnInternal {
+            return None;
+        }
         for template in &self.templates {
             if template.match_.source != source {
                 continue;
@@ -1159,6 +1164,33 @@ pub(crate) mod tests {
         let event = failed_unit_event("nginx.service"); // result = "exit-code"
         let tpl = reg.match_event(&event).expect("should match");
         assert_eq!(tpl.id, "exit-code-only");
+    }
+
+    /// Control-plane events never start a remediation, whoever published them (#212).
+    #[test]
+    fn internal_events_match_no_template() {
+        let template = Template {
+            id: "internal".to_string(),
+            version: 1,
+            title: "matches every ravn_internal event".to_string(),
+            risk_tier: RiskTier::Guarded,
+            match_: TemplateMatch { source: Source::RavnInternal, conditions: BTreeMap::new() },
+            parameters: BTreeMap::new(),
+            preconditions: vec![],
+            steps: vec![Capability::ResetFailed { unit: "ravnd.service".to_string() }],
+            verify: None,
+            rollback: Rollback::None,
+        };
+        let registry = TemplateRegistry { templates: vec![template] };
+        let mut event = failed_unit_event("ravnd.service");
+        for payload in [
+            Payload::AgentSilence(Default::default()),
+            Payload::CircuitBreakerTrip(Default::default()),
+        ] {
+            event.payload = payload;
+            assert_eq!(event.source(), Source::RavnInternal);
+            assert!(registry.match_event(&event).is_none(), "{:?} matched a template", event.payload);
+        }
     }
 
     /// The typed accessor must return the right string for common paths.

@@ -296,6 +296,17 @@ async fn main() -> anyhow::Result<()> {
     let store = app_state.remediations.clone();
     state::supervise("proposal_expiry", Default::default(), move || expire_stale_proposals(store.clone()));
 
+    // Agent silence watch (#212). Not a /ready check: a failed sweep must
+    // not take the API out of rotation.
+    if config.agent_silent_secs > 0 {
+        let state = app_state.clone();
+        let window = std::time::Duration::from_secs(config.agent_silent_secs);
+        state::supervise("agent_silence", Default::default(), move || {
+            ingest::run_silence_watch(state.clone(), window)
+        });
+    }
+    tracing::info!(window_secs = config.agent_silent_secs, "agent silence watch (0 = off)");
+
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
         .with_context(|| format!("binding {}", config.bind))?;

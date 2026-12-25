@@ -69,6 +69,10 @@ pub fn fault_signature(event: &Event) -> String {
         Payload::KubeNode(p) => (p.node.clone(), p.condition.clone()),
         // Self-observability events (#149): keyed by host + template.
         Payload::CircuitBreakerTrip(p) => (p.host.clone(), p.template_id.clone()),
+        // Agent silence (#212): keyed by host + direction.
+        Payload::AgentSilence(p) => {
+            (event.host.clone(), if p.recovered { "recovered" } else { "silent" }.into())
+        }
     };
     format!("{source}:{key}:{state}")
 }

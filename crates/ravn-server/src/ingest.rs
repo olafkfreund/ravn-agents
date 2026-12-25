@@ -1,6 +1,7 @@
 //! NATS ingestion: subscribe, validate against the shared schema, persist.
 
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use ravn_core::{Heartbeat, Message};
@@ -213,6 +214,88 @@ pub async fn run_heartbeats(state: AppState) {
     }
 }
 
+/// The event for one silence change (#212): `error` when the agent went
+/// silent, `notice` when it reported again.
+fn silence_message(change: &db::SilenceChange, window: Duration, recovered: bool) -> Message {
+    let now = chrono::Utc::now();
+    let (severity, what) = if recovered {
+        (ravn_core::Severity::Notice, "agent is back")
+    } else {
+        (ravn_core::Severity::Error, "agent went silent")
+    };
+    Message {
+        event: ravn_core::Event {
+            id: Uuid::now_v7(),
+            occurred_at: now,
+            observed_at: now,
+            agent_id: ravn_core::AgentId(change.agent_id),
+            host: change.host.clone(),
+            severity,
+            title: format!("{what}: {}", change.host),
+            category_hints: vec!["ravn:self".into(), "agent-silence".into()],
+            payload: ravn_core::Payload::AgentSilence(ravn_core::AgentSilencePayload {
+                recovered,
+                last_seen: change.last_seen,
+                window_secs: window.as_secs(),
+            }),
+        },
+        explanation: None,
+    }
+}
+
+/// Store one event per agent that went silent (only when `raise`) or
+/// reported again, with its mark, in one transaction (#212). Not through
+/// [`persist_message`]: that would count as a sign of life from the silent
+/// agent and start remediation Prepare.
+pub async fn sweep_silence(state: &AppState, window: Duration, raise: bool) -> anyhow::Result<usize> {
+    let mut tx = state.pool.begin().await?;
+    let mut messages = Vec::new();
+    if raise {
+        for change in db::claim_silent(&mut *tx, window).await? {
+            messages.push(silence_message(&change, window, false));
+        }
+    }
+    for change in db::claim_recovered(&mut *tx).await? {
+        messages.push(silence_message(&change, window, true));
+    }
+    for message in &messages {
+        db::insert_message(&mut *tx, message).await?;
+    }
+    tx.commit().await?;
+    // Live subscribers only see what is stored.
+    for message in &messages {
+        let _ = state.events_tx.send(db::message_to_stored(message));
+    }
+    Ok(messages.len())
+}
+
+const SILENCE_TICK: Duration = Duration::from_secs(15);
+
+/// (since when this replica has heard heartbeats without a gap, whether it may
+/// call an agent silent): only after a whole window, so that a restart or an
+/// outage of ours never reads as a silent fleet.
+fn silence_guard(since: Option<Instant>, listening: bool, now: Instant, window: Duration) -> (Option<Instant>, bool) {
+    let since = listening.then(|| since.unwrap_or(now));
+    (since, since.is_some_and(|s| now.duration_since(s) >= window))
+}
+
+/// Raise one event when an agent stops reporting and one when it returns (#212).
+pub async fn run_silence_watch(state: AppState, window: Duration) {
+    let mut tick = tokio::time::interval(SILENCE_TICK);
+    let mut since = None;
+    loop {
+        tick.tick().await;
+        let listening = state.tasks.heartbeats.load(Ordering::SeqCst)
+            && matches!(state.nats.connection_state(), async_nats::connection::State::Connected);
+        let (listening_since, raise) = silence_guard(since, listening, Instant::now(), window);
+        since = listening_since;
+        if let Err(error) = sweep_silence(&state, window, raise).await {
+            since = None; // heartbeats could not be stored either
+            tracing::warn!(%error, "agent silence sweep failed");
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -249,6 +332,20 @@ pub(crate) mod tests {
             inference_enabled: false,
             events_published: 0,
         }
+    }
+
+    #[test]
+    fn silence_guard_waits_a_full_window() {
+        let window = Duration::from_secs(60);
+        let t0 = Instant::now();
+        // Listening starts the wait; raising is allowed a whole window later.
+        assert_eq!(silence_guard(None, true, t0, window), (Some(t0), false));
+        assert_eq!(silence_guard(Some(t0), true, t0 + Duration::from_secs(59), window), (Some(t0), false));
+        assert_eq!(silence_guard(Some(t0), true, t0 + window, window), (Some(t0), true));
+        // A gap starts it over.
+        let t1 = t0 + Duration::from_secs(90);
+        assert_eq!(silence_guard(Some(t0), false, t1, window), (None, false));
+        assert_eq!(silence_guard(None, true, t1, window), (Some(t1), false));
     }
 
     fn check<T: DeserializeOwned>(prefix: &str, id: Uuid, payload: &[u8], id_of: fn(&T) -> Uuid) {

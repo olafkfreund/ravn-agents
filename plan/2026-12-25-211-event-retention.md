@@ -660,6 +660,7 @@ back only from a database backup.
   second clock to trust: Postgres is usually on the same host), and no change
   to `0` (it still creates daily partitions, D1). Both are in the note
   instead.
+- Manager, after merging main (claude-diff r1 F1, F2): `docs/architecture.md`, `docs/roadmap.md` and `docs/operations-backup.md` (with their `docs-techdocs` copies) no longer call retention planned, and the restore steps warn that retention drops restored events older than the window. These files were outside `files:`; main gained them after the plan was written.
 
 ## Evidence
 

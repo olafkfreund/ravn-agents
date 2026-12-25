@@ -830,6 +830,23 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
     if let Some(note) = state.knowledge.recall(&signature) {
         proposal.rationale = format!("{} {}", proposal.rationale, note);
     }
+    // Advice only (#253): no decision below reads the changes; a read error skips the line.
+    if let Ok(Some(changes)) = db::recent_changes_of(&state.pool, event.id, event.occurred_at).await
+    {
+        if let Some(latest) = changes.first() {
+            let summary: String = (latest.summary.chars().take(120))
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            proposal.rationale = format!(
+                "{} Recent changes before this fault: {}; latest: {} {} at {} UTC.",
+                proposal.rationale,
+                changes.len(),
+                latest.kind,
+                summary,
+                latest.at.format("%H:%M")
+            );
+        }
+    }
 
     // Read fresh for each fault (#233, D6); an error holds `auto` below.
     let silences = db::active_silences(&state.pool).await;

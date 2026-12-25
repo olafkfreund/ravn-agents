@@ -12,12 +12,16 @@ mod transport;
 
 use ravn_agent::{buffer, enrollment, inference, remediation};
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use ravn_core::{AgentId, Event, Heartbeat, JournaldPayload, Message, Payload, Severity};
+use ravn_core::{
+    is_fault, AgentId, Event, Heartbeat, JournaldPayload, Message, Payload, RecentChange, Severity,
+    CHANGE_WINDOW_MINUTES, MAX_RECENT_CHANGES,
+};
 use tokio::sync::Notify;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 use uuid::Uuid;
@@ -348,11 +352,11 @@ async fn pump(
 ) {
     // One explainer at a time: the model is CPU-bound.
     let explainer = inference.filter(|_| digest.is_none()).map(|client| {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(256);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(Message, Vec<RecentChange>)>(256);
         let (buffer, wake, transport) = (buffer.clone(), wake.clone(), transport.clone());
         tokio::spawn(async move {
-            while let Some(mut message) = rx.recv().await {
-                message.explanation = client.explain(&message.event).await;
+            while let Some((mut message, changes)) = rx.recv().await {
+                message.explanation = client.explain(&message.event, &changes).await;
                 if message.explanation.is_some() {
                     // Same id and `occurred_at`: the server attaches it.
                     queue(&buffer, &wake, &transport, &message).await;
@@ -362,7 +366,10 @@ async fn pump(
         tx
     });
 
+    // This agent's own recent drift and update events, for its explainer (#253).
+    let mut ring = VecDeque::new();
     while let Some(message) = rx.recv().await {
+        note_change(&mut ring, &message.event);
         if let Some((buf, min_severity, max_events)) = &digest {
             // Collect for the next digest (scoped by severity); the event
             // itself still publishes immediately, bare.
@@ -377,11 +384,44 @@ async fn pump(
         health.published.fetch_add(1, Ordering::Relaxed);
         *health.last_detection.lock().unwrap() = Some(Utc::now());
         if let Some(explainer) = &explainer {
-            if message.explanation.is_none() && explainer.try_send(message).is_err() {
+            let changes = if is_fault(&message.event) {
+                changes_before(&ring, message.event.occurred_at)
+            } else {
+                Vec::new()
+            };
+            if message.explanation.is_none() && explainer.try_send((message, changes)).is_err() {
                 tracing::debug!("explainer busy; event stays unexplained");
             }
         }
     }
+}
+
+/// Remember a drift or update event; forget what is older than the window
+/// before `event`, and all but the newest [`MAX_RECENT_CHANGES`].
+fn note_change(ring: &mut VecDeque<RecentChange>, event: &Event) {
+    if let Some(change) = RecentChange::from_event(event) {
+        ring.push_back(change);
+    }
+    let since = event.occurred_at - chrono::Duration::minutes(CHANGE_WINDOW_MINUTES);
+    ring.retain(|c| c.at >= since);
+    while ring.len() > MAX_RECENT_CHANGES {
+        // Events may arrive out of order: drop the oldest by time.
+        let oldest = (0..ring.len()).min_by_key(|&i| ring[i].at);
+        ring.remove(oldest.expect("ring is not empty"));
+    }
+}
+
+/// The remembered changes in the window before `at`, newest first.
+fn changes_before(ring: &VecDeque<RecentChange>, at: DateTime<Utc>) -> Vec<RecentChange> {
+    let since = at - chrono::Duration::minutes(CHANGE_WINDOW_MINUTES);
+    let mut changes: Vec<RecentChange> = ring
+        .iter()
+        .filter(|c| c.at >= since && c.at < at)
+        .cloned()
+        .collect();
+    changes.sort_by_key(|c| std::cmp::Reverse(c.at));
+    changes.truncate(MAX_RECENT_CHANGES);
+    changes
 }
 
 /// Periodically drain the accumulated window into a single batched-inference
@@ -543,6 +583,46 @@ mod tests {
             category_hints: vec![],
             payload,
         }
+    }
+
+    /// A fault's explainer gets this agent's drift and update events of the
+    /// hour before it, newest first, at most 10 (#253).
+    #[test]
+    fn agent_changes_before_fault() {
+        use chrono::Duration;
+        let t = Utc::now();
+        let at = |minutes: i64, seconds: i64, payload: Payload| {
+            let mut e = ev(Severity::Notice, payload);
+            e.occurred_at = t - Duration::minutes(minutes) + Duration::seconds(seconds);
+            e
+        };
+        let drift = || Payload::ConfigDrift(Default::default());
+        let mut ring = VecDeque::new();
+        let mut events = vec![
+            at(70, 0, drift()),
+            at(30, 0, Payload::Update(Default::default())),
+            at(5, 0, drift()),
+            at(1, 0, Payload::Journald(Default::default())),
+        ];
+        events.extend((0..12).map(|i| at(2, i * 5, drift())));
+        events.push(at(50, 0, drift())); // late and old: evicted by time
+
+        for e in &events {
+            note_change(&mut ring, e);
+        }
+        let changes = changes_before(&ring, t);
+        assert_eq!(changes.len(), 10);
+        assert_eq!(
+            changes[0].at,
+            t - Duration::minutes(2) + Duration::seconds(55)
+        );
+        assert!(changes.iter().all(|c| c.at != t - Duration::minutes(50)));
+        assert!(changes.windows(2).all(|w| w[0].at >= w[1].at));
+        assert!(changes.iter().all(|c| c.at > t - Duration::minutes(60)));
+        assert!(changes
+            .iter()
+            .all(|c| c.kind == "config_drift" || c.kind == "update"));
+        assert!(changes_before(&ring, t - Duration::minutes(90)).is_empty());
     }
 
     #[test]

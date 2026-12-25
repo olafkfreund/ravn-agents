@@ -6,6 +6,21 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Change-aware triage ([#253](https://github.com/olafkfreund/ravn-agents/issues/253))
+
+No configuration change.
+
+- Migration `0017_recent_changes.sql` adds a nullable `events.recent_changes`
+  column. It has no default, so Postgres only changes metadata.
+- `StoredEvent` (`GET /api/events`, `GET /api/events/{id}`, the WebSocket and
+  the MCP `get_event` tool) gains `recent_changes`: the changes seen on the
+  host in the hour before a fault, or `null` when the event is not a fault or
+  the lookup failed. MCP marks it untrusted.
+- Agents send no new data. An upgraded agent adds its own recent drift and
+  update events to its explainer prompt.
+- Rollback: an older `ravn-server` ignores the column, but the migration must
+  stay applied (the migrator refuses a missing migration).
+
 ## Silences and maintenance windows ([#233](https://github.com/olafkfreund/ravn-agents/issues/233))
 
 No configuration change. See [Silences and maintenance windows](silences.md).

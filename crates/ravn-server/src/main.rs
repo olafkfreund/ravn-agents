@@ -21,6 +21,7 @@ mod policy;
 mod remediation;
 mod silence;
 mod state;
+mod triage;
 
 use anyhow::Context;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};

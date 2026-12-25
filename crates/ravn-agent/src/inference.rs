@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use chrono::Utc;
-use ravn_core::{redact, Event, Explanation, Payload};
+use ravn_core::{changes_prompt, redact, Event, Explanation, Payload, RecentChange};
 use serde::Deserialize;
 
 /// System prompt sent with every explanation request. Public so the eval
@@ -55,9 +55,10 @@ impl InferenceClient {
         }
     }
 
-    /// Best-effort explanation for a single event (#16). `None` on any failure.
-    pub async fn explain(&self, event: &Event) -> Option<Explanation> {
-        self.chat(SYSTEM_PROMPT, build_user_prompt(event), 320)
+    /// Best-effort explanation for a single event (#16), with the fault's
+    /// recent changes as context (#253). `None` on any failure.
+    pub async fn explain(&self, event: &Event, changes: &[RecentChange]) -> Option<Explanation> {
+        self.chat(SYSTEM_PROMPT, user_prompt(event, changes), 320)
             .await
     }
 
@@ -253,6 +254,17 @@ pub fn build_user_prompt(event: &Event) -> String {
     redact(&s)
 }
 
+/// The prompt the explainer sends: [`build_user_prompt`] plus the recent
+/// changes block (#253); exactly [`build_user_prompt`] without changes.
+pub fn user_prompt(event: &Event, changes: &[RecentChange]) -> String {
+    let block = changes_prompt(changes);
+    if block.is_empty() {
+        return build_user_prompt(event);
+    }
+    // `changes_prompt` redacts each summary before its cut (#213).
+    format!("{}\n{block}", build_user_prompt(event))
+}
+
 /// Parse the model's content into (explanation, suggested_check), tolerating
 /// JSON wrapped in prose or missing fields.
 ///
@@ -383,6 +395,24 @@ mod tests {
             &prompt[prompt.len() - 40..]
         );
         assert!(prompt.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn prompt_lists_recent_changes_redacted() {
+        let unit = event();
+        let change = RecentChange {
+            at: unit.occurred_at - chrono::Duration::minutes(5),
+            kind: "config_drift".into(),
+            summary: "config drift: /etc/app/env DB_PASSWORD=Fixture-Title-213".into(),
+            event_id: None,
+        };
+        let p = user_prompt(&unit, &[change]);
+        for want in ["Context only", "/etc/app/env", "[REDACTED]"] {
+            assert!(p.contains(want), "{want} missing: {p}");
+        }
+        assert!(!p.contains("Fixture-Title-213"), "{p}");
+        assert!(p.starts_with(&build_user_prompt(&unit)));
+        assert_eq!(user_prompt(&unit, &[]), build_user_prompt(&unit));
     }
 
     #[test]

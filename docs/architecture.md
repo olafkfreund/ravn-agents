@@ -98,6 +98,13 @@ boilerplate) and plain HTTPS+WebSocket (simplest, used as the M0 fallback).
   plane asks the inference endpoint to explain bare cluster events and attaches the
   result when it returns. Host events are explained on the agent; cluster events
   here — same model, consistent wording.
+- **Recent changes:** a new fault (warning or worse, not itself a change) is
+  stored with the changes Ravn saw in the hour before it: config drift and
+  update events on its host, remediations dispatched to that host, and
+  changes to the controls; newest first, at most 10
+  ([#253](https://github.com/olafkfreund/ravn-agents/issues/253)). The lookup
+  is capped at 2 s and fails open. The portal drawer shows the list, and the
+  explainer gets it as context, redacted. No decision reads it.
 - **Agent silence:** one stored event when a heartbeating agent stops reporting
   and one when it returns ([#212](https://github.com/olafkfreund/ravn-agents/issues/212)); see
   [Upgrading](upgrading.md).

@@ -249,6 +249,10 @@ export interface components {
              * @description The operator silence that quieted this event at ingest (#233).
              */
             silenced_by?: string | null;
+            /** @description Changes seen on the host in the hour before this fault (#253); null when not a fault. */
+            recent_changes?: {
+                [key: string]: unknown;
+            }[] | null;
             source: string;
             title: string;
         };

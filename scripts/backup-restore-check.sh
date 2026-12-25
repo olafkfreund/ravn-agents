@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Backup and restore check (#214); the procedure is in docs/operations-backup.md.
+#
+#   scripts/backup-restore-check.sh            dump a throwaway Postgres 17 that holds the
+#                                              current schema and sample rows, restore the
+#                                              dump into a second one and compare the two
+#   scripts/backup-restore-check.sh FILE.dump  restore your own `pg_dump -Fc` backup into a
+#                                              throwaway Postgres 17 and print its row counts
+#
+# Both then prove on the restored copy that the audit trail still refuses
+# UPDATE, DELETE and TRUNCATE. Needs docker. The containers publish no port and
+# are removed at exit; no other database is touched.
+set -euo pipefail
+dump=${1:+$(realpath -- "$1")}  # before the cd: a relative path is the caller's
+cd "$(dirname "$0")/.."
+
+image=postgres:17-alpine
+# The tables migration 0007 guards with ravn_append_only(), in name order.
+audit_tables="control_state_audit remediation_transitions"
+src=ravn-brc-$$-src dst=ravn-brc-$$-dst
+work=$(mktemp -d)
+trap 'docker rm -fv "$src" "$dst" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+command -v docker >/dev/null || fail "docker is required"
+
+start() {  # start <container>
+  docker run -d --name "$1" -e POSTGRES_USER=ravn -e POSTGRES_PASSWORD=throwaway \
+    -e POSTGRES_DB=ravn "$image" >/dev/null
+  # The image first runs a setup server on the socket only; TCP answers once the real one is up.
+  for _ in $(seq 60); do
+    docker exec "$1" pg_isready -q -h 127.0.0.1 -U ravn -d ravn && return
+    sleep 1
+  done
+  fail "$1 did not start"
+}
+
+sql() {  # sql <container> [psql arguments]; SQL on stdin unless -c is given
+  local container=$1; shift
+  docker exec -i "$container" psql -X -q -At -v ON_ERROR_STOP=1 -U ravn -d ravn "$@"
+}
+
+counts() {  # counts <container>: one "table|rows" line per table
+  sql "$1" <<'SQL'
+SELECT format('SELECT %L, count(*) FROM %I', tablename, tablename)
+  FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename \gexec
+SQL
+}
+
+audit_content() {  # audit_content <container>: one "table|md5 of its rows" line per audit table
+  local t
+  for t in $audit_tables; do
+    sql "$1" -c "SELECT '$t', md5(coalesce(string_agg(t::text, ',' ORDER BY id), '')) FROM $t t"
+  done
+}
+
+if [ $# -eq 0 ]; then
+  dump=$work/ravn.dump
+  start "$src"
+  cat crates/ravn-server/migrations/*.sql | sql "$src"
+  sql "$src" <<'SQL'
+INSERT INTO agents (agent_id, host, agent_token_hash)
+SELECT gen_random_uuid(), 'host-' || n, sha256(('token-' || n)::bytea) FROM generate_series(1, 5) n;
+INSERT INTO agent_labels SELECT agent_id, 'env', 'check' FROM agents;
+INSERT INTO events (id, occurred_at, observed_at, agent_id, host, severity, source, title, payload)
+SELECT gen_random_uuid(), now() - n * interval '1 minute', now(), a.agent_id, a.host, 'error',
+       'failed_unit', 'unit failed: demo-' || n, jsonb_build_object('kind', 'failed_unit', 'n', n)
+  FROM agents a, generate_series(1, 40) n;
+INSERT INTO remediation_records
+       (proposal_id, proposal_created_at, agent_id, host, template_id, risk_tier, event_id, proposal)
+SELECT gen_random_uuid(), occurred_at, agent_id, host, 'restart-unit', 'low', id, '{}'
+  FROM events LIMIT 20;
+INSERT INTO remediation_commands
+       (command_id, proposal_id, proposal_created_at, agent_id, envelope, expires_at)
+SELECT gen_random_uuid(), proposal_id, proposal_created_at, agent_id, '{}', now() + interval '5 minutes'
+  FROM remediation_records;
+INSERT INTO pending_faults
+SELECT 'fault-' || proposal_id, proposal_id, proposal_created_at FROM remediation_records;
+INSERT INTO remediation_transitions (proposal_id, proposal_created_at, kind, actor, detail)
+SELECT r.proposal_id, r.proposal_created_at, k.kind, 'backup-restore-check', '{"sample": true}'
+  FROM remediation_records r, (VALUES ('proposed'), ('approved'), ('result')) AS k(kind);
+INSERT INTO control_state (id, auto_remediation, "freeze", version, updated_by)
+VALUES (1, false, false, 3, 'backup-restore-check');
+INSERT INTO control_state_audit (actor, old, new)
+SELECT 'backup-restore-check', jsonb_build_object('version', n), jsonb_build_object('version', n + 1)
+  FROM generate_series(0, 2) n;
+SQL
+  # A later migration that adds a table or an append-only table must extend this script.
+  guarded=$(sql "$src" -c "SELECT string_agg(DISTINCT c.relname, ' ' ORDER BY c.relname)
+      FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_proc p ON p.oid = t.tgfoid
+     WHERE p.proname = 'ravn_append_only'")
+  [ "$guarded" = "$audit_tables" ] ||
+    fail "append-only tables are '$guarded', this script checks '$audit_tables': update audit_tables"
+  counts "$src" > "$work/src.counts"
+  if empty=$(grep '|0$' "$work/src.counts"); then
+    fail "no sample rows in: $(echo "$empty" | cut -d'|' -f1 | tr '\n' ' '): add some above"
+  fi
+  audit_content "$src" > "$work/src.audit"
+  docker exec "$src" pg_dump -U ravn -Fc ravn > "$dump"
+else
+  [ -r "$dump" ] || fail "cannot read $dump"
+fi
+
+start "$dst"
+docker exec -i "$dst" pg_restore -U ravn -d ravn --no-owner --no-privileges --exit-on-error < "$dump"
+counts "$dst" > "$work/dst.counts"
+if [ $# -eq 0 ]; then
+  diff "$work/src.counts" "$work/dst.counts" || fail "row counts differ after the restore"
+  audit_content "$dst" | diff "$work/src.audit" - || fail "audit rows differ after the restore"
+  echo "ok: $(wc -l < "$work/dst.counts") tables restored, row counts and audit rows match"
+else
+  echo "restored $dump; rows per table:"
+  cat "$work/dst.counts"
+fi
+
+# Row triggers fire only for a row that exists, so add one to each table first:
+# this copy is thrown away.
+sql "$dst" <<'SQL'
+INSERT INTO remediation_transitions (proposal_id, proposal_created_at, kind, actor)
+VALUES (gen_random_uuid(), now(), 'proposed', 'backup-restore-check');
+INSERT INTO control_state_audit (actor, old, new) VALUES ('backup-restore-check', '{}', '{}');
+SQL
+for t in $audit_tables; do
+  rows=$(sql "$dst" -c "SELECT count(*) FROM $t")
+  for change in "UPDATE $t SET actor = 'tampered'" "DELETE FROM $t" "TRUNCATE $t"; do
+    if out=$(sql "$dst" -c "$change" 2>&1); then
+      fail "the restored $t accepted: $change"
+    fi
+    case $out in
+      *"$t is append-only"*) ;;
+      *) fail "the restored $t refused '$change' for another reason: $out" ;;
+    esac
+  done
+  [ "$(sql "$dst" -c "SELECT count(*) FROM $t")" = "$rows" ] || fail "rows of $t changed"
+  echo "ok: restored $t refuses UPDATE, DELETE and TRUNCATE"
+done
+echo "PASS: backup-restore-check"

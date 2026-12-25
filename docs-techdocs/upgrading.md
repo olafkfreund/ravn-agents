@@ -228,7 +228,7 @@ This release adds database migration 0007. Do not do a rolling upgrade: an
 older replica writing to the migrated database would change records without
 recording them in the history.
 
-1. Back up the database.
+1. Back up the database ([Backup and Restore](./operations-backup.md)).
 2. Stop approving, and wait one command TTL (`RAVN_COMMAND_TTL_SECS`, default
    300 seconds) so agents can finish. Commands issued by the old server are not
    carried over: a result reported for one after the upgrade is refused (403)

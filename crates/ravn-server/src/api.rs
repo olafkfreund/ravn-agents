@@ -3641,10 +3641,10 @@ mod tests {
     async fn retried_event_is_acted_on_once() {
         let mut state = test_state(live_pool().await).await;
         state.templates = std::sync::Arc::new(
-            crate::remediation::TemplateRegistry::load_dir(std::path::Path::new(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../templates"
-            )))
+            crate::remediation::TemplateRegistry::load_dir(
+                std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates")),
+                None,
+            )
             .unwrap(),
         );
         state.events_tx = tokio::sync::broadcast::channel(16).0;
@@ -3784,9 +3784,10 @@ mod tests {
             rationale: "agent ownership test".into(),
             created_at: chrono::Utc::now(),
         };
-        let registry = crate::remediation::TemplateRegistry::load_dir(std::path::Path::new(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates"),
-        ))
+        let registry = crate::remediation::TemplateRegistry::load_dir(
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates")),
+            None,
+        )
         .unwrap();
         let approval = ravn_core::ApprovalRef::PolicyAuto;
         let env = crate::remediation::build_command(
@@ -3981,10 +3982,10 @@ mod tests {
     async fn pending_remediation() -> (AppState, ravn_core::RemediationProposal) {
         let mut state = test_state(live_pool().await).await;
         state.templates = std::sync::Arc::new(
-            crate::remediation::TemplateRegistry::load_dir(std::path::Path::new(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../templates"
-            )))
+            crate::remediation::TemplateRegistry::load_dir(
+                std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates")),
+                None,
+            )
             .unwrap(),
         );
         let proposal = ravn_core::RemediationProposal {
@@ -4100,7 +4101,7 @@ mod tests {
         .replacen("version = 1", "version = 2", 1);
         std::fs::write(dir.path().join("failed-unit-restart.toml"), toml).unwrap();
         state.templates = std::sync::Arc::new(
-            crate::remediation::TemplateRegistry::load_dir(dir.path()).unwrap(),
+            crate::remediation::TemplateRegistry::load_dir(dir.path(), None).unwrap(),
         );
         let changed = preview_remediation(State(state.clone()), Path(p.id)).await;
         assert_eq!(changed.status(), StatusCode::CONFLICT);

@@ -264,7 +264,12 @@ impl TemplateRegistry {
     ///
     /// An unrecognised path returns an `Err`, aborting server startup with a
     /// clear message rather than letting the template silently never match.
-    pub fn load_dir(dir: &Path) -> anyhow::Result<Self> {
+    ///
+    /// # Signatures (#244)
+    ///
+    /// With `keys` set, each `<name>.toml` needs a `<name>.toml.sig` that a
+    /// trusted key made over the exact bytes parsed; one bad file aborts the load.
+    pub fn load_dir(dir: &Path, keys: Option<&ravn_crypto::Keyring>) -> anyhow::Result<Self> {
         let mut templates = Vec::new();
         let entries = match std::fs::read_dir(dir) {
             Ok(e) => e,
@@ -279,7 +284,12 @@ impl TemplateRegistry {
             if path.extension().and_then(|e| e.to_str()) != Some("toml") {
                 continue;
             }
-            let text = std::fs::read_to_string(&path)?;
+            let text = crate::command::verified_text(
+                &path,
+                std::fs::read(&path)?,
+                ravn_crypto::TEMPLATE_SIG_DOMAIN,
+                keys,
+            )?;
             let template: Template = toml::from_str(&text)
                 .map_err(|e| anyhow::anyhow!("parsing template {}: {e}", path.display()))?;
             template
@@ -1067,6 +1077,52 @@ pub(crate) mod tests {
     };
     use ravn_crypto::{verify_envelope, verifying_key_from_b64};
 
+    /// #244: with a keyring, every template needs a valid signature.
+    #[test]
+    fn signed_templates_load_and_unsigned_fail() {
+        use ravn_crypto::{sign_detached, POLICY_SIG_DOMAIN, TEMPLATE_SIG_DOMAIN};
+        let key = ravn_crypto::generate_signing_key();
+        let ring = ravn_crypto::Keyring::single(key.verifying_key());
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates");
+        let tmp = tempfile::tempdir().unwrap();
+        let sign = |p: &Path, domain: &[u8]| {
+            let sig = sign_detached(&key, domain, &std::fs::read(p).unwrap());
+            std::fs::write(format!("{}.sig", p.display()), sig).unwrap();
+        };
+        let mut one = None;
+        for entry in std::fs::read_dir(&repo).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("toml") {
+                let copy = tmp.path().join(path.file_name().unwrap());
+                std::fs::copy(&path, &copy).unwrap();
+                sign(&copy, TEMPLATE_SIG_DOMAIN);
+                one = Some(copy);
+            }
+        }
+        let one = one.expect("shipped templates");
+        let name = one.file_name().unwrap().to_string_lossy().into_owned();
+        let signed = TemplateRegistry::load_dir(tmp.path(), Some(&ring)).unwrap();
+        let shipped = TemplateRegistry::load_dir(&repo, None).unwrap();
+        assert_eq!(signed.templates.len(), shipped.templates.len());
+        let err = |r: anyhow::Result<TemplateRegistry>| format!("{:#}", r.err().unwrap());
+
+        let sig = format!("{}.sig", one.display());
+        std::fs::rename(&sig, tmp.path().join("sig.bak")).unwrap();
+        let e = err(TemplateRegistry::load_dir(tmp.path(), Some(&ring)));
+        assert!(e.contains(&name) && e.contains("no signature file"), "{e}");
+        std::fs::rename(tmp.path().join("sig.bak"), &sig).unwrap();
+
+        let mut bytes = std::fs::read(&one).unwrap();
+        bytes.push(b'\n');
+        std::fs::write(&one, &bytes).unwrap();
+        let e = err(TemplateRegistry::load_dir(tmp.path(), Some(&ring)));
+        assert!(e.contains(&name) && e.contains("does not verify"), "{e}");
+
+        sign(&one, POLICY_SIG_DOMAIN);
+        let e = err(TemplateRegistry::load_dir(tmp.path(), Some(&ring)));
+        assert!(e.contains(&name) && e.contains("does not verify"), "{e}");
+    }
+
     fn failed_unit_event(unit: &str) -> Event {
         let now = Utc::now();
         Event {
@@ -1087,10 +1143,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn registry() -> TemplateRegistry {
-        TemplateRegistry::load_dir(Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../templates"
-        )))
+        TemplateRegistry::load_dir(
+            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates")),
+            None,
+        )
         .expect("load templates")
     }
 
@@ -1104,7 +1160,7 @@ pub(crate) mod tests {
             let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../..")
                 .join(dir);
-            let reg = TemplateRegistry::load_dir(&dir).expect("load templates");
+            let reg = TemplateRegistry::load_dir(&dir, None).expect("load templates");
             for entry in std::fs::read_dir(&dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.extension().and_then(|e| e.to_str()) != Some("toml") {
@@ -1456,7 +1512,7 @@ pub(crate) mod tests {
             unit = "x.service"
         "#;
         std::fs::write(dir.path().join("bad.toml"), bad_toml).unwrap();
-        let result = TemplateRegistry::load_dir(dir.path()).map(|_| ());
+        let result = TemplateRegistry::load_dir(dir.path(), None).map(|_| ());
         assert!(
             result.is_err(),
             "expected load_dir to fail with bad condition path"
@@ -1490,7 +1546,7 @@ pub(crate) mod tests {
             unit = "{{unit}}"
         "#;
         std::fs::write(dir.path().join("bad.toml"), bad_toml).unwrap();
-        let result = TemplateRegistry::load_dir(dir.path()).map(|_| ());
+        let result = TemplateRegistry::load_dir(dir.path(), None).map(|_| ());
         assert!(
             result.is_err(),
             "expected load_dir to fail with bad parameter from-path"
@@ -1523,7 +1579,7 @@ pub(crate) mod tests {
             unit = "{{unit}}"
         "#;
         std::fs::write(dir.path().join("t.toml"), toml_src).unwrap();
-        let reg = TemplateRegistry::load_dir(dir.path()).expect("valid template");
+        let reg = TemplateRegistry::load_dir(dir.path(), None).expect("valid template");
         // Event has result = "exit-code", not "timeout".
         let event = failed_unit_event("nginx.service");
         assert!(
@@ -1551,7 +1607,7 @@ pub(crate) mod tests {
             unit = "{{unit}}"
         "#;
         std::fs::write(dir.path().join("t.toml"), toml_src).unwrap();
-        let reg = TemplateRegistry::load_dir(dir.path()).expect("valid template");
+        let reg = TemplateRegistry::load_dir(dir.path(), None).expect("valid template");
         let event = failed_unit_event("nginx.service"); // result = "exit-code"
         let tpl = reg.match_event(&event).expect("should match");
         assert_eq!(tpl.id, "exit-code-only");
@@ -1743,7 +1799,7 @@ pub(crate) mod tests {
             unit = "{{unit}}"
         "#;
         std::fs::write(dir.path().join("t.toml"), toml_src).unwrap();
-        let reg = TemplateRegistry::load_dir(dir.path()).expect("valid template");
+        let reg = TemplateRegistry::load_dir(dir.path(), None).expect("valid template");
         let event = failed_unit_event("sshd.service");
         let tpl = reg.match_event(&event).expect("match");
         let params = resolve_params(tpl, &event).expect("resolve");

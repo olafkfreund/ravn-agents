@@ -26,6 +26,37 @@ before. See `SECURITY.md`.
   operators get viewer access. A `first_approval` row left in
   `remediation_transitions` is inert: the old server approves on the next click.
 
+## Signed templates and policy ([#244](https://github.com/olafkfreund/ravn-agents/issues/244))
+
+No action needed; signing is opt-in.
+
+To turn it on:
+
+```bash
+# On an offline host: make the key; the public key goes to stdout.
+ravn-server templates keygen offline.key > keys/offline.pub
+# Sign every template, and the policy file with its own command.
+ravn-server templates sign offline.key templates/*.toml
+ravn-server templates sign-policy offline.key policy.toml
+```
+
+Ship each `<file>.sig` beside its file, copy the public key files into a
+directory on the control plane and set `RAVN_TEMPLATE_KEYS_DIR` to it. From
+then on the start fails, naming the file, when a template or the policy file
+has no valid signature. The key must be a separate offline key: the start also
+fails when the directory holds the command-signing key. The server's user must
+not be able to write to the directory. NixOS: set
+`systemd.services.ravn-server.environment.RAVN_TEMPLATE_KEYS_DIR`. Helm: not
+supported yet; the chart cannot mount a keys directory. Without the variable
+nothing changes, and the start logs one warning.
+
+To rotate the key: add the new public key file to the directory, re-sign every
+file with the new key, then remove the old public key file.
+
+`RAVN_COMMAND_PREVIOUS_KEYS_DIR` now follows symlinks, as Kubernetes Secret
+mounts use: a symlinked key there is now trusted, and a dangling or unreadable
+entry stops the start.
+
 ## Host taps ([#249](https://github.com/olafkfreund/ravn-agents/issues/249))
 
 Agents gain five taps and two event kinds: `host_check` (disk and inode

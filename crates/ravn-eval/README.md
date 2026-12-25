@@ -74,7 +74,10 @@ cargo run -p ravn-eval -- --out crates/ravn-eval/RESULTS.md
 # Just load + validate the corpus (CI smoke check).
 cargo run -p ravn-eval -- --validate
 
-# Live benchmark against a running llama-server (real latency + RAM):
+# Live benchmark against a running llama-server (real latency + RAM).
+# A successful run prints the comparison table and exits 0. RSS is read from
+# `process_resident_memory_bytes` on /metrics (llama-server --metrics), which
+# current llama.cpp does not export, so expect `n/a` for memory.
 cargo run -p ravn-eval -- --endpoint http://127.0.0.1:8080 --models qwen3-1.7b,qwen2.5-3b
 ```
 

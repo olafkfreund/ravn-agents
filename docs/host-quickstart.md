@@ -117,6 +117,26 @@ ldd /usr/local/bin/ravnd        # expected: "not a dynamic executable"
 ldd /usr/local/bin/ravn-actuator
 ```
 
+### No published release yet
+
+Until the first release is published, the download above fails. Copy the
+agent out of the server image you built in Step 1 instead. Run this in the
+repository checkout, on the control-plane host, with the stack up. It needs
+the same architecture and Debian 12 / Ubuntu 24.04 or newer, and covers
+detection only: the image has no `ravn-actuator`, so Step 5a needs a release.
+If the agent runs on a separate host, copy `ravnd` and
+`dist/systemd/ravnd.service` there after the first command, and run the `sudo`
+commands on that host with the copied paths.
+
+```bash
+docker compose -f dist/docker-compose/docker-compose.quickstart.yml \
+  cp ravn-server:/usr/local/bin/ravnd ./ravnd
+sudo install -m 0755 ravnd /usr/local/bin/ravnd
+sudo cp dist/systemd/ravnd.service /etc/systemd/system/
+```
+
+In Step 4, skip the `curl` command: the unit file is already in place.
+
 ---
 
 ## Step 3 — Create a minimal agent config
@@ -177,7 +197,7 @@ sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin ra
 # Install the unit file
 sudo curl -fsSL \
   "https://github.com/olafkfreund/ravn-agents/releases/latest/download/ravn-systemd-units.tar.gz" \
-  | sudo tar -xz --strip-components=1 \
+  | sudo tar -xz --strip-components=2 \
       -C /etc/systemd/system \
       dist/systemd/ravnd.service
 
@@ -209,7 +229,7 @@ sudo groupadd -r ravn 2>/dev/null || true
 # Install the actuator unit
 sudo curl -fsSL \
   "https://github.com/olafkfreund/ravn-agents/releases/latest/download/ravn-systemd-units.tar.gz" \
-  | sudo tar -xz --strip-components=1 \
+  | sudo tar -xz --strip-components=2 \
       -C /etc/systemd/system \
       dist/systemd/ravn-actuator.service
 

@@ -105,6 +105,17 @@ kill switch and fleet freeze are changed at runtime (PR C). Still open: the
 actuator checks, keyring rotation and the Kubernetes executor's transport. See
 [Upgrading](upgrading.md).
 
+## Epic #158 proofs
+
+| Proof | Proven by | State |
+|---|---|---|
+| Audit record survives a control-plane restart | CI `server-postgres` | ✅ ([run](https://github.com/olafkfreund/ravn-agents/actions/runs/51632468985)) |
+| A CrashLooping pod is healed on k3d | CI `e2e (k3d controller)` | ✅ |
+| Fresh-Ubuntu host quickstart, up to the detected event | CI `quickstart` | ✅ ([run](https://github.com/olafkfreund/ravn-agents/actions/runs/51632468985)) |
+| Heal with outbound networking blocked | VM test `airgapped-e2e` | ✅ |
+| Live `ravn-eval` against a real `llama-server` | manual, see `crates/ravn-eval/README.md` | open |
+| Portal build and visual check | CI `portal`; visual check manual | build ✅ ([run](https://github.com/olafkfreund/ravn-agents/actions/runs/51632468985)); visual check open |
+
 ## M7 — Alert ingest, routing, incidents, silences
 
 **What.** Production polish.

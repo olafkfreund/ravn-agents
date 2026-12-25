@@ -239,6 +239,7 @@ mod tests {
             forbidden: vec!["out of memory".into(), "disk full".into()],
             expected_check: Some("ss -ltnp sport = :80".into()),
             check_keywords: vec!["ss".into(), "80".into()],
+            must_redact: Vec::new(),
         }
     }
 

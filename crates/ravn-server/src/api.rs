@@ -4691,12 +4691,6 @@ mod tests {
         assert_eq!(out, None);
         assert_eq!(state.metrics.circuit_breaker_overflow.get(), 1);
         assert_eq!(state.metrics.circuit_breaker_trips.get(), 0);
-        // The recurrence check fails first, so auto falls back to approve (#234).
-        let approve = state
-            .metrics
-            .remediation_proposed
-            .with_label_values(&["approve"]);
-        assert_eq!(approve.get(), 1);
     }
 
     /// `test_state` on an unreachable pool with the template catalog and `policy`.

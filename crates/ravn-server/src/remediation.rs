@@ -2620,7 +2620,7 @@ pub(crate) mod tests {
     ) -> Uuid {
         let env = envelope(p, &signer(), ApprovalRef::PolicyAuto);
         let out = store
-            .insert_auto_approved(p.clone(), &env, signature.into(), limits)
+            .insert_auto_approved(p.clone(), &env, signature.into(), limits, &no_silence())
             .await;
         assert_eq!(out, AutoOutcome::Queued(p.id));
         env.command_id
@@ -2778,7 +2778,7 @@ pub(crate) mod tests {
         let env = envelope(&held, &signer(), ApprovalRef::PolicyAuto);
         assert_eq!(
             store
-                .insert_auto_approved(held.clone(), &env, sig.into(), &limits)
+                .insert_auto_approved(held.clone(), &env, sig.into(), &limits, &no_silence())
                 .await,
             AutoOutcome::Held(Hold::Ineffective)
         );

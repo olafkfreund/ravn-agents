@@ -1558,7 +1558,6 @@ mod tests {
             policy: Arc::new(crate::policy::PolicyEngine::new(
                 Default::default(),
                 false,
-                0,
                 Default::default(),
             )),
             command_ttl_secs: 60,
@@ -1839,11 +1838,13 @@ mod tests {
             .await
             .unwrap();
         let env = rem::envelope(&queued, &rem::signer(), ravn_core::ApprovalRef::PolicyAuto);
-        state
-            .remediations
-            .insert_auto_approved(queued.clone(), &env, String::new())
-            .await
-            .unwrap();
+        assert!(matches!(
+            state
+                .remediations
+                .insert_auto_approved(queued.clone(), &env, String::new(), &rem::no_limits())
+                .await,
+            crate::remediation::AutoOutcome::Queued(_)
+        ));
         crate::db::seed_control_state(&pool, false).await.unwrap();
         let pull = format!("/agents/{}/commands", queued.agent_id.0);
         let pulled = || async {
@@ -2241,8 +2242,7 @@ mod tests {
         state.policy = Arc::new(crate::policy::PolicyEngine::new(
             policy,
             true,
-            5,
-            std::time::Duration::from_secs(60),
+            rem::no_limits(),
         ));
         crate::remediation::prepare(&state, &ing::message(Uuid::now_v7(), "web-02")).await;
         prepare_done(&state).await;
@@ -3217,11 +3217,18 @@ mod tests {
         )
         .unwrap();
         let cmd = env.command_id;
-        assert!(handler
-            .remediations
-            .insert_auto_approved(proposal, &env, String::new())
-            .await
-            .is_some());
+        assert!(matches!(
+            handler
+                .remediations
+                .insert_auto_approved(
+                    proposal,
+                    &env,
+                    String::new(),
+                    &crate::remediation::tests::no_limits()
+                )
+                .await,
+            crate::remediation::AutoOutcome::Queued(_)
+        ));
         let handler = router(handler);
         let uri = format!("/agents/{}/commands", req.agent_id.0);
         let pulled = handler
@@ -4172,20 +4179,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_counts_a_host_the_breaker_cannot_track() {
+    async fn prepare_fails_closed_when_the_limits_cannot_be_read() {
         use std::{sync::Arc, time::Duration};
-        let pool = unreachable_pool();
-        let mut state = test_state(pool).await;
+        let mut state = test_state(unreachable_pool()).await;
         state.templates = Arc::new(crate::remediation::tests::registry());
         let policy = toml::from_str("[[rule]]\ntier = \"safe\"\ndecision = \"auto\"").unwrap();
         state.policy = Arc::new(crate::policy::PolicyEngine::new(
             policy,
             true,
-            5,
-            Duration::from_secs(60),
+            crate::remediation::tests::no_limits(),
         ));
         let mut message = bare_kube_message();
-        message.event.host = "h".repeat(254);
+        message.event.host = "h".into();
         message.event.payload = ravn_core::Payload::FailedUnit(ravn_core::FailedUnitPayload {
             unit: "nginx.service".into(),
             result: "exit-code".into(),
@@ -4204,6 +4209,35 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(state.metrics.circuit_breaker_overflow.get(), 1);
+        assert_eq!(state.metrics.circuit_breaker_trips.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn auto_hold_counts_a_trip_and_emits_its_event() {
+        let mut state = test_state(unreachable_pool()).await;
+        state.events_tx = tokio::sync::broadcast::channel(4).0;
+        let mut events = state.events_tx.subscribe();
+        crate::remediation::record_auto_outcome(
+            &state,
+            crate::remediation::AutoOutcome::Held(crate::policy::Hold::FleetCap),
+            uuid::Uuid::nil(),
+            "t",
+            "h",
+        );
+        let proposed = |d: &str| {
+            state
+                .metrics
+                .remediation_proposed
+                .with_label_values(&[d])
+                .get()
+        };
+        assert_eq!(state.metrics.circuit_breaker_trips.get(), 1);
+        assert_eq!(proposed("approve"), 1);
+        assert_eq!(proposed("auto"), 0);
+        assert_eq!(
+            events.try_recv().unwrap().title,
+            "Fleet blast-radius cap reached: auto→approve for template t on h"
+        );
     }
 
     /// A circuit-breaker trip notifies as an event (#231).
@@ -4211,7 +4245,12 @@ mod tests {
     async fn breaker_trip_notifies() {
         let mut state = test_state(unreachable_pool()).await;
         let mut delivery = test_notifier(&mut state);
-        crate::remediation::emit_breaker_trip_event(&state, "web-01", "restart-unit");
+        crate::remediation::emit_breaker_trip_event(
+            &state,
+            "web-01",
+            "restart-unit",
+            "Circuit breaker tripped",
+        );
         let (_, n) = delivery.rx.try_recv().expect("a breaker trip notifies");
         assert_eq!(n.kind, crate::notify::Kind::Event);
         assert!(

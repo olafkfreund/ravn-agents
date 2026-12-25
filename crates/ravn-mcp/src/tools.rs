@@ -262,7 +262,9 @@ pub fn mutating_tools() -> Vec<Tool> {
             "Approve a PENDING remediation proposal by `id`: the control plane signs and \
              enqueues the command for the target agent to pull. The action is attributed \
              to the supplied admin token. This never executes anything directly and never \
-             auto-approves — it mirrors clicking Approve in the portal. Gated: requires \
+             auto-approves — it mirrors clicking Approve in the portal. A proposal older \
+             than the control plane's limit is refused as expired: list again and wait for \
+             a new one. Gated: requires \
              the server to run with --allow-mutations and an admin-scoped token. `confirm` must \
              name the pending proposal's action (`template_id`) and `host`.",
             approve_schema,
@@ -780,6 +782,7 @@ mod tests {
             ("wrong host", "200 OK", "pending", wrong_host),
             ("wrong action", "200 OK", "pending", wrong_action),
             ("decided record", "200 OK", "rejected", good.clone()),
+            ("expired record", "200 OK", "expired", good.clone()),
             (
                 "failed list",
                 "500 Internal Server Error",
@@ -839,6 +842,31 @@ mod tests {
                 format!("POST /api/remediations/{PROPOSAL_ID}/approve HTTP/1.1"),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn approve_relays_the_refusal_reason() {
+        let list = json!([record(PROPOSAL_ID, json!({ "decision": "pending" }))]).to_string();
+        let (client, _seen) = fake_control_plane(move |line| {
+            if line.starts_with("POST") {
+                (
+                    "409 Conflict",
+                    "this proposal expired before it was decided; nothing was run".to_string(),
+                )
+            } else {
+                ("200 OK", list.clone())
+            }
+        });
+        let arguments = json!({
+            "id": PROPOSAL_ID,
+            "confirm": { "action": "failed-unit-restart", "host": "node-1" },
+        });
+        let result = dispatch(&client, true, names::APPROVE_REMEDIATION, &arguments)
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let content = serde_json::to_string(&result.content).unwrap();
+        assert!(content.contains("expired before it was decided"), "{content}");
     }
 
     #[tokio::test]

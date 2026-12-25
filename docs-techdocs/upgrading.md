@@ -6,6 +6,40 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Pending proposals expire ([#208](https://github.com/olafkfreund/ravn-agents/issues/208))
+
+- **A pending proposal expires** when it is older than
+  `RAVN_PROPOSAL_TTL_SECS` (default `3600`, minimum `60`, maximum
+  `315360000`, which is ten years; a smaller or larger value is replaced by
+  that bound). The server marks it `expired` within a minute, adds an
+  `expired` entry by `system` to its history and frees the fault, so its
+  next occurrence is proposed again. Nothing is run.
+- **First start after the upgrade:** every pending proposal already older
+  than the limit expires. Decide them first, or start with a larger limit.
+- **A fault that fires once**, such as a unit that stays failed, is not
+  proposed again after its proposal expires. Restart the unit by hand, or
+  let it fail again.
+- **A freeze does not stop the clock.** While the fleet is frozen, approve
+  answers 423 and pending proposals still expire. After a freeze longer
+  than the limit there is nothing left to approve; a fault is proposed
+  again when it next fires.
+- **Approve answers 409** with the reason when the proposal has expired, or
+  when its template's `version` changed since it was proposed (reject it
+  and wait for a new proposal). Reject answers 409 for an expired proposal.
+- **Upgrade every server replica, the portal and `ravn-mcp` together.**
+  There is no database migration. A server from before this change cannot
+  read an expired record and answers 500 on `GET /api/remediations`.
+- **Rolling back:** before starting the older server, rewrite expired
+  records:
+
+  ```sql
+  UPDATE remediation_records
+     SET decision_state = 'rejected',
+         decision_json  = jsonb_build_object('decision', 'rejected', 'by', 'system:expiry',
+                                             'at', decision_json -> 'at', 'reason', 'expired')
+   WHERE decision_state = 'expired';
+  ```
+
 ## CORS allow-list ([#210](https://github.com/olafkfreund/ravn-agents/issues/210))
 
 `ravn-server` no longer sends `Access-Control-Allow-Origin: *`; by default it

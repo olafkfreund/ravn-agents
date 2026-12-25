@@ -151,7 +151,8 @@ From the 2026-12-25 gap research. #210, #211, #212 and #213 are done (see
 severity, kind and host — webhook and ntfy sinks shipped (#231, `RAVN_NOTIFY_FILE`);
 email (#239) and Slack (#240) remain, and routes are configured on the server, not in
 the portal. Plus richer portal
-dashboards, incident grouping, silences and maintenance windows, and ChatOps
+dashboards, incident grouping, silences and maintenance windows (shipped, #233,
+[docs](silences.md)), and ChatOps
 approvals (review items F1–F8). Beyond this: more detection taps, more remediation templates, more models.
 
 The model-eval harness (`ravn-eval`) is a separate track and now produces a

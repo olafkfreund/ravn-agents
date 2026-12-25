@@ -64,7 +64,7 @@ chain had holes that undermined the main claim (P0 below; see its Status column)
 | F2 | **Alert sinks with routing rules** (ntfy, webhook, Slack, email, PagerDuty) by severity/category/label | Keep, Grafana OnCall, Robusta | webhook + ntfy with routes (#231); email, Slack open | M |
 | F3 | **ChatOps approve/reject** (Slack/ntfy action buttons, signed callback) | Kubernaut, StackStorm, Komodor | none | M |
 | F4 | **Incidents**: group/dedup events into `open/ack/resolved` incidents, linking proposals and outcomes | Keep, Robusta, Grafana OnCall | events are flat rows, `db.rs:65` | L |
-| F5 | **Silences + maintenance windows** (suppress alerts *and* auto-remediation per host/label/time) | Alertmanager, Keep, Komodor | `policy.rs:60` has none | M |
+| F5 | **Silences + maintenance windows** (suppress alerts *and* auto-remediation per host/label/time) | Alertmanager, Keep, Komodor | `policy.rs:60` has none *(update: done, [#233](https://github.com/olafkfreund/ravn-agents/issues/233), [docs](silences.md))* | M |
 | F6 | **Host taps for common outages**: disk/inode full, TLS cert expiry, NTP skew, DNS/endpoint probe, container runtime down, structured kernel OOM | Netdata, Robusta | 5 taps only, `detection/mod.rs` | L (split per tap, each S) |
 | F7 | **Server-side event search + pagination** (time range, host, source, severity, label, text), plus a bound on `/api/remediations` *(update: `/api/remediations` is bounded, [#193](https://github.com/olafkfreund/ravn-agents/issues/193))* | Komodor, Keep, Netdata | `api.rs:83`, `db.rs:157,774` | M |
 | F8 | **Event retention / pruning** policy *(update: planned, [#211](https://github.com/olafkfreund/ravn-agents/issues/211))* | all | no prune path in `ravn-server` | S |

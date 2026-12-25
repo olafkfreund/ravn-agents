@@ -14,7 +14,7 @@
 //!
 //! **Default-deny:** anything not explicitly matched by an `auto` rule requires
 //! approval. With no policy file set, every match is `approve` — P1 behaviour is
-//! exactly preserved. Three hard guardrails sit on top of the rules:
+//! exactly preserved. Four hard guardrails sit on top of the rules:
 //!
 //! 1. **Kill switch and freeze** (#169): auto-remediation off, or the fleet
 //!    frozen, forces every decision to `approve`, fleet-wide. Both live in the
@@ -29,6 +29,9 @@
 //!    hold across restarts and replicas; a reached limit leaves the decision
 //!    pending for a human. Checked first: a fault whose remediation on this
 //!    host recurred inside its soak window since the last effective one (#234).
+//! 4. **Silences and maintenance windows** (#233): an operator silence that
+//!    matches holds an `auto` for approval, in `remediation::prepare` and again
+//!    inside the auto-approval transaction (`crate::silence`).
 //!
 //! With `RAVN_TEMPLATE_KEYS_DIR` set, the policy file and the templates are
 //! signature-checked at load, so a tampered policy cannot silently widen

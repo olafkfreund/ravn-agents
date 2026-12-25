@@ -121,6 +121,11 @@ impl ControlPlaneClient {
         self.get("/api/system/health").await
     }
 
+    /// `GET /api/silences` — active, scheduled and recently ended silences (#233).
+    pub async fn list_silences(&self) -> Result<Value> {
+        self.get("/api/silences").await
+    }
+
     /// `GET /api/events?limit=N[&name=value…]` — events matching the filters, newest first.
     pub async fn list_events(&self, limit: u32, filters: &[(&str, &str)]) -> Result<Value> {
         let mut path = format!("/api/events?limit={limit}");

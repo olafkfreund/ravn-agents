@@ -1,0 +1,2 @@
+Name                   Type     Severity                            Package              Issued
+FEDORA-2026-61d65ce769 security Moderate openssl-libs-1:4.0.4-1.fc45.x86_64 2026-12-13 01:07:03

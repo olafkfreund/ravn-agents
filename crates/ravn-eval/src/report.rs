@@ -60,18 +60,19 @@ fn sorted(rows: &[Row]) -> Vec<&Row> {
 pub fn render_table(rows: &[Row]) -> String {
     let mut out = String::new();
     out.push_str(
-        "| Model | Overall | Faithful | Actionable | Latency ms | Prompt tok/s | Gen tok/s | Memory MiB | Source |\n",
+        "| Model | Overall | Faithful | Actionable | Cases | Latency ms | Prompt tok/s | Gen tok/s | Memory MiB | Source |\n",
     );
-    out.push_str("|---|--:|--:|--:|--:|--:|--:|--:|:--|\n");
+    out.push_str("|---|--:|--:|--:|--:|--:|--:|--:|--:|:--|\n");
     for r in sorted(rows) {
         let source = if r.recorded { "recorded" } else { "live" };
         let _ = writeln!(
             out,
-            "| {} | {:.2} | {:.2} | {:.2} | {:.0} | {} | {} | {} | {} |",
+            "| {} | {:.2} | {:.2} | {:.2} | {} | {:.0} | {} | {} | {} | {} |",
             r.model,
             r.overall,
             r.faithfulness,
             r.actionability,
+            r.fixtures,
             r.latency_ms,
             fmt_opt(r.prompt_tps, 0),
             fmt_opt(r.gen_tps, 1),
@@ -131,14 +132,17 @@ pub fn render_site_page(rows: &[Row], corpus: &[Fixture]) -> String {
     );
     let _ = writeln!(
         out,
-        "**Corpus:** {} events across failed units, OOM kills, auth anomalies, and \
-         config drift. **Scoring:** deterministic, model-free (no LLM-as-judge).\n",
+        "**Corpus:** {} events across failed units, OOM kills, auth anomalies, \
+         config drift, and host faults. **Scoring:** deterministic, model-free (no LLM-as-judge).\n",
         corpus.len()
     );
 
     out.push_str("## Headline results\n\n");
     out.push_str(&render_table(rows));
     out.push('\n');
+    out.push_str(
+        "Recorded rows cover the cases they were captured on; **Cases** shows how many.\n\n",
+    );
 
     out.push_str("## By category (overall quality)\n\n");
     out.push_str(&render_category_table(rows));

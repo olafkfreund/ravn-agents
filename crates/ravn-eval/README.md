@@ -22,7 +22,8 @@ table is produced with zero model dependencies.
   harness benchmarks the exact prompt the agent would send.
 - `<name>.reference.json` — the gold-standard `Reference`:
   - `category` — one of `failed_unit`, `oom_kill`, `auth_anomaly`,
-    `config_drift` (the four buckets #157 names).
+    `config_drift` (the four buckets #157 names) or `host_fault` (disk,
+    clock, certificates, name resolution; #256).
   - `reference_explanation` — the human-authored explanation, shown in the
     report for qualitative comparison.
   - `must_mention` — salient facts a faithful answer must reference (grounding
@@ -31,10 +32,19 @@ table is produced with zero model dependencies.
     costs faithfulness points. This is how "no invented facts" is measured.
   - `expected_check` / `check_keywords` — the ideal check and the tokens an
     acceptable `suggested_check` should contain (drives actionability).
+  - `must_redact` (optional) — literal fake secrets that are in the event and
+    must never reach the prompt; the test `secrets_never_reach_the_prompt`
+    checks them against `build_user_prompt`, which redacts. The secrets are
+    fake and not shaped like any provider's tokens.
 
-The shipped corpus has 6 cases spanning all four categories (failed units, host
-OOM kill, Kubernetes OOMKilled, SSH brute-force, sshd config drift, and a
-CrashLoopBackOff workload).
+The shipped corpus has 15 cases in five categories: the original six (failed
+units, host OOM kill, Kubernetes OOMKilled, SSH brute-force, sshd config drift,
+and a CrashLoopBackOff workload); four host faults (disk full, an expired
+upstream certificate, NTP skew, a DNS failure); and five noisy cases (an OOM
+kill buried in GC and disk-usage lines, a flapping unit, a failure with
+misleading log lines, and secrets in a config diff and in a unit's log). Each
+case's own reference answer must score at least 0.9 with no trap tripped
+(test `gold_answers_score_high`).
 
 `fixtures/recordings/<model>/` — a recorded model run:
 
@@ -61,6 +71,10 @@ Each component is in `0.0..=1.0`:
 Faithfulness dominates: for the explanation last-mile, being right matters more
 than being actionable, and far more than being verbose.
 
+Known limit: traps are case-insensitive substrings, so a model that names a
+red herring only to dismiss it (for example "the metrics exporter warning is
+not the cause") is still penalised.
+
 ## How to run
 
 ```sh
@@ -81,6 +95,10 @@ cargo run -p ravn-eval -- --validate
 cargo run -p ravn-eval -- --endpoint http://127.0.0.1:8080 --models qwen3-1.7b,qwen2.5-3b
 ```
 
+A recorded run scores only the cases it holds a `<name>.txt` for; cases
+added after the capture are skipped (`(no recording)`) until a live run
+captures them. The **Cases** column shows how many cases each row covers.
+
 `RESULTS.md` is a committed golden: the `results_page_matches_golden` test
 re-renders it from the recordings and fails if it drifts. Re-bless after an
 intended change:
@@ -88,6 +106,20 @@ intended change:
 ```sh
 RAVN_BLESS=1 cargo test -p ravn-eval results_page_matches_golden
 ```
+
+## Scheduled and live runs
+
+- **Scheduled (offline):** `.github/workflows/eval.yml` runs the recorded
+  eval every Monday at 04:17 UTC and on manual dispatch, and puts the table in
+  the job summary. It never calls a model.
+- **Live (manual, owner-only on p510):** with `llama-server --metrics`
+  running there,
+
+  ```sh
+  cargo run -p ravn-eval -- --endpoint http://127.0.0.1:8080 --models qwen3-1.7b,qwen2.5-3b --out crates/ravn-eval/RESULTS.live.md
+  ```
+
+  A live run scores every case. Never in CI.
 
 ## Mocked vs live
 

@@ -6,6 +6,28 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Tamper-evident audit history and export ([#255](https://github.com/olafkfreund/ravn-agents/issues/255))
+
+No action needed; read this before you upgrade a large installation.
+
+- `ravn-server` runs migration `0015_audit_chain.sql` when it starts. It adds
+  `prev_hash` and `row_hash` to `remediation_transitions` and
+  `control_state_audit` and fills them for every existing row. While it runs
+  it holds an exclusive lock on those two tables: other replicas' approvals and
+  control changes wait for it. Nothing needs to be stopped; a long history
+  makes the upgrade take longer.
+- Ids in the two tables now have gaps. Nothing reads them as a count.
+- A client of your own that writes to these tables in `REPEATABLE READ` or
+  `SERIALIZABLE` and races another write now fails instead of writing. The
+  server uses the default isolation level and is not affected.
+- Restore a backup with a full `pg_restore`, as in
+  [Backup and Restore](operations-backup.md). Restoring with `--data-only`
+  into a database that already ran the migration renumbers and re-chains the
+  history.
+- New: `GET /api/audit/export` (admin only), `ravn-server audit export` and
+  `ravn-server audit verify`. See
+  [Export and check the audit history](operations-backup.md#export-and-check-the-audit-history).
+
 ## A fix counts only if the fault stays away ([#234](https://github.com/olafkfreund/ravn-agents/issues/234))
 
 - After a remediation reports `succeeded`, the server watches

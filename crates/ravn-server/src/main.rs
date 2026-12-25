@@ -6,6 +6,7 @@
 
 mod alert;
 mod api;
+mod audit;
 mod auth;
 mod ca;
 mod command;
@@ -35,6 +36,10 @@ async fn main() -> anyhow::Result<()> {
     // Offline template dry-run (#235): before any config, tracing or connection.
     if std::env::args().nth(1).as_deref() == Some("templates") {
         return dryrun::main(std::env::args().skip(2).collect());
+    }
+    // Audit export and offline verification (#255): no server config.
+    if std::env::args().nth(1).as_deref() == Some("audit") {
+        return audit::main(std::env::args().skip(2).collect()).await;
     }
     let config = Config::from_env()?;
     init_tracing(&config);

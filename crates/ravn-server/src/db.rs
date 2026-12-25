@@ -1120,7 +1120,11 @@ pub async fn expire_proposals(
              (proposal_id, proposal_created_at, kind, actor, detail)
          SELECT proposal_id, proposal_created_at, 'expired', 'system',
                 jsonb_build_object('ttl_secs', $2::bigint)
-         FROM gone",
+         FROM gone
+         -- The sort takes every row lock of `gone` before the first insert takes
+         -- the audit chain lock (#255): no deadlock with a decision that holds
+         -- a row and appends.
+         ORDER BY proposal_created_at, proposal_id",
     )
     .bind(sqlx::types::Json(&decision))
     .bind(ttl_secs as f64)
@@ -1619,7 +1623,9 @@ pub async fn mark_recurrence(
                 (proposal_id, proposal_created_at, kind, actor, detail)
          SELECT proposal_id, proposal_created_at, 'recurred', 'system',
                 jsonb_build_object('event_id', $4::uuid, 'occurred_at', $3)
-           FROM hit",
+           FROM hit
+         -- Every row lock before the audit chain lock, as in `expire_proposals`.
+         ORDER BY proposal_created_at, proposal_id",
     )
     .bind(host)
     .bind(fault_signature)
@@ -1780,7 +1786,9 @@ pub async fn expire_unverifiable(pool: &PgPool, keyring_kids: &[String]) -> anyh
              (proposal_id, proposal_created_at, kind, actor, detail)
          SELECT proposal_id, proposal_created_at, 'unverifiable', 'system',
                 jsonb_build_object('command_id', command_id, 'kid', kid)
-         FROM dead",
+         FROM dead
+         -- Every row lock before the audit chain lock, as in `expire_proposals`.
+         ORDER BY proposal_created_at, command_id",
     )
     .bind(keyring_kids)
     .execute(pool)

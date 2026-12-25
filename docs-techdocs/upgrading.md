@@ -30,6 +30,17 @@ Changes that need action when you upgrade. Newest first.
   to start once 0014 is applied: to roll back, keep the migration file or
   delete its row with `DELETE FROM _sqlx_migrations WHERE version = 14;`.
 
+## ravn-mcp over HTTP, and a system-health tool ([#257](https://github.com/olafkfreund/ravn-agents/issues/257))
+
+No action needed; stdio stays the default and HTTP is opt-in.
+
+- `ravn-mcp --listen ADDR --http-tokens-file PATH` serves Streamable HTTP at
+  `/mcp` with per-caller bearer tokens (`read` or `mutate` scope). New env vars:
+  `RAVN_MCP_LISTEN`, `RAVN_MCP_HTTP_TOKENS_FILE`, `RAVN_MCP_ALLOWED_HOSTS`,
+  `RAVN_MCP_ALLOWED_ORIGINS`. See [the MCP server guide](mcp-server.md#setup-http).
+- A seventh read-only tool, `get_system_health`, relays
+  `/api/system/health`. Clients that pin the tool count must allow for it.
+
 ## Alerts from Alertmanager and a generic webhook ([#232](https://github.com/olafkfreund/ravn-agents/issues/232))
 
 No action needed unless you want alerts.

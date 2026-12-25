@@ -1,6 +1,6 @@
 //! The Ravn MCP tool surface.
 //!
-//! Doctrine (#156): **read-only by default**. The six read tools are always
+//! Doctrine (#156): **read-only by default**. The seven read tools are always
 //! available. The two mutating tools (`approve_remediation`, `reject_remediation`)
 //! are only registered when the operator passes `--allow-mutations` *and*
 //! supplies an admin-scoped token — and even then they only *enqueue* a signed,
@@ -55,6 +55,7 @@ pub mod names {
     pub const GET_TOPOLOGY: &str = "get_topology";
     pub const LIST_REMEDIATION_PROPOSALS: &str = "list_remediation_proposals";
     pub const PREVIEW_REMEDIATION: &str = "preview_remediation";
+    pub const GET_SYSTEM_HEALTH: &str = "get_system_health";
     pub const APPROVE_REMEDIATION: &str = "approve_remediation";
     pub const REJECT_REMEDIATION: &str = "reject_remediation";
 }
@@ -261,6 +262,23 @@ pub fn read_only_tools() -> Vec<Tool> {
             wrapped("preview"),
             read_only("Preview remediation steps"),
         ),
+        tool(
+            names::GET_SYSTEM_HEALTH,
+            "Control-plane health counters: whether the auto-remediation kill switch is \
+             active, whether inference is configured, circuit-breaker trips, remediation \
+             outcomes by status, inference timeouts and command-channel errors since \
+             startup. Read-only.",
+            no_args_schema(),
+            relayed(&[
+                "kill_switch_active",
+                "inference_configured",
+                "circuit_breaker_trips_total",
+                "remediation_outcomes",
+                "inference_timeouts_total",
+                "command_channel_errors_total",
+            ]),
+            read_only("Get system health"),
+        ),
     ]
 }
 
@@ -353,6 +371,7 @@ pub async fn dispatch(
         names::GET_TOPOLOGY => get_topology(client, arguments).await,
         names::LIST_REMEDIATION_PROPOSALS => list_remediation_proposals(client, arguments).await,
         names::PREVIEW_REMEDIATION => preview_remediation(client, arguments).await,
+        names::GET_SYSTEM_HEALTH => relay(client.system_health().await),
         names::APPROVE_REMEDIATION | names::REJECT_REMEDIATION => {
             if !allow_mutations {
                 return Ok(error_result(format!(
@@ -682,6 +701,30 @@ mod tests {
 
     const PROPOSAL_ID: &str = "018f0000-0000-7000-8000-000000000000";
 
+    /// A body as `GET /api/system/health` returns it.
+    fn health() -> Value {
+        json!({
+            "kill_switch_active": false,
+            "inference_configured": true,
+            "circuit_breaker_trips_total": 0,
+            "remediation_outcomes": { "succeeded": 2 },
+            "inference_timeouts_total": 0,
+            "command_channel_errors_total": 1
+        })
+    }
+
+    #[tokio::test]
+    async fn get_system_health_requests_the_endpoint() {
+        let (client, seen) = always(health());
+        let result = dispatch(&client, false, names::GET_SYSTEM_HEALTH, &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["GET /api/system/health HTTP/1.1"]);
+        assert_ne!(result.is_error, Some(true));
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["kill_switch_active"], false);
+    }
+
     #[tokio::test]
     async fn structured_results_match_schema() {
         let pending = record(PROPOSAL_ID, json!({ "decision": "pending" }));
@@ -720,6 +763,7 @@ mod tests {
                 json!({ "id": PROPOSAL_ID }),
                 json!({ "rejected": true }),
             ),
+            (names::GET_SYSTEM_HEALTH, json!({}), health()),
         ];
         let catalog = tool_catalog(true);
         for (name, arguments, body) in cases {
@@ -1197,9 +1241,10 @@ mod tests {
         assert!(names.contains(&names::GET_TOPOLOGY));
         assert!(names.contains(&names::LIST_REMEDIATION_PROPOSALS));
         assert!(names.contains(&names::PREVIEW_REMEDIATION));
+        assert!(names.contains(&names::GET_SYSTEM_HEALTH));
         assert!(!names.contains(&names::APPROVE_REMEDIATION));
         assert!(!names.contains(&names::REJECT_REMEDIATION));
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
     }
 
     #[test]
@@ -1208,7 +1253,7 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         assert!(names.contains(&names::APPROVE_REMEDIATION));
         assert!(names.contains(&names::REJECT_REMEDIATION));
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
     }
 
     fn annotations(tool: &Tool) -> &ToolAnnotations {

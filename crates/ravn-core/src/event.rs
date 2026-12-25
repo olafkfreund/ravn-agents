@@ -46,6 +46,8 @@ pub enum Source {
     KubeWorkload,
     /// Kubernetes node-level signal from the DaemonSet agent (#54).
     KubeNode,
+    /// An alert from Alertmanager or the generic webhook (#232).
+    Alert,
     /// Synthetic event emitted by the control plane itself for self-observability
     /// (#149): circuit-breaker trips, kill-switch activations, etc.
     RavnInternal,

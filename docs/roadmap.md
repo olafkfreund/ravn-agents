@@ -18,7 +18,7 @@ milestone maps to one or more [epics](https://github.com/olafkfreund/ravn-agents
 | M5 | Kubernetes plane (controller + node-agent) | ✅ Shipped |
 | M6 | Supervised self-healing (PARR) | ✅ Shipped (hosts and Kubernetes) |
 | M6.5 | Trust-chain hardening (review P0) | ✅ Shipped; follow-ups below |
-| Wave A | Operational hardening (#208, #210–#215) | Planned |
+| Wave A | Operational hardening (#208, #210–#215) | Planned; #214 done |
 | M7 | Alert ingest, routing, incidents, silences | Planned |
 
 ## ✅ M0–M3 — Skeleton, detection, portal, topology
@@ -45,7 +45,7 @@ systemd-sandboxed inference.
 Ravn watches Kubernetes the same way it watches hosts, detection-only: a read-only
 **controller** Deployment over the Events API and a node **DaemonSet** agent, with
 OIDC / TokenReview ingest auth, control-plane **inference for K8s events**, deploy
-manifests + a Helm chart, and a kind/k3d end-to-end test. Cluster signals and host
+manifests + a Helm chart, and a k3d end-to-end test in CI. Cluster signals and host
 signals share one `ravn-core` type system and read alike in the portal.
 
 ## ✅ M6 — Supervised self-healing (PARR), on hosts and Kubernetes
@@ -112,12 +112,13 @@ the model ([#192](https://github.com/olafkfreund/ravn-agents/issues/192)) and bo
 bootstrap token and no mTLS; no NixOS option for the actuator's keyring file
 (set it by hand, see the [key-rotation runbook](key-rotation-runbook.md));
 OpenTelemetry export; recovery reporting for the failed-unit tap ([#205](https://github.com/olafkfreund/ravn-agents/issues/205));
-outbox back-off ([#206](https://github.com/olafkfreund/ravn-agents/issues/206)); `@resources` in `ravn-server.service` ([#207](https://github.com/olafkfreund/ravn-agents/issues/207)).
+outbox back-off ([#206](https://github.com/olafkfreund/ravn-agents/issues/206)).
 See [Upgrading](upgrading.md).
 
 ## Wave A — operational hardening (planned)
 
-From the 2026-12-25 gap research. None of this is implemented yet.
+From the 2026-12-25 gap research. #214 is done (see
+[Backup and Restore](operations-backup.md)); none of the rest is implemented yet.
 
 - [#208](https://github.com/olafkfreund/ravn-agents/issues/208) Expire pending remediation proposals and re-check the fault at approval time
 - [#210](https://github.com/olafkfreund/ravn-agents/issues/210) Replace permissive CORS on ravn-server with a configured allow-list
@@ -131,7 +132,7 @@ From the 2026-12-25 gap research. None of this is implemented yet.
 
 | Proof | Proven by | State |
 |---|---|---|
-| Audit record survives a control-plane restart | CI `server-postgres` | ✅ ([run](https://github.com/olafkfreund/ravn-agents/actions/runs/51632468985)) |
+| Audit record survives a simulated control-plane restart (the remediation store is rebuilt from Postgres) | CI `server-postgres` | ✅ ([run](https://github.com/olafkfreund/ravn-agents/actions/runs/51632468985)) |
 | A CrashLooping pod is healed on k3d | CI `e2e (k3d controller)` | ✅ |
 | Fresh-Ubuntu host quickstart, up to the detected event | CI `quickstart` | ✅ ([run](https://github.com/olafkfreund/ravn-agents/actions/runs/51632468985)) |
 | Heal with outbound networking blocked | VM test `airgapped-e2e` | ✅ |

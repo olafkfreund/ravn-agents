@@ -157,26 +157,27 @@ not from guesses.
 ## What's shipped so far
 
 - **Agent** — host detection taps (journald, failed units, config drift, auth,
-  updates), local CPU-only inference with reactive + periodic-digest modes,
+  NixOS system updates), local CPU-only inference with reactive + periodic-digest modes,
   resource caps, a NATS/WebSocket transport, and an offline buffer.
 - **Control plane** — axum API + OpenAPI, NATS ingestion → Postgres, agent
   registry + category model, Prometheus metrics, and **auth**: agent
-  credentials (mTLS enrollment + ServiceAccount-token ingest) and **portal user
-  OIDC + RBAC**.
+  credentials (bootstrap-token enrollment for a per-agent API token, plus
+  ServiceAccount-token ingest; no mTLS) and **portal user OIDC + RBAC**.
 - **Kubernetes** — a workload **controller**, a node **DaemonSet** agent, OIDC /
   TokenReview ingest auth, control-plane **inference for K8s events**, deploy
-  manifests + a Helm chart + OCI images, and a kind/k3d end-to-end test.
+  manifests + a Helm chart + OCI images, and a k3d end-to-end test in CI.
 - **Supervised self-healing (Linux/NixOS hosts)** — a **PARR** loop
   (Prepare/Act/Reflect/Review): deterministic template matching (the LLM never
   decides), **Ed25519-signed** commands, a **privileged actuator** under privilege
   separation, an at-most-once ledger, a default-deny policy + circuit breaker,
   verify/rollback, and a retrospective knowledge base. *The in-cluster K8s executor
-  has landed ([#146](https://github.com/olafkfreund/ravn-agents/issues/146)) and the
-  audit trail is now durable in Postgres
-  ([#143](https://github.com/olafkfreund/ravn-agents/issues/143)) — both pending final
-  end-to-end verification (k3d / live Postgres) before release.* Signing-key
-  rotation, a copy-paste **template library**, and a failed-unit **grace period**
-  (suppresses brief blips) round it out.
+  ([#146](https://github.com/olafkfreund/ravn-agents/issues/146),
+  [#179](https://github.com/olafkfreund/ravn-agents/issues/179)) heals a
+  CrashLooping pod end to end on k3d in CI, and the audit trail is durable in
+  Postgres ([#143](https://github.com/olafkfreund/ravn-agents/issues/143)): a CI
+  test rebuilds the remediation store from the database, as a restart does, and
+  reads the record back.* Signing-key rotation, a copy-paste **template library**,
+  and a failed-unit **grace period** (suppresses brief blips) round it out.
 - **One-box demo** — a NixOS host, a k3d cluster, and **GPU-accelerated** local
   explanations (AMD ROCm / NVIDIA / CPU), with a live `kill → propose → approve →
   heal` loop — `scripts/demo-up.sh`.
@@ -185,9 +186,10 @@ not from guesses.
 - **Portal** — live event feed, fleet inventory, a grouped topology view (with
   per-kind icons), and the **Remediations** approve/heal page.
 
-Everything above is verified end to end — including a real k3d cluster whose
-crashing pod's `BackOff` events flow through the controller, the control plane, and
-into Postgres, and a host unit that is killed, proposed, approved, and healed live.
+The two loops are verified end to end in CI — a real k3d cluster whose crashing
+pod's `BackOff` events flow through the controller, the control plane, and into
+Postgres, and whose pod is then healed; and a host unit that is failed, proposed,
+approved, and healed in a NixOS VM.
 
 Browse the work, organised by epic with `good first issue` labels, on
 [GitHub](https://github.com/olafkfreund/ravn-agents), and follow the

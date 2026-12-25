@@ -1,7 +1,7 @@
 # Security
 
 Ravn is built to be safe-by-default. This is the current security posture and
-the known gaps (tracked as issues).
+the known gaps.
 
 ## Reporting
 
@@ -77,8 +77,6 @@ sandbox:
   are never renewed or revoked. No issue yet.
 - **Release artifacts** are built on a `v*` tag with no checksums, no SBOM and
   no signatures. No release has been tagged yet. No issue yet.
-- `dist/systemd/ravn-server.service` does not deny `@resources`
-  ([#207](https://github.com/olafkfreund/ravn-agents/issues/207)). The NixOS module does.
 - Pending remediation proposals do not expire, and the fault is not re-checked
   at approval ([#208](https://github.com/olafkfreund/ravn-agents/issues/208)).
 - Event text reaches the inference endpoint unredacted, and the Backstage,

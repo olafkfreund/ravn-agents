@@ -367,7 +367,7 @@ agent needs its bootstrap token configured for that.
 ```bash
 sudo systemctl stop ravnd
 sudo rm /var/lib/ravn-agent/credentials/agent.crt
-sudo systemctl start ravnd       # logs: enrolled; stored mTLS credentials
+sudo systemctl start ravnd       # logs "enrolled; stored mTLS credentials" (there is no mTLS)
 ```
 
 ### The CA key is exposed

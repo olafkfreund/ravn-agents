@@ -186,8 +186,9 @@ async fn main() -> anyhow::Result<()> {
             .context("loading remediation templates")?,
     );
     // Durable remediation store (#143), backed by Postgres.
-    let remediations =
-        std::sync::Arc::new(remediation::RemediationStore::new(pool.clone()));
+    let remediations = std::sync::Arc::new(
+        remediation::RemediationStore::new(pool.clone()).with_proposal_ttl(config.proposal_ttl_secs),
+    );
 
     // Remediation knowledge base (#118): per-env markdown wiki for deterministic
     // recall + gap tracking. Disabled (no-op) when RAVN_KB_DIR is unset.
@@ -287,6 +288,9 @@ async fn main() -> anyhow::Result<()> {
     state::supervise("ingest", tasks.ingest, move || ingest::run(state.clone()));
     let state = app_state.clone();
     state::supervise("heartbeats", tasks.heartbeats, move || ingest::run_heartbeats(state.clone()));
+    // Housekeeping, not readiness: an approval refuses a stale proposal by itself (#208).
+    let store = app_state.remediations.clone();
+    state::supervise("proposal_expiry", Default::default(), move || expire_stale_proposals(store.clone()));
 
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
@@ -311,6 +315,19 @@ async fn refresh_control(state: AppState) {
         match db::load_control_state(&state.pool).await {
             Ok(control) => state.apply_control(control.snapshot()),
             Err(error) => tracing::warn!(%error, "refreshing the remediation controls failed"),
+        }
+    }
+}
+
+/// Expire pending proposals past their limit, at start and then every minute.
+async fn expire_stale_proposals(store: std::sync::Arc<remediation::RemediationStore>) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+    loop {
+        tick.tick().await;
+        match store.expire_stale().await {
+            Ok(0) => {}
+            Ok(expired) => tracing::info!(expired, "pending remediation proposals expired"),
+            Err(error) => tracing::warn!(%error, "expiring remediation proposals failed"),
         }
     }
 }

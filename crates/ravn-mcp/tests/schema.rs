@@ -163,12 +163,28 @@ fn remediation_records_round_trip_through_core_types() {
                 "at": "2026-06-13T00:01:00Z"
             },
             "updated_at": "2026-06-13T00:01:00Z"
+        },
+        {
+            "proposal": {
+                "id": "018f0000-0000-7000-8000-000000000020",
+                "event_id": "018f0000-0000-7000-8000-000000000021",
+                "agent_id": "018f0000-0000-7000-8000-000000000022",
+                "host": "node-2",
+                "template_id": "failed-unit-restart",
+                "template_version": 3,
+                "risk_tier": "safe",
+                "rationale": "nobody decided",
+                "created_at": "2026-06-13T00:00:00Z"
+            },
+            "decision": { "decision": "expired", "at": "2026-06-13T01:00:00Z" },
+            "updated_at": "2026-06-13T01:00:00Z"
         }
     ]);
 
     let records: Vec<ravn_core::RemediationRecord> = serde_json::from_value(payload)
         .expect("API remediation payload must parse into core types");
-    assert_eq!(records.len(), 2);
+    assert_eq!(records.len(), 3);
+    assert!(matches!(records[2].decision, ravn_core::Decision::Expired { .. }));
     let pending = records
         .iter()
         .filter(|r| matches!(r.decision, ravn_core::Decision::Pending))

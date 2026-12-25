@@ -50,7 +50,7 @@ the action path):
 
 | Tool | What it does |
 | --- | --- |
-| `approve_remediation` | Approve a **pending** proposal by `id` with `confirm` (`{"action": "...", "host": "..."}`) matching the pending proposal: the control plane signs and enqueues the command, attributed to the supplied admin token. |
+| `approve_remediation` | Approve a **pending** proposal by `id` with `confirm` (`{"action": "...", "host": "..."}`) matching the pending proposal: the control plane signs and enqueues the command, attributed to the supplied admin token. A proposal older than the control plane's limit (`RAVN_PROPOSAL_TTL_SECS`) is refused as expired. |
 | `reject_remediation` | Reject a pending proposal by `id`. Records the rejection in the audit trail; no command is issued. |
 
 Each tool carries honest MCP annotations (`readOnlyHint`, `destructiveHint`,

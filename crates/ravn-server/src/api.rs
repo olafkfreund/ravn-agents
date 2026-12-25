@@ -552,8 +552,15 @@ async fn approve_remediation(
         Err(error) => return ApiError(error).into_response(),
     };
     let Some(template) = state.templates.get(&proposal.template_id) else {
-        return (StatusCode::CONFLICT, "template for this proposal is no longer loaded").into_response();
+        return template_refusal(&state, id, "template for this proposal is no longer loaded".into()).await;
     };
+    if template.version != proposal.template_version {
+        let refusal = format!(
+            "template {} changed since this was proposed (version {} then, {} now); reject it and wait for a new proposal",
+            template.id, proposal.template_version, template.version
+        );
+        return template_refusal(&state, id, refusal).await;
+    }
     let approval =
         ravn_core::ApprovalRef::Human { user: principal.actor(), approved_at: chrono::Utc::now() };
     let envelope = match crate::remediation::build_command(
@@ -591,10 +598,24 @@ async fn reject_remediation(
     }
 }
 
+/// Refuse for the template's sake, unless the proposal expired or was
+/// decided: that is said first (#208).
+async fn template_refusal(state: &AppState, id: Uuid, refusal: String) -> Response {
+    match state.remediations.closed(id).await {
+        Ok(Some(closed)) => decision_error(closed),
+        Ok(None) => (StatusCode::CONFLICT, refusal).into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
 fn decision_error(refused: Decided) -> Response {
     match refused {
         Decided::NotFound => (StatusCode::NOT_FOUND, "no remediation with that id"),
         Decided::Frozen => (StatusCode::LOCKED, "the fleet is frozen"),
+        Decided::Expired => (
+            StatusCode::CONFLICT,
+            "this proposal expired before it was decided; nothing was run. A new one is proposed when the fault fires again",
+        ),
         // `Done` is not a refusal; callers answer it themselves.
         Decided::NotPending | Decided::Done => {
             (StatusCode::CONFLICT, "this remediation was already decided")
@@ -2297,6 +2318,97 @@ mod tests {
             ])
         );
         assert_eq!(reject(&state, Uuid::now_v7()).await, StatusCode::NOT_FOUND);
+    }
+
+    // ── Proposal expiry and approval-time checks (#208) ─────────────────────
+
+    /// A proposal like `p` from another agent, proposed `age` ago.
+    fn aged(p: &ravn_core::RemediationProposal, age: chrono::Duration) -> ravn_core::RemediationProposal {
+        ravn_core::RemediationProposal {
+            id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            agent_id: ravn_core::AgentId(Uuid::now_v7()),
+            created_at: chrono::Utc::now() - age,
+            ..p.clone()
+        }
+    }
+
+    /// Status and body of an approval attempt.
+    async fn approval(state: &AppState, id: Uuid) -> (StatusCode, String) {
+        let response = approve_remediation(State(state.clone()), Path(id), Extension(alice())).await;
+        let status = response.status();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn stale_proposal_expires_instead_of_running() {
+        let (state, fresh) = pending_remediation().await;
+        let stale = aged(&fresh, chrono::Duration::hours(2));
+        assert!(state.remediations.insert(stale.clone(), String::new()).await.is_some());
+
+        let (status, body) = approval(&state, stale.id).await;
+        assert_eq!(status, StatusCode::CONFLICT, "a proposal older than the TTL was approved");
+        assert!(body.contains("expired"), "{body}");
+        assert!(pull(&state, stale.agent_id.0).await.is_empty(), "no command for an expired proposal");
+        let stored: (String, String) = sqlx::query_as(
+            "SELECT decision_state, decision_json ->> 'decision' FROM remediation_records WHERE proposal_id = $1",
+        )
+        .bind(stale.id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, ("expired".to_string(), "expired".to_string()));
+        let expired = pairs(&[("proposed", "system"), ("expired", "system")]);
+        assert_eq!(history(&state, stale.id).await, expired);
+        // Deciding it again says why and records nothing.
+        assert!(approval(&state, stale.id).await.1.contains("expired"));
+        assert_eq!(reject(&state, stale.id).await, StatusCode::CONFLICT);
+        assert_eq!(history(&state, stale.id).await, expired);
+        // Expiry is said first when the template changed as well.
+        let both = ravn_core::RemediationProposal {
+            template_version: 0,
+            ..aged(&fresh, chrono::Duration::hours(2))
+        };
+        assert!(state.remediations.insert(both.clone(), String::new()).await.is_some());
+        assert!(approval(&state, both.id).await.1.contains("expired"));
+        assert_eq!(history(&state, both.id).await, expired);
+        // The fault is free again, and a young proposal is approved as before.
+        let next = ravn_core::RemediationProposal {
+            id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            created_at: chrono::Utc::now(),
+            ..stale.clone()
+        };
+        assert!(state.remediations.insert(next, String::new()).await.is_some());
+        assert_eq!(approve(&state, fresh.id).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn changed_template_is_refused() {
+        let (state, fresh) = pending_remediation().await;
+        let old = ravn_core::RemediationProposal {
+            template_version: 0,
+            ..aged(&fresh, chrono::Duration::zero())
+        };
+        assert!(state.remediations.insert(old.clone(), String::new()).await.is_some());
+        let (status, body) = approval(&state, old.id).await;
+        assert_eq!(status, StatusCode::CONFLICT, "approved with a template other than the proposed one");
+        assert!(body.contains("changed since this was proposed (version 0 then, 1 now)"), "{body}");
+        assert!(pull(&state, old.agent_id.0).await.is_empty());
+        assert_eq!(history(&state, old.id).await, pairs(&[("proposed", "system")]));
+        let stored: String =
+            sqlx::query_scalar("SELECT decision_state FROM remediation_records WHERE proposal_id = $1")
+                .bind(old.id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, "pending");
+        // Once it is decided, that is the answer, not the template.
+        assert_eq!(reject(&state, old.id).await, StatusCode::OK);
+        assert!(approval(&state, old.id).await.1.contains("already decided"));
     }
 
     async fn report(state: &AppState, agent: Uuid, command: Uuid, status: &str) -> StatusCode {

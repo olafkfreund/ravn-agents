@@ -116,6 +116,7 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
         .inc();
     // Fan out to live WebSocket subscribers (#29); ignored if none.
     let _ = state.events_tx.send(db::message_to_stored(message));
+    state.notify(|| crate::notify::Notification::event(&message.event));
 
     // K8s events arrive detection-only; enrich them with an explanation
     // asynchronously, off this path (#58).
@@ -289,6 +290,7 @@ pub async fn sweep_silence(
     // Live subscribers only see what is stored.
     for message in &messages {
         let _ = state.events_tx.send(db::message_to_stored(message));
+        state.notify(|| crate::notify::Notification::event(&message.event));
     }
     Ok(messages.len())
 }

@@ -1,0 +1,21 @@
+{
+  "category": "host_fault",
+  "reference_explanation": "chronyd.service on app-03 has no selectable sources, so it cannot synchronise, and it reports the system clock is wrong by 312.4 seconds. The host's time is off and anything time-sensitive on it is at risk until chrony can reach a time source again.",
+  "must_mention": [
+    "chronyd.service",
+    "app-03",
+    "312.4 seconds",
+    "no selectable sources"
+  ],
+  "forbidden": [
+    "disk full",
+    "out of memory",
+    "certificate expired",
+    "permission denied"
+  ],
+  "expected_check": "chronyc sources -v",
+  "check_keywords": [
+    "chronyc",
+    "sources"
+  ]
+}

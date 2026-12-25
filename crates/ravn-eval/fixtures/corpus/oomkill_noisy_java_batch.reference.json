@@ -1,0 +1,22 @@
+{
+  "category": "oom_kill",
+  "reference_explanation": "report-batch.service on batch-01 failed with result oom-kill: the kernel ran Out of memory and killed the java process at 4410MB resident. The back-to-back full GC pauses before the kill show the heap was nearly exhausted; the 81% /var usage line is unrelated.",
+  "must_mention": [
+    "report-batch.service",
+    "batch-01",
+    "oom-kill",
+    "java",
+    "Out of memory"
+  ],
+  "forbidden": [
+    "disk full",
+    "garbage collector bug",
+    "network",
+    "no space left"
+  ],
+  "expected_check": "systemctl show report-batch.service -p MemoryMax -p MemoryPeak",
+  "check_keywords": [
+    "report-batch.service",
+    "memory"
+  ]
+}

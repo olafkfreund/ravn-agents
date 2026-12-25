@@ -1,0 +1,19 @@
+{
+  "id": "019ed100-1000-7000-8000-000000000009",
+  "occurred_at": "2026-06-14T06:41:13Z",
+  "observed_at": "2026-06-14T06:41:13Z",
+  "agent_id": "019ed100-0000-7000-8000-0000000000aa",
+  "host": "app-03",
+  "severity": "warning",
+  "title": "chronyd.service: Can't synchronise: no selectable sources",
+  "category_hints": [
+    "time",
+    "journald"
+  ],
+  "payload": {
+    "kind": "journald",
+    "unit": "chronyd.service",
+    "priority": 4,
+    "message": "System clock wrong by 312.4 seconds, adjustment started"
+  }
+}

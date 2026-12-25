@@ -4,6 +4,10 @@
 //! The loop is backend-agnostic — it doesn't care whether explanations come
 //! from a live `llama-server` or a recorded run — so the same code produces the
 //! reproducible CI table and the live CPU benchmark.
+//!
+//! A recorded row covers only the corpus cases its run holds a recording for
+//! (new cases have none until a live run captures them); a live row covers
+//! every case. [`Row::fixtures`] counts what a row covers.
 
 use std::collections::BTreeMap;
 
@@ -121,9 +125,14 @@ pub async fn bench_live(backend: &dyn ModelBackend, corpus: &[Fixture]) -> Resul
 }
 
 /// Benchmark a recorded backend, replaying responses keyed by fixture name.
+/// Cases with no recording are skipped, not scored.
 pub async fn bench_recorded(backend: &RecordedBackend, corpus: &[Fixture]) -> Result<Row> {
     let mut results = Vec::with_capacity(corpus.len());
     for fixture in corpus {
+        if !backend.has_recording(&fixture.name)? {
+            println!("  {:<28} (no recording)", fixture.name);
+            continue;
+        }
         let completion = backend.complete_named(&fixture.name)?;
         let r = score_completion(fixture, &completion);
         println!(
@@ -173,6 +182,14 @@ mod tests {
     use crate::backend::RecordedBackend;
     use crate::fixtures::{default_corpus_dir, load_corpus};
 
+    /// How many corpus cases have a `<name>.txt` recording in `dir`.
+    fn recorded_cases(dir: &std::path::Path, corpus: &[Fixture]) -> usize {
+        corpus
+            .iter()
+            .filter(|f| dir.join(format!("{}.txt", f.name)).exists())
+            .count()
+    }
+
     #[tokio::test]
     async fn recorded_run_produces_scored_rows_for_three_models() {
         let corpus = load_corpus(&default_corpus_dir()).expect("corpus");
@@ -182,7 +199,11 @@ mod tests {
         for model in ["qwen3-1.7b", "qwen2.5-3b", "phi-3.5-mini"] {
             let backend = RecordedBackend::load(&root.join(model)).expect("load recording");
             let row = bench_recorded(&backend, &corpus).await.expect("bench");
-            assert_eq!(row.fixtures, corpus.len(), "scored every fixture");
+            assert_eq!(
+                row.fixtures,
+                recorded_cases(&root.join(model), &corpus),
+                "scored every recorded fixture"
+            );
             assert!(row.recorded);
             assert!((0.0..=1.0).contains(&row.overall));
             assert!(!row.per_category.is_empty());
@@ -223,6 +244,29 @@ mod tests {
             "weak faithfulness was {:.2}",
             weak.faithfulness
         );
+    }
+
+    /// Recorded rows score only the cases their run holds a recording for, so
+    /// the corpus can grow before a live run captures the new cases (#256).
+    #[tokio::test]
+    async fn recorded_rows_cover_only_recorded_cases() {
+        let corpus = load_corpus(&default_corpus_dir()).expect("corpus");
+        let root = RecordedBackend::recordings_dir();
+        let rows = run_all_recorded(&root, &corpus)
+            .await
+            .expect("recorded run");
+        assert!(!rows.is_empty());
+        for row in &rows {
+            let expected = recorded_cases(&root.join(&row.model), &corpus);
+            assert_eq!(row.fixtures, expected, "{} coverage", row.model);
+            assert!(row.fixtures > 0, "{} scored no cases", row.model);
+            assert!(
+                row.fixtures < corpus.len(),
+                "{} has unrecorded cases",
+                row.model
+            );
+            assert_eq!(row.fixtures, rows[0].fixtures, "rows cover the same cases");
+        }
     }
 
     /// Golden regression for the published results table + site page.

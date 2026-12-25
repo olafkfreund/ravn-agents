@@ -137,7 +137,8 @@ From the 2026-12-25 gap research. #210, #211, #212 and #213 are done (see
 | A CrashLooping pod is healed on k3d | CI `e2e (k3d controller)` | ✅ |
 | Fresh-Ubuntu host quickstart, up to the detected event | CI `quickstart` | ✅ ([run](https://github.com/olafkfreund/ravn-agents/actions/runs/51632468985)) |
 | Heal with outbound networking blocked | VM test `airgapped-e2e` | ✅ |
-| Live `ravn-eval` against a real `llama-server` | manual, see `crates/ravn-eval/README.md` | open |
+| Live `ravn-eval` against a real `llama-server` | manual, owner-only on p510, see `crates/ravn-eval/README.md` | open |
+| Scheduled offline `ravn-eval` (recorded runs, job summary) | CI `eval` workflow, weekly | added; first run pending |
 | Portal build and visual check | CI `portal`; visual check manual | build ✅ ([run](https://github.com/olafkfreund/ravn-agents/actions/runs/51632468985)); visual check open |
 
 ## M7 — Alert ingest, routing, incidents, silences
@@ -155,7 +156,7 @@ approvals (review items F1–F8). Beyond this: more detection taps, more remedia
 
 The model-eval harness (`ravn-eval`) is a separate track and now produces a
 reproducible **scored comparison table** across several small models from a
-committed **fixture corpus** (failed units, OOMKills, auth anomalies, drift) with
+committed **fixture corpus** (failed units, OOMKills, auth anomalies, drift, host faults) with
 reference explanations, scoring faithfulness + actionability + latency/RAM — runnable
 in the Nix sandbox with no model via recorded backends
 ([#157](https://github.com/olafkfreund/ravn-agents/issues/157)). Remaining: publishing

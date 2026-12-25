@@ -32,22 +32,29 @@ env:
 jobs:
   build-static:
     name: Build (${{ matrix.target }})
-    runs-on: ubuntu-latest
+    # Each target builds natively, so the C code (bundled SQLite, vendored
+    # OpenSSL) is compiled by musl-gcc against musl headers. Cross-compiling
+    # aarch64 with gcc-aarch64-linux-gnu used glibc headers and failed to link
+    # (__memcpy_chk, open64 undefined).
+    runs-on: ${{ matrix.runner }}
+    env:
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
 
     strategy:
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
             arch_label: x86_64
+            runner: ubuntu-latest
           - target: aarch64-unknown-linux-musl
             arch_label: aarch64
+            runner: ubuntu-24.04-arm
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # Install Rust with the exact stable toolchain, add the musl target and
-      # (for aarch64 cross-compilation) the linker that ships with
-      # gcc-aarch64-linux-gnu.
+      # Install Rust with the exact stable toolchain and add the musl target.
       - name: Install Rust stable + musl target
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -68,26 +75,11 @@ jobs:
           restore-keys: |
             cargo-musl-${{ matrix.target }}-
 
-      # aarch64 cross-compilation needs a C cross-linker; x86_64 needs the
-      # musl libc headers.  Both are satisfied by one of these two packages.
-      - name: Install system cross-build deps
+      # musl-gcc and the musl headers, on either architecture.
+      - name: Install musl tools
         run: |
           sudo apt-get update -qq
-          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
-            sudo apt-get install -y gcc-aarch64-linux-gnu musl-tools
-          else
-            sudo apt-get install -y musl-tools
-          fi
-
-      # Tell Cargo which linker to use for the aarch64 cross target.
-      - name: Configure Cargo cross-linker (aarch64 only)
-        if: matrix.target == 'aarch64-unknown-linux-musl'
-        run: |
-          mkdir -p ~/.cargo
-          cat >> ~/.cargo/config.toml <<'EOF'
-          [target.aarch64-unknown-linux-musl]
-          linker = "aarch64-linux-gnu-gcc"
-          EOF
+          sudo apt-get install -y musl-tools
 
       # Build only the three host-agent binaries; skip the Kubernetes and
       # eval crates (they have heavy extra deps and are not part of this MVP).

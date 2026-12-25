@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use chrono::Utc;
-use ravn_core::{Event, Explanation, Payload};
+use ravn_core::{redact, Event, Explanation, Payload};
 use serde::Deserialize;
 
 /// System prompt: constrains the model to a short explanation + one check,
@@ -122,7 +122,7 @@ fn build_user_prompt(event: &Event) -> String {
         // K8s sources, but degrade gracefully.
         _ => event.title.clone(),
     };
-    format!("{head}\n{detail}")
+    redact(&format!("{head}\n{detail}"))
 }
 
 /// Parse the model's reply into (explanation, suggested_check), tolerating a
@@ -216,6 +216,47 @@ mod tests {
             category_hints: vec![],
             payload,
         }
+    }
+
+    /// Fixture secrets (#213): none may reach the inference endpoint.
+    const SECRETS: [&str; 2] = ["Fixture-K8s-213", "Fixture-Tok-213"];
+
+    fn secret_event() -> Event {
+        event(
+            Payload::KubeWorkload(KubeWorkloadPayload {
+                namespace: "shop".into(),
+                object_kind: "Pod".into(),
+                name: "api-0".into(),
+                reason: "CrashLoopBackOff".into(),
+                message: Some(
+                    "FATAL: dial postgres://shop:Fixture-K8s-213@pg.shop.svc:5432/shop: API_TOKEN=Fixture-Tok-213 rejected"
+                        .into(),
+                ),
+                ..Default::default()
+            }),
+            "CrashLoopBackOff: Pod shop/api-0",
+        )
+    }
+
+    #[tokio::test]
+    async fn request_body_carries_no_fixture_secret() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |body: String| {
+                let _ = tx.send(body);
+                async { r#"{"choices":[{"message":{"content":"{\"explanation\":\"x\"}"}}]}"# }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = InferenceClient::new(endpoint, "m".into(), Some("k".into()), Duration::from_secs(5));
+        client.explain(&secret_event()).await.unwrap();
+        let body = rx.recv().await.unwrap();
+        let leaked: Vec<&str> = SECRETS.into_iter().filter(|s| body.contains(s)).collect();
+        assert!(leaked.is_empty() && body.contains("[REDACTED]"), "left the control plane: {leaked:?}");
     }
 
     #[test]

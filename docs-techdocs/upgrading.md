@@ -6,6 +6,24 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Readiness probe status and checks ([#191](https://github.com/olafkfreund/ravn-agents/issues/191))
+
+`GET /ready` now returns HTTP `503` (previously `200` with `ready: false`)
+when any check fails. The five checks reported in `checks` are:
+
+- `database` (`SELECT 1` within 2 s)
+- `nats` (connected)
+- `ingest` (NATS ingest subscriber running)
+- `heartbeats` (NATS heartbeat subscriber running)
+- `control_refresh` (control-plane refresh loop running)
+
+Because `nats` is required, a NATS outage makes every replica unready. Use
+`/health` for liveness and restarts, and `/ready` only to route traffic.
+
+Expect a short `503` right after start, until both NATS subscriptions are in
+place. The `database` check uses the server's connection pool, so a pool with
+every connection busy for more than 2 s also reports `database: false`.
+
 ## Fixed `ravnd` user and failed-unit tap retry ([#201](https://github.com/olafkfreund/ravn-agents/issues/201))
 
 Hosts that run `ravnd` from `dist/systemd/ravnd.service` need the static

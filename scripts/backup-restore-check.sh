@@ -84,6 +84,8 @@ VALUES (1, false, false, 3, 'backup-restore-check');
 INSERT INTO control_state_audit (actor, old, new)
 SELECT 'backup-restore-check', jsonb_build_object('version', n), jsonb_build_object('version', n + 1)
   FROM generate_series(0, 2) n;
+INSERT INTO open_alerts (fingerprint, event_id, occurred_at)
+SELECT 'fp-' || id, id, occurred_at FROM events LIMIT 3;
 SQL
   # A later migration that adds a table or an append-only table must extend this script.
   guarded=$(sql "$src" -c "SELECT string_agg(DISTINCT c.relname, ' ' ORDER BY c.relname)

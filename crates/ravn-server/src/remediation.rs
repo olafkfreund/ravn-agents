@@ -204,6 +204,8 @@ fn payload_kind_str(p: &Payload) -> &'static str {
         // completeness.
         Payload::CircuitBreakerTrip(_) => "circuit_breaker_trip",
         Payload::AgentSilence(_) => "agent_silence",
+        Payload::HostCheck(_) => "host_check",
+        Payload::OomKill(_) => "oom_kill",
     }
 }
 

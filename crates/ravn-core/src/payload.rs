@@ -33,6 +33,10 @@ pub enum Payload {
     /// A registered agent stopped reporting, or reported again (#212). Raised
     /// by the control plane, never sent by an agent.
     AgentSilence(AgentSilencePayload),
+    /// A host health check changed state (#249): disk, inodes, cert, clock or probe.
+    HostCheck(HostCheckPayload),
+    /// The kernel OOM killer killed a process (#249).
+    OomKill(OomKillPayload),
 }
 
 impl Payload {
@@ -48,6 +52,8 @@ impl Payload {
             Payload::KubeNode(_) => Source::KubeNode,
             Payload::CircuitBreakerTrip(_) => Source::RavnInternal,
             Payload::AgentSilence(_) => Source::RavnInternal,
+            Payload::HostCheck(_) => Source::HostCheck,
+            Payload::OomKill(_) => Source::OomKill,
         }
     }
 }
@@ -193,6 +199,38 @@ pub struct AgentSilencePayload {
     pub last_seen: chrono::DateTime<chrono::Utc>,
     /// The window (seconds) without a report that counts as silent.
     pub window_secs: u64,
+}
+
+/// A host health check changed state (#249): disk, inodes, cert, clock or probe.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct HostCheckPayload {
+    /// `disk`, `inodes`, `cert`, `clock` or `probe`.
+    pub check: String,
+    /// What was checked: a mount point, a cert file or `host:port`, `ntp`, a probe `host:port`.
+    pub target: String,
+    /// `false`: the check went bad (or changed how bad). `true`: it is healthy again.
+    pub recovered: bool,
+    /// Human-readable measurement, e.g. `93.1% used (threshold 90%)`.
+    pub detail: String,
+    /// The measured number when there is one: percent used, days left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+/// The kernel OOM killer killed a process (#249). From the journal's kernel transport.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct OomKillPayload {
+    /// The killed process's name, as the kernel prints it (truncated to 15 bytes).
+    pub process: String,
+    /// The killed process's pid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// The kernel line.
+    pub message: String,
+    #[serde(flatten)]
+    pub extra: Extra,
 }
 
 /// Deterministic severity for a Kubernetes event/condition reason (#54).

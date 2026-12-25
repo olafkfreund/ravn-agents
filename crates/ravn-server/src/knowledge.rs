@@ -77,6 +77,12 @@ pub fn fault_signature(event: &Event) -> String {
             event.host.clone(),
             if p.recovered { "recovered" } else { "silent" }.into(),
         ),
+        // Host checks (#249): keyed by check + target + direction.
+        Payload::HostCheck(p) => (
+            format!("{}:{}", p.check, p.target),
+            if p.recovered { "recovered" } else { "raised" }.into(),
+        ),
+        Payload::OomKill(p) => (p.process.clone(), "oom_kill".into()),
     };
     format!("{source}:{key}:{state}")
 }

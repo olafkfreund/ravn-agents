@@ -247,6 +247,19 @@ pub fn build_user_prompt(event: &Event) -> String {
             let what = if p.recovered { "back" } else { "silent" };
             s.push_str(&format!("Ravn agent {what}, last seen {}\n", p.last_seen));
         }
+        Payload::HostCheck(p) => {
+            s.push_str(&format!(
+                "Host check {} on {}: {}\n",
+                p.check, p.target, p.detail
+            ));
+        }
+        Payload::OomKill(p) => {
+            let pid = p.pid.map(|n| n.to_string()).unwrap_or_else(|| "?".into());
+            s.push_str(&format!(
+                "Kernel OOM killer killed {} (pid {pid})\nMessage: {}\n",
+                p.process, p.message
+            ));
+        }
     }
     redact(&s)
 }

@@ -125,6 +125,11 @@ pub fn salient_tokens(event: &Event) -> Vec<String> {
         }
         // Control-plane event (#212): no tokens to ground an explanation in.
         Payload::AgentSilence(_) => {}
+        Payload::HostCheck(p) => {
+            tokens.push(p.check.clone());
+            tokens.push(p.target.clone());
+        }
+        Payload::OomKill(p) => tokens.push(p.process.clone()),
     }
     tokens.retain(|t| !t.trim().is_empty());
     tokens

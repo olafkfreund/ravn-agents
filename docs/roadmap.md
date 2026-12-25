@@ -16,8 +16,9 @@ milestone maps to one or more [epics](https://github.com/olafkfreund/ravn-agents
 | M3 | Topology view + categories | ✅ Shipped |
 | M4 | Packaging (NixOS, OCI) + auth hardening | ✅ Shipped |
 | M5 | Kubernetes plane (controller + node-agent) | ✅ Shipped |
-| M6 | Supervised self-healing (PARR) | ✅ Shipped (P1–P4, hosts); ◑ K8s executor landed, k3d verification pending |
-| M6.5 | Trust-chain hardening (review P0) | 🚧 Next |
+| M6 | Supervised self-healing (PARR) | ✅ Shipped (hosts and Kubernetes) |
+| M6.5 | Trust-chain hardening (review P0) | ✅ Shipped; follow-ups below |
+| Wave A | Operational hardening (#208, #210–#215) | Planned |
 | M7 | Alert ingest, routing, incidents, silences | Planned |
 
 ## ✅ M0–M3 — Skeleton, detection, portal, topology
@@ -34,7 +35,9 @@ per-*kind* icon, so a cluster and a host read differently at a glance).
 
 Deployable and safe by default: a Nix flake with `services.ravn.agent` and
 `services.ravn.controlPlane` modules, OCI images + docker-compose, hardened
-enrollment (bootstrap tokens → per-agent mTLS), portal user **OIDC + RBAC**, and
+enrollment (a bootstrap token → a per-agent API token; a client certificate is
+issued too, but nothing uses it yet, so there is no mTLS), portal user
+**OIDC + RBAC**, and
 systemd-sandboxed inference.
 
 ## ✅ M5 — Kubernetes plane
@@ -45,11 +48,11 @@ OIDC / TokenReview ingest auth, control-plane **inference for K8s events**, depl
 manifests + a Helm chart, and a kind/k3d end-to-end test. Cluster signals and host
 signals share one `ravn-core` type system and read alike in the portal.
 
-## ◑ M6 — Supervised self-healing (PARR), on hosts
+## ✅ M6 — Supervised self-healing (PARR), on hosts and Kubernetes
 
 The big one. Detection closes the loop — under human control by default. Shipped
-for **Linux/NixOS hosts**; the Kubernetes execution surface has now landed on the
-M6 hardening branch and is pending k3d end-to-end verification (see P5 below).
+for **Linux/NixOS hosts** and, through the in-cluster executor, for **Kubernetes**
+(see P5 below).
 The loop runs through five phases; here is the honest per-phase status.
 
 - ✅ **P1 — Prepare / Act / Reflect / Review (PARR), manual-approval-only.** A
@@ -65,12 +68,13 @@ The loop runs through five phases; here is the honest per-phase status.
 - ✅ **P4 — Knowledge base.** Retrospectives accumulate into per-environment
   markdown with deterministic recall, so the fleet gets better at explaining
   itself over time.
-- ◑ **P5 — Breadth & K8s execution.** The **in-cluster Kubernetes executor**
+- ✅ **P5 — Breadth & K8s execution.** The **in-cluster Kubernetes executor**
   ([#146](https://github.com/olafkfreund/ravn-agents/issues/146),
   [#179](https://github.com/olafkfreund/ravn-agents/issues/179)) enrolls and
   pulls signed `CommandEnvelope`s over HTTP, re-verifies the Ed25519 signature
   in-cluster, and runs the typed `delete_pod` / `restart_deployment` /
-  `pod_state` capabilities under least-privilege RBAC, with the same
+  `pod_state` capabilities under verb-limited RBAC (cluster-wide with the Helm
+  chart; see `SECURITY.md`), with the same
   precondition/verify/rollback loop as the host actuator. The full **k3d
   end-to-end** heal (detect → propose → approve → execute → verify) runs in CI.
   Approval via alert sinks (Slack/ntfy actionable buttons) remains future work.
@@ -85,25 +89,43 @@ The host loop runs on one machine via the [demo](https://github.com/olafkfreund/
 a NixOS host, a k3d cluster (detection-only), **GPU-accelerated** local explanations
 (AMD ROCm / NVIDIA / CPU), and a live `kill → propose → approve → heal` loop on the host.
 
-## 🚧 M6.5 — Trust-chain hardening
+## ✅ M6.5 — Trust-chain hardening
 
 The [December 2026 feature-gap review](feature-gap-review.md) found holes in the
-claims Ravn makes about itself. These come before new features: auth-required by
+claims Ravn made about itself. These came before new features: auth-required by
 default, agent-scoped command queues, approve + durable command in one
 transaction, redacted settings secrets, recipient-checked at-most-once execution
 in the actuator, keyring rotation across the privilege boundary, a truly
 append-only audit with the real approver, a runtime kill switch, and wiring the
-Kubernetes executor's transport. Items S1–S10 and R1–R3 in the review.
+Kubernetes executor's transport. Items S1–S10 and R1–R3 in the review, which now
+carries a status column.
 
-Progress ([#169](https://github.com/olafkfreund/ravn-agents/issues/169)), in
-review: the API refuses a public bind without auth, settings secrets are
-redacted, only `safe` templates auto-execute (PR #172); agents get their own
-API token at enrollment and the command routes accept only the matching agent
-(PR B); approval and its command are stored in one transaction and survive a
-restart, the remediation history is append-only and names the real actor, and the
-kill switch and fleet freeze are changed at runtime (PR C). Still open: the
-actuator checks, keyring rotation and the Kubernetes executor's transport. See
-[Upgrading](upgrading.md).
+Done: auth required off loopback, redacted settings secrets, `safe`-only
+auto-execution, per-agent API tokens and agent-scoped command routes, approval
+and its command in one transaction, append-only history with the real actor,
+runtime kill switch and freeze ([#169](https://github.com/olafkfreund/ravn-agents/issues/169)); signed keyring rotation ([#177](https://github.com/olafkfreund/ravn-agents/issues/177));
+ingest bound to the sender ([#178](https://github.com/olafkfreund/ravn-agents/issues/178)); the Kubernetes executor's transport and
+the k3d heal ([#179](https://github.com/olafkfreund/ravn-agents/issues/179)); agent-bound envelopes and an actuator replay ledger
+([#180](https://github.com/olafkfreund/ravn-agents/issues/180)); enrollment that survives a lost response ([#181](https://github.com/olafkfreund/ravn-agents/issues/181)); honest event
+delivery ([#190](https://github.com/olafkfreund/ravn-agents/issues/190), [#202](https://github.com/olafkfreund/ravn-agents/issues/202)), readiness ([#191](https://github.com/olafkfreund/ravn-agents/issues/191)), alerts that do not wait for
+the model ([#192](https://github.com/olafkfreund/ravn-agents/issues/192)) and bounded growth ([#193](https://github.com/olafkfreund/ravn-agents/issues/193)). Still open: one shared
+bootstrap token and no mTLS; no NixOS option for the actuator's keyring file
+(set it by hand, see the [key-rotation runbook](key-rotation-runbook.md));
+OpenTelemetry export; recovery reporting for the failed-unit tap ([#205](https://github.com/olafkfreund/ravn-agents/issues/205));
+outbox back-off ([#206](https://github.com/olafkfreund/ravn-agents/issues/206)); `@resources` in `ravn-server.service` ([#207](https://github.com/olafkfreund/ravn-agents/issues/207)).
+See [Upgrading](upgrading.md).
+
+## Wave A — operational hardening (planned)
+
+From the 2026-12-25 gap research. None of this is implemented yet.
+
+- [#208](https://github.com/olafkfreund/ravn-agents/issues/208) Expire pending remediation proposals and re-check the fault at approval time
+- [#210](https://github.com/olafkfreund/ravn-agents/issues/210) Replace permissive CORS on ravn-server with a configured allow-list
+- [#211](https://github.com/olafkfreund/ravn-agents/issues/211) Event retention: prune old events by partition, configurable days
+- [#212](https://github.com/olafkfreund/ravn-agents/issues/212) Raise an 'agent went silent' event when heartbeats stop
+- [#213](https://github.com/olafkfreund/ravn-agents/issues/213) Redact secrets from event text before inference; wire or remove unused Settings cards
+- [#214](https://github.com/olafkfreund/ravn-agents/issues/214) Documented, tested backup and restore for Postgres and signing keys
+- [#215](https://github.com/olafkfreund/ravn-agents/issues/215) Refresh OIDC JWKS at runtime
 
 ## Epic #158 proofs
 

@@ -39,13 +39,21 @@ sandbox:
 
 ### Least privilege & network
 
-- The Kubernetes controller (planned, #53) uses a **read-only** ClusterRole.
-- Control-plane and inference bind **loopback** by default; expose via a TLS
-  reverse proxy.
+- The Kubernetes controller and node-agent use a **read-only** ClusterRole
+  (`get`, `list`, `watch`). The optional executor may `get`, `list` and `delete`
+  pods and `get` and `patch` deployments. The Helm chart
+  (`executor.enabled=true`) grants this **cluster-wide** through a ClusterRole,
+  `kube-system` included; the raw manifests in `k8s/rbac/executor-rbac.yaml`
+  grant it per namespace through Roles.
+- With the NixOS modules the control plane and inference bind **loopback** by
+  default. The `ravn-server` binary on its own defaults `RAVN_BIND` to
+  `0.0.0.0:8080` and refuses to start on a non-loopback address unless an admin
+  or viewer token or OIDC is configured (or `RAVN_INSECURE_NO_AUTH=1`). It
+  serves plain HTTP: put a TLS reverse proxy in front.
 - Inference is off the detection hot path: a slow or compromised model degrades
   wording, never the alerting.
 
-## Known gaps (tracked)
+## Known gaps
 
 - **Publisher identity limits (#178):** host agents publish over HTTP(S) with
   per-agent tokens (recommend a TLS proxy, as plain `http://` exposes tokens on
@@ -55,7 +63,29 @@ sandbox:
   admin listed for it with `id:<uuid>`, and all node-agent pods share
   one rate-limit bucket); holders of the NATS password—or local processes on a
   NixOS control plane with default loopback NATS—can still publish as anyone.
-- The dev portal uses a permissive CORS layer; tighten before production.
+- The API uses a permissive CORS layer; a configured allow-list is planned
+  ([#210](https://github.com/olafkfreund/ravn-agents/issues/210)).
+- **No mTLS.** Enrollment issues each agent a client certificate, but nothing
+  presents or verifies it. Over HTTP, agents authenticate with their per-agent
+  bearer token; over NATS, the agent's default transport, there is no per-agent
+  credential (see #178 above). Not implemented; no issue yet.
+- **Policy and template files are not signed.** Only command envelopes are.
+  Whoever can write the control plane's policy file or templates directory
+  decides what may run; protect them with file permissions. Not implemented; no
+  issue yet.
+- **One shared bootstrap token** enrols every agent, and issued certificates
+  are never renewed or revoked. No issue yet.
+- **Release artifacts** are built on a `v*` tag with no checksums, no SBOM and
+  no signatures. No release has been tagged yet. No issue yet.
+- `dist/systemd/ravn-server.service` does not deny `@resources`
+  ([#207](https://github.com/olafkfreund/ravn-agents/issues/207)). The NixOS module does.
+- Pending remediation proposals do not expire, and the fault is not re-checked
+  at approval ([#208](https://github.com/olafkfreund/ravn-agents/issues/208)).
+- Event text reaches the inference endpoint unredacted, and the Backstage,
+  Confluence and Notion settings store credentials nothing uses
+  ([#213](https://github.com/olafkfreund/ravn-agents/issues/213)).
+- The OIDC JWKS is loaded once at startup; a rotated key needs a restart
+  ([#215](https://github.com/olafkfreund/ravn-agents/issues/215)).
 
 ## CI
 

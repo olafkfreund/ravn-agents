@@ -49,6 +49,24 @@ pub struct Config {
     pub nix_profile: PathBuf,
     /// How often (seconds) the update tap polls the profile.
     pub update_poll_secs: u64,
+    /// Whether the disk/inode usage tap (#249) is enabled.
+    pub disk_enable: bool,
+    /// Paths whose filesystems the disk tap watches; missing ones are skipped.
+    pub disk_paths: Vec<PathBuf>,
+    /// Usage percent (bytes and inodes) at which the disk tap raises, 1..=100.
+    pub disk_threshold_percent: u8,
+    /// PEM certificate files the cert tap (#249) watches.
+    pub cert_files: Vec<PathBuf>,
+    /// `host:port` HTTPS endpoints whose leaf certificate the cert tap watches.
+    pub cert_endpoints: Vec<String>,
+    /// Days before `notAfter` at which the cert tap warns, at least 1.
+    pub cert_warn_days: u32,
+    /// Whether the clock-sync tap (#249) is enabled.
+    pub clock_enable: bool,
+    /// `host:port` targets the probe tap (#249) resolves and connects to.
+    pub probe_targets: Vec<String>,
+    /// Whether kernel OOM kills become `oom_kill` events (#249); needs journald.
+    pub oom_enable: bool,
     /// Whether to call local inference to explain events (#16).
     pub inference_enable: bool,
     /// OpenAI-compatible inference endpoint (llama-server).
@@ -133,6 +151,45 @@ struct FileDetection {
     failed_units: FileFailedUnits,
     #[serde(default)]
     updates: FileUpdates,
+    #[serde(default)]
+    disk: FileDisk,
+    #[serde(default)]
+    certs: FileCerts,
+    #[serde(default)]
+    clock: FileEnable,
+    #[serde(default)]
+    probes: FileProbes,
+    #[serde(default)]
+    oom: FileEnable,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FileProbes {
+    #[serde(default)]
+    targets: Vec<String>,
+}
+
+/// A `[detection.<tap>]` table with only `enable`.
+#[derive(Debug, Default, Deserialize)]
+struct FileEnable {
+    enable: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FileCerts {
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    endpoints: Vec<String>,
+    warn_days: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FileDisk {
+    enable: Option<bool>,
+    /// `None` takes the default list; an explicit `[]` turns the tap idle.
+    paths: Option<Vec<String>>,
+    threshold_percent: Option<u8>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -264,6 +321,37 @@ impl Config {
             .unwrap_or(30)
             .max(1);
 
+        let disk_enable = file.detection.disk.enable.unwrap_or(true);
+        let disk_paths = file
+            .detection
+            .disk
+            .paths
+            .unwrap_or_else(|| ["/", "/boot", "/nix", "/var"].map(String::from).to_vec())
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let disk_threshold_percent = file
+            .detection
+            .disk
+            .threshold_percent
+            .unwrap_or(90)
+            // At 5 or below the recovery line (threshold - 5) is never crossed.
+            .clamp(6, 100);
+
+        let cert_files = file
+            .detection
+            .certs
+            .files
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let cert_endpoints = file.detection.certs.endpoints;
+        let cert_warn_days = file.detection.certs.warn_days.unwrap_or(14).max(1);
+
+        let clock_enable = file.detection.clock.enable.unwrap_or(true);
+        let probe_targets = file.detection.probes.targets;
+        let oom_enable = file.detection.oom.enable.unwrap_or(true);
+
         let inference_enable = env_bool("RAVN_INFERENCE")
             .or(file.inference.enable)
             .unwrap_or(false);
@@ -318,6 +406,15 @@ impl Config {
             updates_enable,
             nix_profile,
             update_poll_secs,
+            disk_enable,
+            disk_paths,
+            disk_threshold_percent,
+            cert_files,
+            cert_endpoints,
+            cert_warn_days,
+            clock_enable,
+            probe_targets,
+            oom_enable,
             inference_enable,
             inference_endpoint,
             inference_model,
@@ -459,5 +556,37 @@ mod tests {
         let cfg: FileConfig = toml::from_str(toml).unwrap();
         assert_eq!(cfg.server.url.as_deref(), Some("nats://example:4222"));
         assert_eq!(cfg.log.level.as_deref(), Some("debug"));
+    }
+
+    #[test]
+    fn file_config_reads_host_taps() {
+        let toml = r#"
+            [detection.disk]
+            enable = false
+            paths = []
+            threshold_percent = 80
+            [detection.certs]
+            files = ["/var/lib/acme/a/cert.pem"]
+            endpoints = ["example.org:443"]
+            warn_days = 7
+            [detection.clock]
+            enable = false
+            [detection.probes]
+            targets = ["1.1.1.1:53"]
+            [detection.oom]
+            enable = false
+        "#;
+        let cfg: FileConfig = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.detection.disk.enable, Some(false));
+        assert_eq!(cfg.detection.disk.paths, Some(vec![]));
+        assert_eq!(cfg.detection.disk.threshold_percent, Some(80));
+        assert_eq!(cfg.detection.certs.files, ["/var/lib/acme/a/cert.pem"]);
+        assert_eq!(cfg.detection.certs.endpoints, ["example.org:443"]);
+        assert_eq!(cfg.detection.certs.warn_days, Some(7));
+        assert_eq!(cfg.detection.clock.enable, Some(false));
+        assert_eq!(cfg.detection.probes.targets, ["1.1.1.1:53"]);
+        assert_eq!(cfg.detection.oom.enable, Some(false));
+        let empty: FileConfig = toml::from_str("").unwrap();
+        assert_eq!(empty.detection.disk.paths, None);
     }
 }

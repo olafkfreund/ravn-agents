@@ -30,6 +30,12 @@ degrades the *wording*, never the *alerting* — a safe failure mode.
     on Fedora/RHEL, `dnf updateinfo list --security` from the cache and core
     packages installed since boot. The apt and dnf checks are read-only and
     run hourly.
+  - disk and inode usage per filesystem (`statfs`, threshold with 5-point
+    hysteresis) as `host_check` events (#249)
+  - TLS certificate expiry of PEM files and HTTPS endpoints (`host_check`)
+  - clock sync from timedated's `NTPSynchronized` over D-Bus (`host_check`)
+  - DNS/TCP reachability probes of `host:port` targets (`host_check`)
+  - kernel OOM kills from the journal's kernel transport (`oom_kill`)
 - **Normalization:** every signal becomes a typed `Event` (defined in `ravn-core`),
   with severity, source, host and timestamp.
 - **Local inference:** an OpenAI-compatible endpoint (llama.cpp's `llama-server`
@@ -156,6 +162,8 @@ Detection closes the loop, under human control by default. The cycle is
   caps on concurrent auto-remediation) gate what may run; an optional policy can
   auto-approve low-risk actions, and a kill switch stops auto-approval at
   runtime; a fleet freeze also blocks approvals and command delivery.
+  Operator [silences and maintenance windows](silences.md) quiet the
+  notifications of what they match and hold its auto-approvals for a human.
   Retrospectives feed a per-environment **knowledge
   base** (markdown with deterministic recall).
 

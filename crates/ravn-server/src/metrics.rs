@@ -21,7 +21,7 @@
 //! - `ravn_inference_latency_seconds` — histogram of successful inference calls
 //! - `ravn_inference_timeouts_total` — inference calls that exceeded the deadline
 //! - `ravn_command_channel_errors_total` — failures enqueuing / delivering commands
-//! - `ravn_notifications_total{outcome}` — outbound notifications: sent / failed / dropped (#231)
+//! - `ravn_notifications_total{outcome}` — outbound notifications: sent / failed / dropped (#231), or silenced by an operator silence (#233)
 
 use prometheus::{
     Encoder, Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
@@ -65,7 +65,8 @@ pub struct Metrics {
     pub inference_timeouts: IntCounter,
     /// Failures on the command channel (build / enqueue / delivery errors).
     pub command_channel_errors: IntCounter,
-    /// Outbound notifications by outcome: `sent`, `failed`, `dropped` (#231).
+    /// Outbound notifications by outcome: `sent`, `failed`, `dropped` (#231),
+    /// `silenced` (#233).
     pub notifications: IntCounterVec,
 }
 

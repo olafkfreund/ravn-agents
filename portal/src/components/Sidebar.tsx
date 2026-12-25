@@ -13,6 +13,7 @@ const NAV: NavItem[] = [
   { to: "/topology", label: "Topology", glyph: "⬡" },
   { to: "/remediations", label: "Remediations", glyph: "⟳" },
   { to: "/settings", label: "Settings", glyph: "⚙" },
+  { to: "/silences", label: "Silences", glyph: "⊘" },
 ];
 
 export function Sidebar({ open, onClose }: { open: boolean; onClose: () => void }) {

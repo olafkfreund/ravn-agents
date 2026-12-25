@@ -21,25 +21,21 @@
 //!    mirrored here as a [`ControlSnapshot`].
 //! 2. **Only `safe` auto-executes** — an `auto` rule for `guarded` or
 //!    `dangerous` is downgraded to `approve` and warned about at load (#169).
-//! 3. **Circuit breaker / rate limit**: a per-`(host, template)` cap on
-//!    auto-executions within a sliding window. Once exceeded, further `auto`
-//!    decisions for that pair are downgraded to `approve` (escalated to a human)
-//!    until the window drains — this kills restart storms and flapping.
+//! 3. **Blast-radius limits** (#229): a per-`(host, template)` circuit breaker
+//!    on auto-executions within a sliding window, a fleet cap on hosts under
+//!    remediation and a cap per label group. They are checked in Postgres when
+//!    the command is queued (`db::insert_auto_approved_remediation`), so they
+//!    hold across restarts and replicas; a reached limit leaves the decision
+//!    pending for a human.
 //!
 //! Policy-file *signing* (so a tampered policy cannot silently widen
 //! auto-execution) is a follow-up; this PR covers evaluation, the auto path, the
 //! circuit breaker, and the kill switch.
-//!
-//! **#149:** `evaluate` now returns [`EvaluateResult`] which also carries the
-//! `breaker_tripped` flag so the call site can increment the metric and emit a
-//! self-observability Ravn event without the engine needing its own I/O.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use ravn_core::RiskTier;
 use serde::Deserialize;
 
@@ -136,21 +132,6 @@ impl Policy {
     }
 }
 
-/// The result of [`PolicyEngine::evaluate`].
-///
-/// The decision is final. `breaker_tripped` is `true` when the circuit
-/// breaker was the reason an `auto` rule was downgraded to `approve`; the
-/// call site should increment the metric and emit a self-observability event.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EvaluateResult {
-    pub decision: PolicyDecision,
-    /// Set when the circuit breaker fired on this call.
-    pub breaker_tripped: bool,
-    /// Set when the breaker could not track this key (table full or host too
-    /// long), so `auto` was downgraded to `approve` without a trip (#193).
-    pub breaker_full: bool,
-}
-
 /// The runtime controls as last read from the database (#169).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlSnapshot {
@@ -160,19 +141,85 @@ pub struct ControlSnapshot {
     pub version: i64,
 }
 
+/// The blast-radius limits on auto-execution, checked in Postgres when the
+/// command is queued (#229). The derived default is zero everywhere, which
+/// holds every auto decision: fail closed.
+#[derive(Debug, Clone, Default)]
+pub struct BlastLimits {
+    /// Most policy auto-approvals per `(host, template)` within `window`.
+    pub max_auto: u32,
+    pub window: Duration,
+    /// Most other hosts with an outstanding command.
+    pub max_hosts: u32,
+    /// Most other members of the label group under remediation, in percent of
+    /// its reporting members (at least one); `100` turns the cap off.
+    pub max_percent: u32,
+    /// The agent label key that forms groups; `None` = the whole fleet.
+    pub group_label: Option<String>,
+}
+
+/// What Postgres counted for one auto-approval (#229).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlastCounts {
+    /// Policy auto-approvals for this `(host, template)` within the window.
+    pub host_hits: i64,
+    /// Other agents with an outstanding command.
+    pub fleet_busy: i64,
+    /// Reporting (non-silent) agents in the target's label group.
+    pub group_size: i64,
+    /// Other members of that group with an outstanding command.
+    pub group_busy: i64,
+}
+
+/// Why an auto decision was held for a human (#229).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    Breaker,
+    FleetCap,
+    GroupCap,
+}
+
+impl Hold {
+    /// The trip event's title prefix.
+    pub fn label(self) -> &'static str {
+        match self {
+            Hold::Breaker => "Circuit breaker tripped",
+            Hold::FleetCap => "Fleet blast-radius cap reached",
+            Hold::GroupCap => "Group blast-radius cap reached",
+        }
+    }
+}
+
+impl BlastLimits {
+    /// The first limit `c` reaches: breaker, then fleet cap, then group cap.
+    pub fn hold(&self, c: BlastCounts) -> Option<Hold> {
+        if c.host_hits >= i64::from(self.max_auto) {
+            return Some(Hold::Breaker);
+        }
+        if c.fleet_busy >= i64::from(self.max_hosts) {
+            return Some(Hold::FleetCap);
+        }
+        let group_cap = (c.group_size * i64::from(self.max_percent) / 100).max(1);
+        if self.max_percent < 100 && c.group_busy >= group_cap {
+            return Some(Hold::GroupCap);
+        }
+        None
+    }
+}
+
 /// The full policy engine: the declarative [`Policy`], the runtime controls,
-/// and the per-`(host, template)` circuit breaker. Shared via `Arc` in
+/// and the blast-radius limits the database checks. Shared via `Arc` in
 /// `AppState`; [`Self::evaluate`] is the single decision entry point.
 pub struct PolicyEngine {
     policy: Policy,
     control: Mutex<ControlSnapshot>,
-    breaker: CircuitBreaker,
+    limits: BlastLimits,
 }
 
 impl PolicyEngine {
-    /// Build the engine from a policy and the auto/circuit-breaker settings.
+    /// Build the engine from a policy, the auto setting and the limits.
     /// `auto_enabled` holds until the stored control state is applied.
-    pub fn new(policy: Policy, auto_enabled: bool, max_auto: u32, window: Duration) -> Self {
+    pub fn new(policy: Policy, auto_enabled: bool, limits: BlastLimits) -> Self {
         let control = ControlSnapshot {
             auto_remediation: auto_enabled,
             freeze: false,
@@ -181,8 +228,13 @@ impl PolicyEngine {
         Self {
             policy,
             control: Mutex::new(control),
-            breaker: CircuitBreaker::new(max_auto, window),
+            limits,
         }
+    }
+
+    /// The blast-radius limits the database checks on every auto-approval.
+    pub fn limits(&self) -> &BlastLimits {
+        &self.limits
     }
 
     /// The controls currently in force.
@@ -199,30 +251,16 @@ impl PolicyEngine {
         }
     }
 
-    /// Decide what to do with a matched remediation, applying every guardrail:
-    /// kill switch → safe-only auto → policy rule → circuit breaker.
-    ///
-    /// The returned [`EvaluateResult`] is final. `breaker_tripped` is `true`
-    /// when the circuit breaker downgraded `auto` → `approve` on this call so
-    /// the caller can emit a self-observability metric and Ravn event (#149).
-    pub fn evaluate(
-        &self,
-        host: &str,
-        tier: RiskTier,
-        template_id: &str,
-        now: DateTime<Utc>,
-    ) -> EvaluateResult {
+    /// Decide what to do with a matched remediation, applying the in-process
+    /// guardrails: kill switch → safe-only auto → policy rule. The blast-radius
+    /// limits are checked in Postgres when an `auto` command is queued (#229).
+    pub fn evaluate(&self, host: &str, tier: RiskTier, template_id: &str) -> PolicyDecision {
         // Kill switch and freeze force everything to manual approval.
         let control = self.control();
         if !control.auto_remediation || control.freeze {
-            let decision = match self.policy.decide(host, tier) {
+            return match self.policy.decide(host, tier) {
                 PolicyDecision::Forbid => PolicyDecision::Forbid,
                 _ => PolicyDecision::Approve,
-            };
-            return EvaluateResult {
-                decision,
-                breaker_tripped: false,
-                breaker_full: false,
             };
         }
 
@@ -240,102 +278,7 @@ impl PolicyEngine {
             decision = PolicyDecision::Approve;
         }
 
-        // Circuit breaker: too many recent auto-executions for this
-        // (host, template) → escalate to a human instead.
-        let mut breaker_tripped = false;
-        let mut breaker_full = false;
-        if decision == PolicyDecision::Auto {
-            match self.breaker.admit(host, template_id, now) {
-                Admission::Ok => {}
-                Admission::Tripped => {
-                    tracing::warn!(
-                        host,
-                        template = template_id,
-                        "circuit breaker tripped; auto downgraded to approve"
-                    );
-                    decision = PolicyDecision::Approve;
-                    breaker_tripped = true;
-                }
-                // The call site logs and counts this one.
-                Admission::Full => {
-                    decision = PolicyDecision::Approve;
-                    breaker_full = true;
-                }
-            }
-        }
-
-        EvaluateResult {
-            decision,
-            breaker_tripped,
-            breaker_full,
-        }
-    }
-}
-
-/// `(host, template_id)` → recent auto-execution timestamps within the window.
-type HitLog = HashMap<(String, String), Vec<DateTime<Utc>>>;
-
-/// Most `(host, template)` pairs the breaker tracks at once (#193).
-const MAX_BREAKER_KEYS: usize = 10_000;
-/// Longest host the breaker stores: the DNS name limit.
-const MAX_BREAKER_HOST_LEN: usize = 253;
-
-/// The breaker's answer to one auto-execution request.
-enum Admission {
-    /// Allowed, and recorded.
-    Ok,
-    /// The key is at its cap.
-    Tripped,
-    /// The key cannot be tracked, so it cannot be limited.
-    Full,
-}
-
-/// A per-`(host, template)` sliding-window rate limiter. It permits at most
-/// `max_auto` auto-executions within `window`; beyond that it trips, downgrading
-/// further auto decisions to approval until older executions age out.
-struct CircuitBreaker {
-    max_auto: u32,
-    window: Duration,
-    hits: Mutex<HitLog>,
-}
-
-impl CircuitBreaker {
-    fn new(max_auto: u32, window: Duration) -> Self {
-        Self {
-            max_auto,
-            window,
-            hits: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// Check the cap for `(host, template)` and record the execution at `now`
-    /// if it fits, under one lock. A live key is never evicted to make room.
-    fn admit(&self, host: &str, template_id: &str, now: DateTime<Utc>) -> Admission {
-        if host.len() > MAX_BREAKER_HOST_LEN {
-            return Admission::Full;
-        }
-        if self.max_auto == 0 {
-            return Admission::Tripped;
-        }
-        let cutoff = now
-            - chrono::Duration::from_std(self.window).unwrap_or_else(|_| chrono::Duration::zero());
-        let key = (host.to_string(), template_id.to_string());
-        let mut hits = self.hits.lock().expect("circuit breaker poisoned");
-        if !hits.contains_key(&key) && hits.len() >= MAX_BREAKER_KEYS {
-            // shortcut: this scan is O(keys) per new key while the table is
-            // full (a host-name flood); index by age if that shows in profiles.
-            hits.retain(|_, times| times.iter().any(|t| *t > cutoff));
-            if hits.len() >= MAX_BREAKER_KEYS {
-                return Admission::Full;
-            }
-        }
-        let entry = hits.entry(key).or_default();
-        entry.retain(|t| *t > cutoff);
-        if entry.len() as u32 >= self.max_auto {
-            return Admission::Tripped;
-        }
-        entry.push(now);
-        Admission::Ok
+        decision
     }
 }
 
@@ -375,18 +318,50 @@ mod tests {
 
     fn engine(toml_src: &str, auto_enabled: bool, max_auto: u32) -> PolicyEngine {
         let policy: Policy = toml::from_str(toml_src).expect("parse policy");
-        PolicyEngine::new(policy, auto_enabled, max_auto, Duration::from_secs(60))
+        PolicyEngine::new(
+            policy,
+            auto_enabled,
+            BlastLimits {
+                max_auto,
+                window: Duration::from_secs(60),
+                ..Default::default()
+            },
+        )
     }
 
-    /// Shorthand: extract just the decision from the result.
-    fn decide(
-        eng: &PolicyEngine,
-        host: &str,
-        tier: RiskTier,
-        tmpl: &str,
-        now: DateTime<Utc>,
-    ) -> PolicyDecision {
-        eng.evaluate(host, tier, tmpl, now).decision
+    /// Shorthand for [`PolicyEngine::evaluate`].
+    fn decide(eng: &PolicyEngine, host: &str, tier: RiskTier, tmpl: &str) -> PolicyDecision {
+        eng.evaluate(host, tier, tmpl)
+    }
+
+    #[test]
+    fn blast_limits_hold_in_order() {
+        let limits = BlastLimits {
+            max_auto: 2,
+            max_hosts: 3,
+            max_percent: 25,
+            ..Default::default()
+        };
+        let c = |host_hits, fleet_busy, group_size, group_busy| BlastCounts {
+            host_hits,
+            fleet_busy,
+            group_size,
+            group_busy,
+        };
+        assert_eq!(limits.hold(c(0, 0, 0, 0)), None);
+        assert_eq!(limits.hold(c(2, 0, 0, 0)), Some(Hold::Breaker));
+        assert_eq!(limits.hold(c(2, 9, 0, 0)), Some(Hold::Breaker));
+        assert_eq!(limits.hold(c(0, 3, 0, 0)), Some(Hold::FleetCap));
+        assert_eq!(limits.hold(c(0, 0, 8, 1)), None);
+        assert_eq!(limits.hold(c(0, 0, 8, 2)), Some(Hold::GroupCap));
+        assert_eq!(limits.hold(c(0, 0, 1, 0)), None);
+        // At least one: a group of one is capped at one other busy member.
+        assert_eq!(limits.hold(c(0, 0, 1, 1)), Some(Hold::GroupCap));
+        let off = BlastLimits {
+            max_percent: 100,
+            ..limits
+        };
+        assert_eq!(off.hold(c(0, 0, 1, 5)), None);
     }
 
     #[test]
@@ -396,26 +371,41 @@ mod tests {
             "/../../policy/example.toml"
         ));
         let policy = Policy::load_file(path).expect("load example policy");
-        let eng = PolicyEngine::new(policy, true, 5, Duration::from_secs(60));
-        let now = Utc::now();
+        let eng = PolicyEngine::new(
+            policy,
+            true,
+            BlastLimits {
+                max_auto: 5,
+                window: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
         // web-* safe → auto; db-* dangerous → forbid; guarded → approve.
         assert_eq!(
-            decide(&eng, "web-1", RiskTier::Safe, "t", now),
+            decide(&eng, "web-1", RiskTier::Safe, "t"),
             PolicyDecision::Auto
         );
         assert_eq!(
-            decide(&eng, "db-1", RiskTier::Dangerous, "t", now),
+            decide(&eng, "db-1", RiskTier::Dangerous, "t"),
             PolicyDecision::Forbid
         );
         assert_eq!(
-            decide(&eng, "any-host", RiskTier::Guarded, "t", now),
+            decide(&eng, "any-host", RiskTier::Guarded, "t"),
             PolicyDecision::Approve
         );
         // A missing file is the default-deny policy: everything approves.
         let missing = Policy::load_file(std::path::Path::new("/no/such/policy.toml")).unwrap();
-        let eng = PolicyEngine::new(missing, true, 5, Duration::from_secs(60));
+        let eng = PolicyEngine::new(
+            missing,
+            true,
+            BlastLimits {
+                max_auto: 5,
+                window: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
         assert_eq!(
-            decide(&eng, "web-1", RiskTier::Safe, "t", now),
+            decide(&eng, "web-1", RiskTier::Safe, "t"),
             PolicyDecision::Approve
         );
     }
@@ -436,7 +426,7 @@ mod tests {
     fn default_deny_with_no_rules_is_approve() {
         let eng = engine("", true, 5);
         assert_eq!(
-            decide(&eng, "host-1", RiskTier::Safe, "t", Utc::now()),
+            decide(&eng, "host-1", RiskTier::Safe, "t"),
             PolicyDecision::Approve
         );
     }
@@ -451,7 +441,7 @@ mod tests {
             5,
         );
         assert_eq!(
-            decide(&eng, "host-1", RiskTier::Safe, "t", Utc::now()),
+            decide(&eng, "host-1", RiskTier::Safe, "t"),
             PolicyDecision::Auto
         );
     }
@@ -466,7 +456,7 @@ mod tests {
             5,
         );
         assert_eq!(
-            decide(&eng, "host-1", RiskTier::Guarded, "t", Utc::now()),
+            decide(&eng, "host-1", RiskTier::Guarded, "t"),
             PolicyDecision::Forbid
         );
     }
@@ -481,14 +471,13 @@ mod tests {
             true,
             5,
         );
-        let now = Utc::now();
         assert_eq!(
-            decide(&eng, "web-1", RiskTier::Safe, "t", now),
+            decide(&eng, "web-1", RiskTier::Safe, "t"),
             PolicyDecision::Auto
         );
         // Different host falls through to default-deny (approve).
         assert_eq!(
-            decide(&eng, "db-1", RiskTier::Safe, "t", now),
+            decide(&eng, "db-1", RiskTier::Safe, "t"),
             PolicyDecision::Approve
         );
     }
@@ -506,13 +495,12 @@ mod tests {
             true,
             5,
         );
-        let now = Utc::now();
         assert_eq!(
-            decide(&eng, "web-1", RiskTier::Safe, "t", now),
+            decide(&eng, "web-1", RiskTier::Safe, "t"),
             PolicyDecision::Forbid
         );
         assert_eq!(
-            decide(&eng, "web-2", RiskTier::Safe, "t", now),
+            decide(&eng, "web-2", RiskTier::Safe, "t"),
             PolicyDecision::Auto
         );
     }
@@ -528,7 +516,7 @@ mod tests {
         );
         // Even an explicit `auto` rule is downgraded for the dangerous tier.
         assert_eq!(
-            decide(&eng, "host-1", RiskTier::Dangerous, "t", Utc::now()),
+            decide(&eng, "host-1", RiskTier::Dangerous, "t"),
             PolicyDecision::Approve
         );
     }
@@ -545,14 +533,13 @@ mod tests {
             true,
             5,
         );
-        let now = Utc::now();
         // Only `safe` may auto-execute (#169 O6); guarded waits for a human.
         assert_eq!(
-            decide(&eng, "host-1", RiskTier::Guarded, "t", now),
+            decide(&eng, "host-1", RiskTier::Guarded, "t"),
             PolicyDecision::Approve
         );
         assert_eq!(
-            decide(&eng, "host-1", RiskTier::Safe, "t", now),
+            decide(&eng, "host-1", RiskTier::Safe, "t"),
             PolicyDecision::Auto
         );
     }
@@ -569,15 +556,14 @@ mod tests {
             false, // kill switch: auto disabled
             5,
         );
-        let now = Utc::now();
         // `auto` is forced to `approve` …
         assert_eq!(
-            decide(&eng, "host-1", RiskTier::Safe, "t", now),
+            decide(&eng, "host-1", RiskTier::Safe, "t"),
             PolicyDecision::Approve
         );
         // … but `forbid` still forbids (kill switch never widens execution).
         assert_eq!(
-            decide(&eng, "host-1", RiskTier::Guarded, "t", now),
+            decide(&eng, "host-1", RiskTier::Guarded, "t"),
             PolicyDecision::Forbid
         );
     }
@@ -596,7 +582,7 @@ mod tests {
             freeze,
             version,
         };
-        let safe = || decide(&eng, "host-1", RiskTier::Safe, "t", Utc::now());
+        let safe = || decide(&eng, "host-1", RiskTier::Safe, "t");
 
         eng.apply_if_newer(snap(true, false, 2));
         assert_eq!(safe(), PolicyDecision::Auto);
@@ -606,117 +592,5 @@ mod tests {
         eng.apply_if_newer(snap(true, false, 2));
         eng.apply_if_newer(snap(true, false, 3));
         assert_eq!(eng.control(), snap(true, true, 3));
-    }
-
-    #[test]
-    fn circuit_breaker_downgrades_after_cap() {
-        let eng = engine(
-            r#"[[rule]]
-               tier = "safe"
-               decision = "auto""#,
-            true,
-            2, // cap of 2 auto-executions in the window
-        );
-        let now = Utc::now();
-        // First two auto-executions pass.
-        assert_eq!(
-            decide(&eng, "host-1", RiskTier::Safe, "t", now),
-            PolicyDecision::Auto
-        );
-        assert_eq!(
-            decide(&eng, "host-1", RiskTier::Safe, "t", now),
-            PolicyDecision::Auto
-        );
-        // The third trips the breaker and escalates to a human.
-        let result = eng.evaluate("host-1", RiskTier::Safe, "t", now);
-        assert_eq!(result.decision, PolicyDecision::Approve);
-        assert!(
-            result.breaker_tripped,
-            "breaker_tripped must be set on the third call"
-        );
-        // A different (host, template) pair has its own independent budget.
-        assert_eq!(
-            decide(&eng, "host-2", RiskTier::Safe, "t", now),
-            PolicyDecision::Auto
-        );
-        assert_eq!(
-            decide(&eng, "host-1", RiskTier::Safe, "other", now),
-            PolicyDecision::Auto
-        );
-    }
-
-    #[test]
-    fn circuit_breaker_recovers_after_window() {
-        let policy: Policy = toml::from_str(
-            r#"[[rule]]
-               tier = "safe"
-               decision = "auto""#,
-        )
-        .unwrap();
-        // A tiny 10ms window so aged-out hits clear quickly.
-        let eng = PolicyEngine::new(policy, true, 1, Duration::from_millis(10));
-        let t0 = Utc::now();
-        assert_eq!(
-            decide(&eng, "host-1", RiskTier::Safe, "t", t0),
-            PolicyDecision::Auto
-        );
-        // Immediately again → tripped.
-        let result = eng.evaluate("host-1", RiskTier::Safe, "t", t0);
-        assert_eq!(result.decision, PolicyDecision::Approve);
-        assert!(result.breaker_tripped);
-        // After the window elapses, the old hit ages out and auto resumes.
-        let later = t0 + chrono::Duration::milliseconds(50);
-        assert_eq!(
-            decide(&eng, "host-1", RiskTier::Safe, "t", later),
-            PolicyDecision::Auto
-        );
-    }
-
-    const SAFE_AUTO: &str = r#"[[rule]]
-        tier = "safe"
-        decision = "auto""#;
-
-    #[test]
-    fn breaker_table_is_capped_and_fails_closed() {
-        let eng = engine(SAFE_AUTO, true, 2);
-        let now = Utc::now();
-        for i in 0..10_000 {
-            assert_eq!(
-                decide(&eng, &format!("host-{i}"), RiskTier::Safe, "t", now),
-                PolicyDecision::Auto
-            );
-        }
-        // The table is full of live keys: a new one needs approval, without a trip.
-        let result = eng.evaluate("one-more", RiskTier::Safe, "t", now);
-        assert_eq!(result.decision, PolicyDecision::Approve);
-        assert!(result.breaker_full && !result.breaker_tripped);
-        // A tracked host kept its count and still trips at `max_auto`.
-        assert_eq!(
-            decide(&eng, "host-0", RiskTier::Safe, "t", now),
-            PolicyDecision::Auto
-        );
-        assert!(
-            eng.evaluate("host-0", RiskTier::Safe, "t", now)
-                .breaker_tripped
-        );
-        // Once the window passes, stale keys make room.
-        let later = now + chrono::Duration::seconds(61);
-        assert_eq!(
-            decide(&eng, "one-more", RiskTier::Safe, "t", later),
-            PolicyDecision::Auto
-        );
-    }
-
-    #[test]
-    fn breaker_refuses_oversized_host() {
-        let eng = engine(SAFE_AUTO, true, 2);
-        let now = Utc::now();
-        assert_eq!(
-            decide(&eng, &"h".repeat(253), RiskTier::Safe, "t", now),
-            PolicyDecision::Auto
-        );
-        let result = eng.evaluate(&"h".repeat(254), RiskTier::Safe, "t", now);
-        assert_eq!(result.decision, PolicyDecision::Approve);
-        assert!(result.breaker_full);
     }
 }

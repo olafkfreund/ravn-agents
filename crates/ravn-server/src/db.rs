@@ -17,7 +17,7 @@ use sqlx::{FromRow, PgConnection, PgExecutor, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::policy::ControlSnapshot;
+use crate::policy::{BlastCounts, BlastLimits, ControlSnapshot, Hold};
 
 /// A persisted event as returned by the read API.
 ///
@@ -76,6 +76,8 @@ const EVENT_PARTITIONS_AHEAD: u64 = 2;
 /// Advisory-lock key, paired with the schema: one replica maintains one
 /// `events` table at a time.
 const EVENT_PARTITION_LOCK: i32 = 211;
+/// Advisory lock class that serialises auto-approvals across replicas (#229).
+const BLAST_RADIUS_LOCK: i32 = 229;
 
 /// The day of a daily partition, from its name: `events_p` plus exactly
 /// eight digits that form a date. chrono alone also takes a sign and
@@ -1112,21 +1114,84 @@ pub async fn insert_remediation(
     Ok(true)
 }
 
-/// Record a policy-approved proposal and queue its command, atomically.
-/// `false` if nothing was auto-approved: the fault is already pending, this event
-/// or proposal was recorded before, or the database says frozen or auto off (then
-/// the proposal is left pending for a human; this replica's snapshot was stale).
+/// What [`insert_auto_approved_remediation`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AutoApproval {
+    /// Recorded as approved and its command queued.
+    Queued,
+    /// Nothing new: the fault is already pending, this event or proposal was
+    /// recorded before, or the database says frozen or auto off (then the
+    /// proposal is left pending for a human; this replica's snapshot was stale).
+    Skipped,
+    /// A blast-radius limit was reached: recorded as a pending proposal (#229).
+    Held(Hold),
+}
+
+/// The counts the blast-radius limits are checked against (#229).
+async fn blast_counts(
+    conn: &mut PgConnection,
+    p: &RemediationProposal,
+    limits: &BlastLimits,
+) -> anyhow::Result<BlastCounts> {
+    let (host_hits, fleet_busy, group_size, group_busy) =
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "WITH busy AS (
+                 SELECT DISTINCT agent_id FROM remediation_commands
+                  WHERE completed_at IS NULL AND expires_at > now()),
+             grp AS (
+                 SELECT a.agent_id, a.silent_since FROM agents a
+                  WHERE (SELECT value FROM agent_labels l WHERE l.agent_id = a.agent_id AND l.key = $5)
+                        IS NOT DISTINCT FROM
+                        (SELECT value FROM agent_labels l WHERE l.agent_id = $4 AND l.key = $5))
+             SELECT
+                 (SELECT count(*) FROM remediation_records
+                   WHERE host = $1 AND template_id = $2
+                     AND decision_json -> 'by' ->> 'kind' = 'policy_auto'
+                     AND inserted_at > now() - make_interval(secs => $3)),
+                 (SELECT count(*) FROM busy WHERE agent_id <> $4),
+                 (SELECT count(*) FROM grp WHERE silent_since IS NULL),
+                 (SELECT count(*) FROM grp JOIN busy USING (agent_id) WHERE agent_id <> $4)",
+        )
+        .bind(&p.host)
+        .bind(&p.template_id)
+        .bind(limits.window.as_secs_f64())
+        .bind(p.agent_id.0)
+        .bind(limits.group_label.as_deref())
+        .fetch_one(conn)
+        .await
+        .context("counting the blast radius")?;
+    Ok(BlastCounts {
+        host_hits,
+        fleet_busy,
+        group_size,
+        group_busy,
+    })
+}
+
+/// Record a policy-approved proposal and queue its command, atomically, unless
+/// a blast-radius limit holds it for a human (#229). See [`AutoApproval`].
 pub async fn insert_auto_approved_remediation(
     pool: &PgPool,
     proposal: &RemediationProposal,
     dedup_key: &str,
     envelope: &CommandEnvelope,
     fault_signature: &str,
-) -> anyhow::Result<bool> {
+    limits: &BlastLimits,
+) -> anyhow::Result<AutoApproval> {
     let decision = Decision::Approved {
         by: envelope.approval_ref.clone(),
     };
     let mut tx = pool.begin().await?;
+    // A stalled holder must not pin every replica's pool connections: fail closed.
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    // Every replica's auto-approvals count and insert one at a time (#229).
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_schema()))")
+        .bind(BLAST_RADIUS_LOCK)
+        .execute(&mut *tx)
+        .await
+        .context("taking the blast-radius lock")?;
     // `FOR SHARE` holds a concurrent control change back until this commits.
     let allowed: Option<bool> = sqlx::query_scalar(
         r#"SELECT auto_remediation AND NOT "freeze" FROM control_state WHERE id = 1 FOR SHARE"#,
@@ -1137,7 +1202,18 @@ pub async fn insert_auto_approved_remediation(
     if allowed == Some(false) {
         drop(tx);
         insert_remediation(pool, proposal, dedup_key, fault_signature).await?;
-        return Ok(false);
+        return Ok(AutoApproval::Skipped);
+    }
+    if let Some(hold) = limits.hold(blast_counts(&mut tx, proposal, limits).await?) {
+        drop(tx);
+        // `false`: another replica handled this event, or the fault already
+        // waits; nothing new was proposed, so no trip to report.
+        let proposed = insert_remediation(pool, proposal, dedup_key, fault_signature).await?;
+        return Ok(if proposed {
+            AutoApproval::Held(hold)
+        } else {
+            AutoApproval::Skipped
+        });
     }
     if !claim_fault(&mut tx, dedup_key, proposal).await?
         || !insert_record(
@@ -1149,7 +1225,7 @@ pub async fn insert_auto_approved_remediation(
         )
         .await?
     {
-        return Ok(false);
+        return Ok(AutoApproval::Skipped);
     }
     release_fault(&mut tx, proposal.id).await?;
     let key = (proposal.id, proposal.created_at);
@@ -1159,7 +1235,7 @@ pub async fn insert_auto_approved_remediation(
     append_transition(&mut tx, key, "approved", actor, Some(detail)).await?;
     enqueue_command(&mut tx, key, envelope).await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(AutoApproval::Queued)
 }
 
 /// Approve a pending proposal and queue its command, atomically: of any number
@@ -1597,7 +1673,7 @@ mod agent_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ravn_core::{Severity, Source};
 
@@ -1633,7 +1709,7 @@ mod tests {
 
     /// A pool on a new schema of the live database: these tests replace and
     /// drop partitions of `events`, which the other live tests share.
-    async fn own_schema() -> PgPool {
+    pub(crate) async fn own_schema() -> PgPool {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL required");
         let schema = format!("event_partitions_{}", Uuid::now_v7().simple());
         sqlx::query(&format!("CREATE SCHEMA {schema}"))

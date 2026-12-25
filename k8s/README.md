@@ -142,8 +142,8 @@ per-request API-server call). Enable it on the server with:
 | Server env var | Purpose | Default |
 | --- | --- | --- |
 | `RAVN_INGEST_OIDC_ISSUER` | Cluster OIDC issuer (enables `/ingest`) | — |
-| `RAVN_INGEST_OIDC_JWKS_URL` | Fetch the JWKS over HTTPS at startup | — |
-| `RAVN_INGEST_OIDC_JWKS_FILE` | …or read the JWKS from a file (mounted ConfigMap) | — |
+| `RAVN_INGEST_OIDC_JWKS_URL` | Fetch the JWKS over HTTPS at startup, every five minutes, and when a token names an unknown key (at most once a minute) | — |
+| `RAVN_INGEST_OIDC_JWKS_FILE` | …or read the JWKS from a file (mounted ConfigMap), re-read on the same schedule | — |
 | `RAVN_INGEST_AUDIENCE` | Required token audience | `ravn` |
 | `RAVN_INGEST_ALLOW` | Required with `/ingest` auth: `<sub>=<host>[,<host>];<sub>=*`, the hosts each ServiceAccount may report for; add `id:<uuid>` to an entry to let it report as that enrolled agent (the controller needs the cluster id when the executor is deployed) | — |
 

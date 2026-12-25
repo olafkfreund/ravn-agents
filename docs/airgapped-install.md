@@ -18,12 +18,15 @@ any external API.
 ## What "air-gapped" means for Ravn
 
 Every component in the default Ravn path is already offline-capable **except**
-for one optional startup call: when OIDC/JWKS authentication is configured with
+for the optional JWKS fetch: when OIDC/JWKS authentication is configured with
 a URL source (`RAVN_OIDC_JWKS_URL` or `RAVN_INGEST_OIDC_JWKS_URL`), the control
-plane fetches the IdP's JWKS document over HTTPS on startup.
+plane fetches the IdP's JWKS document over HTTPS when it starts, every five
+minutes after that, and when a token names a signing key it does not know (at
+most once a minute).
 
-Setting `RAVN_AIRGAPPED=1` blocks that fetch at startup with a clear error,
-forcing the operator to supply the JWKS as a local file instead.
+Setting `RAVN_AIRGAPPED=1` refuses a URL source at startup with a clear error,
+so none of these fetches happens, forcing the operator to supply the JWKS as a
+local file instead.
 
 ### Full audit of network calls
 
@@ -32,7 +35,7 @@ outbound network call, and how each is gated in air-gapped mode.
 
 | Component | Call | Trigger | Air-gapped gate |
 |---|---|---|---|
-| `ravn-server` | Fetch JWKS document | `RAVN_OIDC_JWKS_URL` or `RAVN_INGEST_OIDC_JWKS_URL` set | **Blocked at startup** when `RAVN_AIRGAPPED=1`; use `_FILE` variant instead |
+| `ravn-server` | Fetch JWKS document | `RAVN_OIDC_JWKS_URL` or `RAVN_INGEST_OIDC_JWKS_URL` set | **Blocked at startup** when `RAVN_AIRGAPPED=1` (the server does not start, so it never fetches later either); use `_FILE` variant instead |
 | `ravn-server` | Kubernetes TokenReview | `RAVN_INGEST_TOKENREVIEW_URL` set | Optional; disabled by default; not needed in air-gapped K8s when JWKS file is provided |
 | `ravn-server` | OpenAI-compatible inference | `RAVN_INFERENCE_ENDPOINT` set | Operator-controlled URL — point at the internal llama-server, not an external API |
 | `ravn-agent` | Enrollment (mTLS) | `RAVN_ENROLL_ENDPOINT` + `RAVN_ENROLL_TOKEN_FILE` set | Calls the **internal** control plane, not the internet; idempotent after first boot |
@@ -325,8 +328,11 @@ the air-gapped network):
    RAVN_OIDC_AUDIENCE=ravn-portal
    ```
 
-4. When the IdP rotates signing keys, copy the updated JWKS file and restart
-   `ravn-server` (key rotation is rare — on the order of months).
+4. When the IdP rotates signing keys, copy the updated JWKS file over the old
+   one. `ravn-server` re-reads the file every five minutes and when a token
+   names a signing key it does not know, so no restart is needed. A file it
+   cannot parse is ignored with the warning
+   `JWKS reload failed; keeping the last good set`.
 
 With `RAVN_AIRGAPPED=1`, the server will **refuse to start** if a `_URL`
 variant is set, giving the operator a clear error message rather than a silent

@@ -6,6 +6,24 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## The control plane follows IdP key rotation ([#215](https://github.com/olafkfreund/ravn-agents/issues/215))
+
+Applies to a `ravn-server` with a JWKS source for the portal
+(`RAVN_OIDC_JWKS_URL` or `_FILE`) or for `/ingest`
+(`RAVN_INGEST_OIDC_JWKS_URL` or `_FILE`):
+
+- The JWKS is now read when the server starts, every five minutes, and when a
+  token names a signing key the server does not know (at most once a minute).
+  Keep the JWKS URL reachable from the control plane while it runs, not only
+  at the start.
+- A restart after a key rotation is no longer needed, and a key the IdP has
+  withdrawn stops being accepted within five minutes.
+- When the JWKS cannot be read, the keys read last stay in use and the log
+  shows `JWKS reload failed; keeping the last good set` every five minutes.
+- A JWKS file is re-read on the same schedule.
+- A JWKS request ends after five seconds, so a server that starts while the
+  IdP does not answer exits with an error.
+
 ## Kubernetes agents queue events ([#202](https://github.com/olafkfreund/ravn-agents/issues/202))
 
 Upgrade the **server before the agents** (`ravn-server` marks 400/413/422

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 208
 author: olafkfreund
 spec: spec/2026-12-25-208-proposal-expiry.md

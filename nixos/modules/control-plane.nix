@@ -36,6 +36,12 @@ in
       description = "Runtime file containing the read-only API token, delivered as a systemd credential.";
     };
 
+    alertTokenFile = mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      description = "Runtime file containing the token Alertmanager and generic webhooks present (#232), delivered as a systemd credential.";
+    };
+
     insecureNoAuth = mkEnableOption "allowing public API access without authentication for development";
 
     logLevel = mkOption {
@@ -197,6 +203,8 @@ in
         RAVN_ADMIN_TOKEN_FILE = "%d/admin-token";
       } // optionalAttrs (cfg.viewerTokenFile != null) {
         RAVN_VIEWER_TOKEN_FILE = "%d/viewer-token";
+      } // optionalAttrs (cfg.alertTokenFile != null) {
+        RAVN_ALERT_TOKEN_FILE = "%d/alert-token";
       } // optionalAttrs cfg.insecureNoAuth {
         RAVN_INSECURE_NO_AUTH = "1";
       } // optionalAttrs (cfg.oidc.issuer != null) {
@@ -224,6 +232,7 @@ in
           "enroll-token:${cfg.enrollment.bootstrapTokenFile}"
         ] ++ optional (cfg.adminTokenFile != null) "admin-token:${toString cfg.adminTokenFile}"
           ++ optional (cfg.viewerTokenFile != null) "viewer-token:${toString cfg.viewerTokenFile}"
+          ++ optional (cfg.alertTokenFile != null) "alert-token:${toString cfg.alertTokenFile}"
           ++ optional (cfg.nats.passwordFile != null) "nats-password:${toString cfg.nats.passwordFile}";
 
         # Fixed user so PostgreSQL peer auth maps to the `ravn` role.

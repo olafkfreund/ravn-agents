@@ -19,9 +19,9 @@ pub use event::{AgentId, Event, Severity, Source};
 pub use heartbeat::Heartbeat;
 pub use message::{Explanation, Message};
 pub use payload::{
-    kube_severity_for_reason, AgentSilencePayload, AuthPayload, CircuitBreakerTripPayload,
-    ConfigDriftPayload, Extra, FailedUnitPayload, JournaldPayload, KubeNodePayload,
-    KubeWorkloadPayload, Payload, UpdatePayload,
+    kube_severity_for_reason, AgentSilencePayload, AlertPayload, AlertStatus, AuthPayload,
+    CircuitBreakerTripPayload, ConfigDriftPayload, Extra, FailedUnitPayload, JournaldPayload,
+    KubeNodePayload, KubeWorkloadPayload, Payload, UpdatePayload,
 };
 pub use redact::redact;
 pub use remediation::{
@@ -190,6 +190,34 @@ mod tests {
     }
 
     #[test]
+    fn alert_payload_round_trips() {
+        let payload = Payload::Alert(AlertPayload {
+            alertname: "DiskFull".into(),
+            status: AlertStatus::Resolved,
+            fingerprint: "fp1".into(),
+            labels: [("alertname", "DiskFull"), ("instance", "web-01:9100")]
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+            annotations: [("summary".to_string(), "/ is full".to_string())].into(),
+            starts_at: Utc::now(),
+            ends_at: Some(Utc::now()),
+            generator_url: None,
+        });
+        assert_eq!(payload.source(), Source::Alert);
+        let json = serde_json::to_string(&payload).unwrap();
+        assert!(json.contains(r#""kind":"alert""#), "{json}");
+        assert!(json.contains(r#""status":"resolved""#), "{json}");
+        assert_eq!(serde_json::from_str::<Payload>(&json).unwrap(), payload);
+        // Only the required fields: the optional ones default.
+        let min = r#"{"kind":"alert","alertname":"A","status":"firing","fingerprint":"f","starts_at":"2026-12-25T10:00:00Z"}"#;
+        assert!(matches!(
+            serde_json::from_str::<Payload>(min).unwrap(),
+            Payload::Alert(AlertPayload { ends_at: None, .. })
+        ));
+    }
+
+    #[test]
     fn kube_severity_mapping_is_deterministic() {
         assert_eq!(kube_severity_for_reason("OOMKilled"), Severity::Critical);
         assert_eq!(
@@ -201,6 +229,10 @@ mod tests {
             Severity::Warning
         );
         assert_eq!(kube_severity_for_reason("Started"), Severity::Info);
+        assert_eq!(
+            kube_severity_for_reason("ProgressDeadlineExceeded"),
+            Severity::Error
+        );
         // Unknown reasons are visible but not alarming.
         assert_eq!(kube_severity_for_reason("SomethingNew"), Severity::Warning);
     }

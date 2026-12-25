@@ -6,6 +6,55 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Silences and maintenance windows ([#233](https://github.com/olafkfreund/ravn-agents/issues/233))
+
+No configuration change. See [Silences and maintenance windows](silences.md).
+
+- Migration `0015_silences.sql` adds the `silences` table, the append-only
+  `silence_audit` table and a nullable `events.silenced_by` column. The column
+  has no default, so Postgres only changes metadata, even on a large
+  `events` table.
+- New endpoints: `GET`, `POST /api/silences` and `PUT`, `DELETE
+  /api/silences/{id}`. Writes need an admin.
+- Ravn sends no `event`, `proposal` or `auto` notification for what a silence
+  matches, and holds a matched `auto` for approval. With no silence, nothing
+  changes.
+- `ravn_notifications_total` has a new outcome, `silenced`.
+- MCP: an eighth read-only tool, `list_silences`. Clients that pin the tool
+  count must allow for it.
+- Rolling upgrades: a replica still on the older server ignores silences and
+  can auto-run a remediation a silence matches. Finish the upgrade before you
+  rely on a silence.
+- Backups: `silence_audit` is checked by `scripts/backup-restore-check.sh`
+  like the other audit tables.
+- Rollback: an older `ravn-server` ignores the tables and the column, but the
+  migration must stay applied (the migrator refuses a missing migration).
+  Silences do nothing under the older server.
+
+## ravn-mcp over HTTP, and a system-health tool ([#257](https://github.com/olafkfreund/ravn-agents/issues/257))
+
+No action needed; stdio stays the default and HTTP is opt-in.
+
+- `ravn-mcp --listen ADDR --http-tokens-file PATH` serves Streamable HTTP at
+  `/mcp` with per-caller bearer tokens (`read` or `mutate` scope). New env vars:
+  `RAVN_MCP_LISTEN`, `RAVN_MCP_HTTP_TOKENS_FILE`, `RAVN_MCP_ALLOWED_HOSTS`,
+  `RAVN_MCP_ALLOWED_ORIGINS`. See [the MCP server guide](mcp-server.md#setup-http).
+- A seventh read-only tool, `get_system_health`, relays
+  `/api/system/health`. Clients that pin the tool count must allow for it.
+
+## Alerts from Alertmanager and a generic webhook ([#232](https://github.com/olafkfreund/ravn-agents/issues/232))
+
+No action needed unless you want alerts.
+
+- `ravn-server` runs migration `0013_open_alerts.sql` when it starts: it adds
+  one table, `open_alerts`. It is additive; an older replica keeps working
+  beside a newer one.
+- Alert ingest is off until `RAVN_ALERT_TOKEN` or `RAVN_ALERT_TOKEN_FILE` is
+  set (NixOS: `alertTokenFile`). See [Alert Ingest](alert-ingest.md).
+- Send Alertmanager only to upgraded replicas: an older one has no
+  `/webhooks/*` route and answers `401`.
+- Events gain a source, `alert`. Nothing else changes.
+
 ## Template dry-run and step preview ([#235](https://github.com/olafkfreund/ravn-agents/issues/235))
 
 No action needed; everything is additive.

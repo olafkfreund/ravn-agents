@@ -1,13 +1,14 @@
 //! `ravn-mcp` binary entrypoint.
 //!
-//! Parses flags/env, builds the control-plane client, and runs the MCP stdio
-//! loop. All logging goes to **stderr** so stdout carries only JSON-RPC frames —
-//! mixing log lines into stdout would corrupt the protocol stream.
+//! Parses flags/env, builds the control-plane client, and serves MCP on stdio
+//! or, with `--listen`, Streamable HTTP. All logging goes to **stderr** so
+//! stdout carries only JSON-RPC frames on stdio — mixing log lines into stdout
+//! would corrupt the protocol stream.
 
 use std::process::ExitCode;
 
-use ravn_mcp::config::{help_text, Config};
-use ravn_mcp::{serve_stdio, ControlPlaneClient, Handler};
+use ravn_mcp::config::{help_text, Config, Scope};
+use ravn_mcp::{serve_http, serve_stdio, ControlPlaneClient, Handler};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -33,11 +34,27 @@ async fn main() -> ExitCode {
              will reject mutating calls unless its own auth is disabled"
         );
     }
+    let transport = if config.http.is_some() {
+        "http"
+    } else {
+        "stdio"
+    };
+    if let Some(http) = &config.http {
+        if !http.listen.ip().is_loopback() {
+            tracing::warn!(
+                addr = %http.listen,
+                "listening on a non-loopback address over plain HTTP; put a TLS reverse proxy in front"
+            );
+        }
+        if !config.allow_mutations && http.tokens.iter().any(|t| t.scope == Scope::Mutate) {
+            tracing::warn!("mutate tokens act as read: the server runs without --allow-mutations");
+        }
+    }
     tracing::info!(
         url = %config.base_url,
         allow_mutations = config.allow_mutations,
         authenticated = config.token.is_some(),
-        "ravn-mcp starting (stdio)"
+        "ravn-mcp starting ({transport})"
     );
 
     let client = match ControlPlaneClient::new(config.base_url, config.token) {
@@ -48,9 +65,12 @@ async fn main() -> ExitCode {
         }
     };
 
-    let handler = Handler::new(client, config.allow_mutations);
-    if let Err(error) = serve_stdio(handler).await {
-        tracing::error!(%error, "MCP stdio loop ended with error");
+    let result = match config.http {
+        Some(http) => serve_http(client, config.allow_mutations, http).await,
+        None => serve_stdio(Handler::new(client, config.allow_mutations, false)).await,
+    };
+    if let Err(error) = result {
+        tracing::error!(%error, "MCP {transport} server ended with error");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

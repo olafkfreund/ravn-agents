@@ -153,6 +153,8 @@ Detection closes the loop, under human control by default. The cycle is
   caps on concurrent auto-remediation) gate what may run; an optional policy can
   auto-approve low-risk actions, and a kill switch stops auto-approval at
   runtime; a fleet freeze also blocks approvals and command delivery.
+  Operator [silences and maintenance windows](silences.md) quiet the
+  notifications of what they match and hold its auto-approvals for a human.
   Retrospectives feed a per-environment **knowledge
   base** (markdown with deterministic recall).
 

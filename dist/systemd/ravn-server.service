@@ -52,6 +52,8 @@ EnvironmentFile=/etc/ravn/server.env
 #   RAVN_CA_KEY=/run/secrets/ravn-ca-key
 #   RAVN_ENROLL_TOKEN_FILE=/run/secrets/ravn-bootstrap-token
 #   RAVN_CERT_TTL_DAYS=90
+# Optional, only to take alerts from Alertmanager or a webhook (#232):
+#   RAVN_ALERT_TOKEN_FILE=/run/secrets/ravn-alert-token
 # Optional, only when a browser page on another origin calls the API (#210):
 #   RAVN_CORS_ORIGINS=https://portal.example.com
 

@@ -247,6 +247,8 @@ pub fn build_user_prompt(event: &Event) -> String {
             let what = if p.recovered { "back" } else { "silent" };
             s.push_str(&format!("Ravn agent {what}, last seen {}\n", p.last_seen));
         }
+        // Control-plane event (#232): the arm keeps the match total.
+        Payload::Alert(p) => s.push_str(&format!("Alert {} ({:?})\n", p.alertname, p.status)),
     }
     redact(&s)
 }

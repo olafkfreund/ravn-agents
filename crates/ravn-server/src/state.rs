@@ -115,6 +115,8 @@ pub struct AppState {
     pub ca: Option<Arc<Ca>>,
     /// Bootstrap token agents present to enroll. Paired with `ca`.
     pub enroll_token: Option<String>,
+    /// Bearer token of the alert endpoints (#232). `None` disables them.
+    pub alert_token: Option<String>,
     /// ServiceAccount-token validator for the authenticated HTTP ingest
     /// endpoint (#57). `None` disables JWKS validation.
     pub ingest_auth: Option<Arc<IngestAuth>>,
@@ -177,6 +179,16 @@ impl AppState {
     pub fn notify(&self, n: impl FnOnce() -> crate::notify::Notification) {
         if let Some(notifier) = &self.notifier {
             notifier.notify(n(), &self.metrics);
+        }
+    }
+
+    /// Count a notification an operator silence held back (#233).
+    pub fn silenced(&self) {
+        if self.notifier.is_some() {
+            self.metrics
+                .notifications
+                .with_label_values(&["silenced"])
+                .inc();
         }
     }
 

@@ -75,7 +75,16 @@ pub async fn run(state: AppState) {
 /// no side effects beyond attaching a late explanation (#190, #192). `false`
 /// when the message was not stored.
 pub async fn persist_message(state: &AppState, message: &Message) -> bool {
-    let inserted = match db::insert_message(&state.pool, message).await {
+    if message.event.source() == ravn_core::Source::Alert {
+        tracing::warn!(
+            event_id = %message.event.id,
+            "dropping an alert published by an agent; alerts come only from the alert endpoints"
+        );
+        state.metrics.ingest_errors.inc();
+        return true;
+    }
+    let silenced = silenced_by(state, &message.event).await;
+    let inserted = match db::insert_message(&state.pool, message, silenced).await {
         Ok(inserted) => inserted,
         Err(error) => {
             tracing::error!(%error, event_id = %message.event.id, "failed to persist message");
@@ -88,10 +97,10 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
             return true;
         };
         match db::update_explanation(&state.pool, &message.event, explanation).await {
-            Ok(true) => {
+            Ok(Some(_)) => {
                 let _ = state.events_tx.send(db::message_to_stored(message));
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(error) => {
                 tracing::error!(%error, event_id = %message.event.id, "failed to store explanation");
                 state.metrics.ingest_errors.inc();
@@ -115,8 +124,11 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
         .with_label_values(&[&severity])
         .inc();
     // Fan out to live WebSocket subscribers (#29); ignored if none.
-    let _ = state.events_tx.send(db::message_to_stored(message));
-    state.notify(|| crate::notify::Notification::event(&message.event));
+    let _ = state.events_tx.send(db::StoredEvent {
+        silenced_by: silenced,
+        ..db::message_to_stored(message)
+    });
+    notify_event(state, &message.event, silenced);
 
     // K8s events arrive detection-only; enrich them with an explanation
     // asynchronously, off this path (#58).
@@ -142,7 +154,7 @@ pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
     }
     if !matches!(
         message.event.source(),
-        Source::KubeWorkload | Source::KubeNode
+        Source::KubeWorkload | Source::KubeNode | Source::Alert
     ) {
         return;
     }
@@ -153,7 +165,7 @@ pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
         return;
     };
 
-    let event = message.event.clone();
+    let mut event = message.event.clone();
     let pool = state.pool.clone();
     let events_tx = state.events_tx.clone();
     let metrics = state.metrics.clone();
@@ -168,8 +180,9 @@ pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
                 metrics.inference_latency_seconds.observe(elapsed);
 
                 match db::update_explanation(&pool, &event, &explanation).await {
-                    Ok(true) => {}
-                    Ok(false) => return, // already explained
+                    // The stored title and payload: an alert may have resolved meanwhile.
+                    Ok(Some((title, payload))) => (event.title, event.payload) = (title, payload.0),
+                    Ok(None) => return, // already explained
                     Err(error) => {
                         tracing::warn!(%error, event_id = %event.id, "failed to store explanation");
                         return;
@@ -283,16 +296,42 @@ pub async fn sweep_silence(
     for change in db::claim_recovered(&mut *tx).await? {
         messages.push(silence_message(&change, window, true));
     }
+    let mut marks = Vec::with_capacity(messages.len());
     for message in &messages {
-        db::insert_message(&mut *tx, message).await?;
+        let silenced = silenced_by(state, &message.event).await;
+        db::insert_message(&mut *tx, message, silenced).await?;
+        marks.push(silenced);
     }
     tx.commit().await?;
     // Live subscribers only see what is stored.
-    for message in &messages {
-        let _ = state.events_tx.send(db::message_to_stored(message));
-        state.notify(|| crate::notify::Notification::event(&message.event));
+    for (message, silenced) in messages.iter().zip(marks) {
+        let _ = state.events_tx.send(db::StoredEvent {
+            silenced_by: silenced,
+            ..db::message_to_stored(message)
+        });
+        notify_event(state, &message.event, silenced);
     }
     Ok(messages.len())
+}
+
+/// The silence that quiets a new event (#233). Fails open toward noise: when
+/// the silences cannot be read, the event is stored unmarked and notified.
+async fn silenced_by(state: &AppState, event: &ravn_core::Event) -> Option<Uuid> {
+    crate::silence::check_event(state, event)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "silences unreadable; event not silenced");
+            None
+        })
+}
+
+/// The `event` notification of a stored event, unless a silence holds it.
+fn notify_event(state: &AppState, event: &ravn_core::Event, silenced: Option<Uuid>) {
+    if silenced.is_some() {
+        state.silenced();
+    } else {
+        state.notify(|| crate::notify::Notification::event(event));
+    }
 }
 
 const SILENCE_TICK: Duration = Duration::from_secs(15);

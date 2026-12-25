@@ -18,6 +18,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::policy::{BlastCounts, BlastLimits, ControlSnapshot, Hold};
+use crate::silence::{Silence, SilenceSpec, Subject};
 
 /// A persisted event as returned by the read API.
 ///
@@ -42,6 +43,8 @@ pub struct StoredEvent {
     /// LLM explanation (`ravn_core::Explanation`) as JSON, if present.
     #[schema(value_type = Object)]
     pub explanation: Option<serde_json::Value>,
+    /// The operator silence that quieted this event at ingest (#233).
+    pub silenced_by: Option<Uuid>,
 }
 
 /// Connect to PostgreSQL and verify the connection.
@@ -182,22 +185,37 @@ pub async fn maintain_event_partitions(
         if removed > 0 {
             tracing::info!(removed, "expired events removed from the catch-all");
         }
+        // An alert not repeated for the retention period lost its resolve (#232).
+        let removed = sqlx::query("DELETE FROM open_alerts WHERE seen_at < $1")
+            .bind(cutoff.and_time(NaiveTime::MIN).and_utc())
+            .execute(&mut *tx)
+            .await
+            .context("sweeping expired open alerts")?
+            .rows_affected();
+        if removed > 0 {
+            tracing::info!(removed, "expired open alerts removed");
+        }
     }
     tx.commit()
         .await
         .context("committing event partition maintenance")
 }
 
-/// Persist a message. Idempotent: a duplicate `(id, occurred_at)` is ignored.
-/// `true` when the row is new.
-pub async fn insert_message<'e>(pool: impl PgExecutor<'e>, msg: &Message) -> anyhow::Result<bool> {
+/// Persist a message, marked with the silence that quieted it (#233).
+/// Idempotent: a duplicate `(id, occurred_at)` is ignored. `true` when the row
+/// is new.
+pub async fn insert_message<'e>(
+    pool: impl PgExecutor<'e>,
+    msg: &Message,
+    silenced_by: Option<Uuid>,
+) -> anyhow::Result<bool> {
     let ev = &msg.event;
     let result = sqlx::query(
         r#"
         INSERT INTO events
             (id, occurred_at, observed_at, agent_id, host, severity, source,
-             title, category_hints, payload, explanation)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             title, category_hints, payload, explanation, silenced_by)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
         ON CONFLICT (id, occurred_at) DO NOTHING
         "#,
     )
@@ -212,6 +230,7 @@ pub async fn insert_message<'e>(pool: impl PgExecutor<'e>, msg: &Message) -> any
     .bind(&ev.category_hints)
     .bind(sqlx::types::Json(&ev.payload))
     .bind(msg.explanation.as_ref().map(sqlx::types::Json))
+    .bind(silenced_by)
     .execute(pool)
     .await
     .context("inserting event")?;
@@ -219,27 +238,102 @@ pub async fn insert_message<'e>(pool: impl PgExecutor<'e>, msg: &Message) -> any
     Ok(result.rows_affected() == 1)
 }
 
+/// Claim an alert's fingerprint for a new event (#232): `true` when this call
+/// inserted the row, `false` when the alert is already open (its `seen_at` is
+/// then refreshed). The primary key is the dedup lock between replicas.
+pub async fn claim_alert<'e>(
+    conn: impl PgExecutor<'e>,
+    fingerprint: &str,
+    event_id: Uuid,
+    occurred_at: DateTime<Utc>,
+) -> anyhow::Result<bool> {
+    let open: Uuid = sqlx::query_scalar(
+        "INSERT INTO open_alerts (fingerprint, event_id, occurred_at) VALUES ($1, $2, $3) \
+         ON CONFLICT (fingerprint) DO UPDATE SET seen_at = now() RETURNING event_id",
+    )
+    .bind(fingerprint)
+    .bind(event_id)
+    .bind(occurred_at)
+    .fetch_one(conn)
+    .await
+    .context("claiming an open alert")?;
+    Ok(open == event_id)
+}
+
+/// Close an open alert (#232): its event's `(id, occurred_at)`, or `None` when
+/// none was open. Of two racing closes only one gets the row.
+pub async fn close_alert<'e>(
+    conn: impl PgExecutor<'e>,
+    fingerprint: &str,
+) -> anyhow::Result<Option<(Uuid, DateTime<Utc>)>> {
+    sqlx::query_as("DELETE FROM open_alerts WHERE fingerprint = $1 RETURNING event_id, occurred_at")
+        .bind(fingerprint)
+        .fetch_optional(conn)
+        .await
+        .context("closing an open alert")
+}
+
+/// Rewrite a resolved alert's event (#232); `false` when the event is gone
+/// (expired with its partition).
+pub async fn resolve_event<'e>(
+    conn: impl PgExecutor<'e>,
+    id: Uuid,
+    occurred_at: DateTime<Utc>,
+    title: &str,
+    payload: &ravn_core::Payload,
+) -> anyhow::Result<bool> {
+    let result = sqlx::query(
+        "UPDATE events SET title = $3, payload = $4 WHERE id = $1 AND occurred_at = $2",
+    )
+    .bind(id)
+    .bind(occurred_at)
+    .bind(title)
+    .bind(sqlx::types::Json(payload))
+    .execute(conn)
+    .await
+    .context("resolving an alert event")?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// The one enrolled agent on `host` (#232), or `None` for none or several.
+pub async fn enrolled_agent_for_host<'e>(
+    conn: impl PgExecutor<'e>,
+    host: &str,
+) -> anyhow::Result<Option<Uuid>> {
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT agent_id FROM agents WHERE host = $1 AND agent_token_hash IS NOT NULL LIMIT 2",
+    )
+    .bind(host)
+    .fetch_all(conn)
+    .await
+    .context("looking up the agent for an alert's host")?;
+    Ok(match ids[..] {
+        [id] => Some(id),
+        _ => None,
+    })
+}
+
 /// Attach an event's LLM explanation: the control plane's for K8s events (#58),
 /// or an agent's follow-up publish (#192). Only the event's own agent, and only
-/// once; `true` when it wrote. The partition key `occurred_at` is in the WHERE
+/// once; the stored title and payload when it wrote. The partition key `occurred_at` is in the WHERE
 /// so the UPDATE targets a single partition.
 pub async fn update_explanation(
     pool: &PgPool,
     event: &ravn_core::Event,
     explanation: &ravn_core::Explanation,
-) -> anyhow::Result<bool> {
-    let result = sqlx::query(
+) -> anyhow::Result<Option<(String, sqlx::types::Json<ravn_core::Payload>)>> {
+    sqlx::query_as(
         "UPDATE events SET explanation = $4 \
-         WHERE id = $1 AND occurred_at = $2 AND agent_id = $3 AND explanation IS NULL",
+         WHERE id = $1 AND occurred_at = $2 AND agent_id = $3 AND explanation IS NULL \
+         RETURNING title, payload",
     )
     .bind(event.id)
     .bind(event.occurred_at)
     .bind(event.agent_id.0)
     .bind(sqlx::types::Json(explanation))
-    .execute(pool)
+    .fetch_optional(pool)
     .await
-    .context("updating event explanation")?;
-    Ok(result.rows_affected() == 1)
+    .context("updating event explanation")
 }
 
 /// Build the API/wire `StoredEvent` shape from a `Message` (for live fan-out).
@@ -261,6 +355,7 @@ pub fn message_to_stored(msg: &Message) -> StoredEvent {
             .explanation
             .as_ref()
             .map(|e| serde_json::to_value(e).unwrap_or(serde_json::Value::Null)),
+        silenced_by: None,
     }
 }
 
@@ -282,6 +377,7 @@ pub fn synthetic_event_to_stored(ev: &ravn_core::Event) -> StoredEvent {
         category_hints: ev.category_hints.clone(),
         payload: serde_json::to_value(&ev.payload).unwrap_or(serde_json::Value::Null),
         explanation: None,
+        silenced_by: None,
     }
 }
 
@@ -302,7 +398,7 @@ pub struct EventQuery {
 pub async fn list_events(pool: &PgPool, q: &EventQuery) -> anyhow::Result<Vec<StoredEvent>> {
     let mut sql = sqlx::QueryBuilder::<sqlx::Postgres>::new(
         "SELECT id, occurred_at, observed_at, received_at, agent_id, host, \
-         severity, source, title, category_hints, payload, explanation \
+         severity, source, title, category_hints, payload, explanation, silenced_by \
          FROM events WHERE true",
     );
     // Only present filters, so each combination is planned with its values.
@@ -359,7 +455,7 @@ pub async fn get_event(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<StoredE
     sqlx::query_as::<_, StoredEvent>(
         r#"
         SELECT id, occurred_at, observed_at, received_at, agent_id, host,
-               severity, source, title, category_hints, payload, explanation
+               severity, source, title, category_hints, payload, explanation, silenced_by
         FROM events
         WHERE id = $1
         "#,
@@ -549,7 +645,10 @@ pub async fn list_agents(pool: &PgPool) -> anyhow::Result<Vec<Agent>> {
 }
 
 /// One agent's labels (empty for an unknown or unlabelled agent).
-pub async fn agent_labels(pool: &PgPool, id: Uuid) -> anyhow::Result<BTreeMap<String, String>> {
+pub async fn agent_labels<'e>(
+    pool: impl PgExecutor<'e>,
+    id: Uuid,
+) -> anyhow::Result<BTreeMap<String, String>> {
     let labels = sqlx::query_as::<_, LabelRow>(
         "SELECT agent_id, key, value FROM agent_labels WHERE agent_id = $1",
     )
@@ -827,7 +926,7 @@ pub async fn topology(pool: &PgPool, group_by: Option<&str>) -> anyhow::Result<T
 
 /// Render a fieldless serde enum (Severity, Source) as its wire string,
 /// e.g. `Severity::Warning -> "warning"`.
-fn enum_str<T: Serialize>(value: &T) -> String {
+pub(crate) fn enum_str<T: Serialize>(value: &T) -> String {
     serde_json::to_value(value)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -1174,8 +1273,9 @@ pub enum AutoApproval {
     /// Recorded as approved and its command queued.
     Queued,
     /// Nothing new: the fault is already pending, this event or proposal was
-    /// recorded before, or the database says frozen or auto off (then the
-    /// proposal is left pending for a human; this replica's snapshot was stale).
+    /// recorded before, or the database says frozen or auto off, or a silence
+    /// matches (then the proposal is left pending for a human; this replica's
+    /// snapshot was stale, or the silence was written after prepare, #233).
     Skipped,
     /// A blast-radius limit was reached: recorded as a pending proposal (#229).
     Held(Hold),
@@ -1231,6 +1331,7 @@ pub async fn insert_auto_approved_remediation(
     envelope: &CommandEnvelope,
     fault_signature: &str,
     limits: &BlastLimits,
+    subject: &Subject<'_>,
 ) -> anyhow::Result<AutoApproval> {
     let decision = Decision::Approved {
         by: envelope.approval_ref.clone(),
@@ -1257,6 +1358,26 @@ pub async fn insert_auto_approved_remediation(
         drop(tx);
         insert_remediation(pool, proposal, dedup_key, fault_signature).await?;
         return Ok(AutoApproval::Skipped);
+    }
+    // A silence written before this lock was taken holds it (#233, D6).
+    let active = active_silences(&mut *tx).await?;
+    if !active.is_empty() {
+        // Prepare reads labels only when policy or a silence it saw used them.
+        let fresh;
+        let subject = if crate::silence::any_uses_labels(&active) {
+            fresh = agent_labels(&mut *tx, proposal.agent_id.0).await?;
+            Subject {
+                labels: &fresh,
+                ..*subject
+            }
+        } else {
+            *subject
+        };
+        if crate::silence::first_match(&active, &subject).is_some() {
+            drop(tx);
+            insert_remediation(pool, proposal, dedup_key, fault_signature).await?;
+            return Ok(AutoApproval::Skipped);
+        }
     }
     if let Some(hold) = limits.hold(blast_counts(&mut tx, proposal, limits).await?) {
         drop(tx);
@@ -1583,6 +1704,141 @@ pub async fn update_control_state(
         .context("auditing control state change")?;
     tx.commit().await?;
     Ok(new)
+}
+
+/// The silences in force now, by the database clock, in `starts_at, id`
+/// order (#233).
+pub async fn active_silences<'e>(db: impl PgExecutor<'e>) -> anyhow::Result<Vec<Silence>> {
+    sqlx::query_as(
+        "SELECT * FROM silences WHERE starts_at <= now() AND now() < ends_at ORDER BY starts_at, id",
+    )
+    .fetch_all(db)
+    .await
+    .context("reading active silences")
+}
+
+/// Active, scheduled and recently ended silences, newest start first (#233).
+pub async fn list_silences(pool: &PgPool) -> anyhow::Result<Vec<Silence>> {
+    // shortcut: no purge, rows are hand-made; add one to the retention job if they pile up
+    sqlx::query_as(
+        "SELECT * FROM silences WHERE ends_at > now() - interval '7 days' \
+         ORDER BY starts_at DESC, id",
+    )
+    .fetch_all(pool)
+    .await
+    .context("listing silences")
+}
+
+/// Open a silence write: it takes the auto-approval lock, so once it commits
+/// no auto-approval on any replica decides against the old set (#233, D6).
+async fn begin_silence_write(
+    pool: &PgPool,
+) -> anyhow::Result<sqlx::Transaction<'_, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_schema()))")
+        .bind(BLAST_RADIUS_LOCK)
+        .execute(&mut *tx)
+        .await
+        .context("taking the blast-radius lock")?;
+    Ok(tx)
+}
+
+async fn audit_silence(
+    conn: &mut PgConnection,
+    actor: &str,
+    id: Uuid,
+    old: Option<&Silence>,
+    new: Option<&Silence>,
+) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO silence_audit (actor, silence_id, old, new) VALUES ($1, $2, $3, $4)")
+        .bind(actor)
+        .bind(id)
+        .bind(old.map(sqlx::types::Json))
+        .bind(new.map(sqlx::types::Json))
+        .execute(conn)
+        .await
+        .context("auditing silence change")?;
+    Ok(())
+}
+
+/// Create a validated silence and audit it, atomically.
+pub async fn create_silence(
+    pool: &PgPool,
+    actor: &str,
+    spec: &SilenceSpec,
+) -> anyhow::Result<Silence> {
+    let mut tx = begin_silence_write(pool).await?;
+    let new: Silence = sqlx::query_as(
+        "INSERT INTO silences (id, kind, matchers, starts_at, ends_at, reason, created_by) \
+         VALUES ($1, $2, $3, coalesce($4, now()), $5, $6, $7) RETURNING *",
+    )
+    .bind(Uuid::now_v7())
+    .bind(spec.kind.as_str())
+    .bind(sqlx::types::Json(&spec.matchers))
+    .bind(spec.starts_at)
+    .bind(spec.ends_at)
+    .bind(&spec.reason)
+    .bind(actor)
+    .fetch_one(&mut *tx)
+    .await
+    .context("creating silence")?;
+    audit_silence(&mut tx, actor, new.id, None, Some(&new)).await?;
+    tx.commit().await?;
+    Ok(new)
+}
+
+/// Replace a silence's fields (not its creator) and audit it; `None` for an
+/// unknown id.
+pub async fn update_silence(
+    pool: &PgPool,
+    actor: &str,
+    id: Uuid,
+    spec: &SilenceSpec,
+) -> anyhow::Result<Option<Silence>> {
+    let mut tx = begin_silence_write(pool).await?;
+    let Some(old) = sqlx::query_as::<_, Silence>("SELECT * FROM silences WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("reading silence")?
+    else {
+        return Ok(None);
+    };
+    let new: Silence = sqlx::query_as(
+        "UPDATE silences SET kind = $2, matchers = $3, starts_at = coalesce($4, now()), \
+         ends_at = $5, reason = $6, updated_at = now() WHERE id = $1 RETURNING *",
+    )
+    .bind(id)
+    .bind(spec.kind.as_str())
+    .bind(sqlx::types::Json(&spec.matchers))
+    .bind(spec.starts_at)
+    .bind(spec.ends_at)
+    .bind(&spec.reason)
+    .fetch_one(&mut *tx)
+    .await
+    .context("updating silence")?;
+    audit_silence(&mut tx, actor, id, Some(&old), Some(&new)).await?;
+    tx.commit().await?;
+    Ok(Some(new))
+}
+
+/// Delete a silence and audit it; `false` for an unknown id.
+pub async fn delete_silence(pool: &PgPool, actor: &str, id: Uuid) -> anyhow::Result<bool> {
+    let mut tx = begin_silence_write(pool).await?;
+    let Some(old) = sqlx::query_as::<_, Silence>("DELETE FROM silences WHERE id = $1 RETURNING *")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("deleting silence")?
+    else {
+        return Ok(false);
+    };
+    audit_silence(&mut tx, actor, id, Some(&old), None).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// The agent's outstanding commands, oldest first; none while the fleet is
@@ -2124,5 +2380,228 @@ pub(crate) mod tests {
 
         maintain_event_partitions(&pool, 30, now).await.unwrap();
         assert_eq!(daily_partitions(&pool).await.len(), 3);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn silence_writes_are_audited_and_append_only() {
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        use crate::silence::{Kind, Matchers};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let spec = |reason: &str| SilenceSpec {
+            kind: Kind::Silence,
+            matchers: Matchers {
+                host: Some("web-*".into()),
+                ..Default::default()
+            },
+            starts_at: None,
+            ends_at: Utc::now() + Duration::hours(1),
+            reason: reason.into(),
+        };
+        let made = create_silence(&pool, "alice", &spec("patching"))
+            .await
+            .unwrap();
+        assert_eq!(made.created_by, "alice");
+        assert_eq!(active_silences(&pool).await.unwrap().len(), 1);
+        let changed = update_silence(&pool, "bob", made.id, &spec("longer"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (changed.reason.as_str(), changed.created_by.as_str()),
+            ("longer", "alice")
+        );
+        assert!(update_silence(&pool, "bob", Uuid::now_v7(), &spec("x"))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(delete_silence(&pool, "carol", made.id).await.unwrap());
+        assert!(!delete_silence(&pool, "carol", made.id).await.unwrap());
+        assert!(list_silences(&pool).await.unwrap().is_empty());
+
+        let audit: Vec<(String, bool, bool)> = sqlx::query_as(
+            "SELECT actor, old IS NOT NULL, new IS NOT NULL FROM silence_audit ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            audit,
+            [
+                ("alice".into(), false, true),
+                ("bob".into(), true, true),
+                ("carol".into(), true, false)
+            ]
+        );
+        let tamper = sqlx::query("UPDATE silence_audit SET actor = 'x'")
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert!(
+            tamper.to_string().contains("silence_audit is append-only"),
+            "{tamper}"
+        );
+
+        let msg = Message::new(ravn_core::Event {
+            id: Uuid::now_v7(),
+            occurred_at: Utc::now(),
+            observed_at: Utc::now(),
+            agent_id: ravn_core::AgentId(Uuid::now_v7()),
+            host: "web-1".into(),
+            severity: Severity::Warning,
+            title: "marked".into(),
+            category_hints: vec![],
+            payload: ravn_core::Payload::Journald(ravn_core::JournaldPayload {
+                message: "m".into(),
+                ..Default::default()
+            }),
+        });
+        insert_message(&pool, &msg, Some(made.id)).await.unwrap();
+        let stored = get_event(&pool, msg.event.id).await.unwrap().unwrap();
+        assert_eq!(stored.silenced_by, Some(made.id));
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    // ── Open alerts (#232) ──────────────────────────────────────────────────
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn alert_db_claims_are_exclusive() {
+        use crate::remediation::tests::{drop_scratch_db, lock_waiters, migrated_scratch_db};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let (first, now) = (Uuid::now_v7(), Utc::now());
+        // The first claim is in, uncommitted; only then does the contender start.
+        let mut tx = pool.begin().await.unwrap();
+        assert!(claim_alert(&mut *tx, "fp1", first, now).await.unwrap());
+        let contender = {
+            let pool = pool.clone();
+            tokio::spawn(async move { claim_alert(&pool, "fp1", Uuid::now_v7(), now).await })
+        };
+        lock_waiters(&admin, &name, 1).await;
+        tx.commit().await.unwrap();
+        assert!(
+            !contender.await.unwrap().unwrap(),
+            "the waiting claim loses"
+        );
+        assert!(!claim_alert(&pool, "fp1", Uuid::now_v7(), now)
+            .await
+            .unwrap());
+        let closed = close_alert(&pool, "fp1").await.unwrap();
+        assert_eq!(closed.map(|(id, _)| id), Some(first));
+        assert_eq!(close_alert(&pool, "fp1").await.unwrap(), None);
+        assert!(claim_alert(&pool, "fp1", Uuid::now_v7(), now)
+            .await
+            .unwrap());
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn alert_db_enrolled_agent_needs_exactly_one() {
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let agent = |id: Uuid, token: bool| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO agents (agent_id, host, agent_token_hash) \
+                     VALUES ($1, 'web-01', CASE WHEN $2 THEN sha256(convert_to($1::text, 'UTF8')) END)",
+                )
+                .bind(id)
+                .bind(token)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        assert_eq!(
+            enrolled_agent_for_host(&pool, "web-01").await.unwrap(),
+            None
+        );
+        agent(Uuid::now_v7(), false).await;
+        assert_eq!(
+            enrolled_agent_for_host(&pool, "web-01").await.unwrap(),
+            None
+        );
+        let one = Uuid::now_v7();
+        agent(one, true).await;
+        assert_eq!(
+            enrolled_agent_for_host(&pool, "web-01").await.unwrap(),
+            Some(one)
+        );
+        agent(Uuid::now_v7(), true).await;
+        assert_eq!(
+            enrolled_agent_for_host(&pool, "web-01").await.unwrap(),
+            None
+        );
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn alert_db_retention_sweeps_open_alerts() {
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let now = Utc::now();
+        claim_alert(&pool, "old", Uuid::now_v7(), now - Duration::days(40))
+            .await
+            .unwrap();
+        claim_alert(&pool, "new", Uuid::now_v7(), now - Duration::days(1))
+            .await
+            .unwrap();
+        // Firing for 40 days but repeated today: still open, not stored again.
+        claim_alert(&pool, "long", Uuid::now_v7(), now - Duration::days(40))
+            .await
+            .unwrap();
+        // Not repeated for 40 days: "old" lost its resolve.
+        sqlx::query("UPDATE open_alerts SET seen_at = now() - interval '40 days' WHERE fingerprint <> 'new'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!claim_alert(&pool, "long", Uuid::now_v7(), now)
+            .await
+            .unwrap());
+        maintain_event_partitions(&pool, 30, now).await.unwrap();
+        let mut left: Vec<String> = sqlx::query_scalar("SELECT fingerprint FROM open_alerts")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        left.sort();
+        assert_eq!(left, ["long", "new"]);
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn alert_db_late_explanation_keeps_the_resolve() {
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let mut msg = crate::ingest::tests::message(Uuid::now_v7(), "web-01");
+        insert_message(&pool, &msg, None).await.unwrap();
+        let ev = &msg.event;
+        assert!(
+            resolve_event(&pool, ev.id, ev.occurred_at, "resolved: x", &ev.payload)
+                .await
+                .unwrap()
+        );
+        let explanation = ravn_core::Explanation {
+            text: "t".into(),
+            suggested_check: None,
+            model: "m".into(),
+            generated_at: Utc::now(),
+        };
+        let stored = update_explanation(&pool, &msg.event, &explanation)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored.map(|(title, _)| title).as_deref(),
+            Some("resolved: x")
+        );
+        msg.explanation = Some(explanation.clone());
+        assert!(update_explanation(&pool, &msg.event, &explanation)
+            .await
+            .unwrap()
+            .is_none());
+        drop_scratch_db(admin, pool, name).await;
     }
 }

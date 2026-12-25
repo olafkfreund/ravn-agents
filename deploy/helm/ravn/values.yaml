@@ -98,6 +98,15 @@ controller:
   # cluster-wide read-only either way).
   watchNamespace: ""
 
+  # Health checks beyond Events (#248): stuck rollouts, pending PVCs and HPAs
+  # at maxReplicas are always on. Thresholds via extraEnv:
+  # RAVN_HEALTH_PVC_PENDING_MINUTES (10), RAVN_HEALTH_HPA_MAX_MINUTES (15),
+  # RAVN_HEALTH_CERT_DAYS (14).
+  healthChecks:
+    # Certificate expiry of kubernetes.io/tls Secrets. Off by default: it
+    # grants the controller `list` on every Secret (see SECURITY.md).
+    tlsSecrets: false
+
   replicaCount: 1
 
   resources:

@@ -19,7 +19,7 @@ milestone maps to one or more [epics](https://github.com/olafkfreund/ravn-agents
 | M6 | Supervised self-healing (PARR) | ✅ Shipped (hosts and Kubernetes) |
 | M6.5 | Trust-chain hardening (review P0) | ✅ Shipped; follow-ups below |
 | Wave A | Operational hardening (#208, #210–#215) | Planned; #210, #211, #212, #213 and #214 done |
-| M7 | Alert ingest, routing, incidents, silences | Planned |
+| M7 | Alert ingest, routing, incidents, silences | Planned; alert ingest done ([#232](https://github.com/olafkfreund/ravn-agents/issues/232)) |
 
 ## ✅ M0–M3 — Skeleton, detection, portal, topology
 
@@ -145,11 +145,14 @@ From the 2026-12-25 gap research. #210, #211, #212 and #213 are done (see
 
 **What.** Production polish.
 
-**How.** Alertmanager / webhook ingest in; external alert sinks with routing rules by
+**How.** Alertmanager / webhook ingest in: done in
+[#232](https://github.com/olafkfreund/ravn-agents/issues/232), see
+[Alert Ingest](alert-ingest.md). External alert sinks with routing rules by
 severity, kind and host — webhook and ntfy sinks shipped (#231, `RAVN_NOTIFY_FILE`);
 email (#239) and Slack (#240) remain, and routes are configured on the server, not in
 the portal. Plus richer portal
-dashboards, incident grouping, silences and maintenance windows, and ChatOps
+dashboards, incident grouping, silences and maintenance windows (shipped, #233,
+[docs](silences.md)), and ChatOps
 approvals (review items F1–F8). Beyond this: more detection taps, more remediation templates, more models.
 
 The model-eval harness (`ravn-eval`) is a separate track and now produces a

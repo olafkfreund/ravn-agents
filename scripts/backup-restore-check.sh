@@ -15,8 +15,8 @@ dump=${1:+$(realpath -- "$1")}  # before the cd: a relative path is the caller's
 cd "$(dirname "$0")/.."
 
 image=postgres:17-alpine
-# The tables migration 0007 guards with ravn_append_only(), in name order.
-audit_tables="control_state_audit remediation_transitions"
+# The tables migrations 0007 and 0015 guard with ravn_append_only(), in name order.
+audit_tables="control_state_audit remediation_transitions silence_audit"
 src=ravn-brc-$$-src dst=ravn-brc-$$-dst
 work=$(mktemp -d)
 trap 'docker rm -fv "$src" "$dst" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
@@ -84,6 +84,18 @@ VALUES (1, false, false, 3, 'backup-restore-check');
 INSERT INTO control_state_audit (actor, old, new)
 SELECT 'backup-restore-check', jsonb_build_object('version', n), jsonb_build_object('version', n + 1)
   FROM generate_series(0, 2) n;
+INSERT INTO silences (id, kind, matchers, starts_at, ends_at, reason, created_by)
+VALUES (gen_random_uuid(), 'silence', '{"host": "host-1"}', now(), now() + interval '1 hour',
+        'patching', 'backup-restore-check'),
+       (gen_random_uuid(), 'maintenance', '{"labels": {"env": "check"}}', now(),
+        now() + interval '1 hour', 'reboot window', 'backup-restore-check');
+INSERT INTO silence_audit (actor, silence_id, old, new)
+SELECT 'backup-restore-check', id, NULL, to_jsonb(s) FROM silences s;
+INSERT INTO silence_audit (actor, silence_id, old, new)
+SELECT 'backup-restore-check', id, to_jsonb(s), to_jsonb(s) FROM silences s LIMIT 1;
+UPDATE events SET silenced_by = (SELECT id FROM silences WHERE kind = 'silence') WHERE host = 'host-1';
+INSERT INTO open_alerts (fingerprint, event_id, occurred_at)
+SELECT 'fp-' || id, id, occurred_at FROM events LIMIT 3;
 SQL
   # A later migration that adds a table or an append-only table must extend this script.
   guarded=$(sql "$src" -c "SELECT string_agg(DISTINCT c.relname, ' ' ORDER BY c.relname)
@@ -119,6 +131,7 @@ sql "$dst" <<'SQL'
 INSERT INTO remediation_transitions (proposal_id, proposal_created_at, kind, actor)
 VALUES (gen_random_uuid(), now(), 'proposed', 'backup-restore-check');
 INSERT INTO control_state_audit (actor, old, new) VALUES ('backup-restore-check', '{}', '{}');
+INSERT INTO silence_audit (actor, silence_id, new) VALUES ('backup-restore-check', gen_random_uuid(), '{}');
 SQL
 for t in $audit_tables; do
   rows=$(sql "$dst" -c "SELECT count(*) FROM $t")

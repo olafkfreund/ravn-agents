@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 214
 author: olafkfreund
 spec: spec/2026-12-25-214-backup-restore.md

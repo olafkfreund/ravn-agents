@@ -20,11 +20,13 @@ degrades the *wording*, never the *alerting* — a safe failure mode.
 ## Edge — `ravnd` (Rust)
 
 - **Detection taps (deterministic):**
-  - journald reader (`systemd` crate)
+  - journald reader (`journalctl --follow --output=json`)
   - failed-unit state over D-Bus (`zbus`)
   - config drift via inotify (`notify`) + content hashing/diff
   - SSH/auth + audit events from the journal
-  - update detection (NixOS generation/derivation changes; apt/dnf elsewhere)
+  - update detection (NixOS generation changes, with a
+    `nix store diff-closures`). Nothing for apt/dnf: off NixOS the tap is idle
+    (review item E3).
 - **Normalization:** every signal becomes a typed `Event` (defined in `ravn-core`),
   with severity, source, host and timestamp.
 - **Local inference:** an OpenAI-compatible endpoint (llama.cpp's `llama-server`
@@ -35,9 +37,9 @@ degrades the *wording*, never the *alerting* — a safe failure mode.
   *periodic digest* (batched summary; hides latency, batches compute).
 - **Remediation client:** when enabled, pulls **signed** commands from the control
   plane and relays them to a privileged actuator (see *Supervised self-healing*).
-- **Buffering:** outbox-first local SQLite queue for offline operation, dedupe and
-  rate-limiting; oldest entries are dropped past `RAVN_BUFFER_MAX` (10000) with a
-  warning.
+- **Buffering:** outbox-first local SQLite queue for offline operation,
+  deduplicated by event id; oldest entries are dropped past `RAVN_BUFFER_MAX`
+  (10000) with a warning. There is no rate limiting.
 - **Resource control:** `llama-server` runs in its own systemd slice with
   `CPUQuota`, `MemoryMax`, `Nice`/`IOSchedulingPriority`. Idle cost is near-zero;
   spikes are short and bounded.
@@ -64,31 +66,39 @@ identically in the portal and group together in the topology.
 ## Transport — NATS
 
 Agents connect **outbound only** (firewall-friendly) and publish to subjects like
-`ravn.<host>.events`. NATS request/reply leaves a clean path for later push-commands
+`ravn.messages.<agent_id>` (heartbeats: `ravn.heartbeat.<agent_id>`). NATS request/reply leaves a clean path for later push-commands
 (re-run digest, mute). Alternatives considered: gRPC streaming (no broker, more
 boilerplate) and plain HTTPS+WebSocket (simplest, used as the M0 fallback).
 
 - **HTTP:** acknowledged after storage and retried from the outbox on failure.
+  A `429` or `503` answer ends the pass; the agent then waits before it sends
+  again (the answer's `Retry-After` in seconds, otherwise 2 s doubling to 60 s
+  with jitter; never more than 60 s), and events raised meanwhile stay in the
+  outbox.
 - **`nats://` and `ws://`:** at-most-once — the flush, or the socket write, is
   the only signal, and a failed insert drops the event.
 - **`ravn-k8s` publishers:** queue every event to a pod-local SQLite outbox
-  and retry from it (HTTP is acknowledged after storage; NATS remains
-  at-most-once: the flush is the only signal). Events queued during an outage
-  can arrive out of order. The queue is lost when the pod is deleted or
-  rescheduled.
+  and retry from it with the same back-off on `429` and `503` (HTTP is
+  acknowledged after storage; NATS remains at-most-once: the flush is the only
+  signal). Events queued during an outage can arrive out of order. The queue
+  is lost when the pod is deleted or rescheduled.
 
 ## Control plane — `ravn-server` (Rust + Axum)
 
-- Subscribes to NATS, validates, persists to **PostgreSQL** (SQLx); messages as a
-  partitioned time-series table (Timescale optional later).
-- Domain: **Agents** (registry, last-seen, health), **Events/Messages**,
+- Subscribes to NATS, validates, persists to **PostgreSQL** (SQLx); messages in a
+  table range-partitioned on `occurred_at`. Today it has one catch-all partition
+  and nothing prunes it; time-bucketed partitions and retention are planned
+  ([#211](https://github.com/olafkfreund/ravn-agents/issues/211)).
+- Domain: **Agents** (registry, last-seen, health; no event is raised when an
+  agent goes silent — planned ([#212](https://github.com/olafkfreund/ravn-agents/issues/212))), **Events/Messages**,
   **Categories** (user-defined tags + a chosen grouping dimension for the diagram),
-  **Remediations** (proposals, decisions, signed commands, results), **Users**.
+  **Remediations** (proposals, decisions, signed commands, results).
 - **K8s-event explanations:** asynchronously, off the ingest path, the control
   plane asks the inference endpoint to explain bare cluster events and attaches the
   result when it returns. Host events are explained on the agent; cluster events
   here — same model, consistent wording.
-- API: REST + WebSocket/SSE for the live feed; OpenAPI spec.
+- API: REST, a WebSocket (`/ws/events`) for the live feed, and an OpenAPI spec at
+  `/openapi.json`.
 - Auth: three publisher identities, each bound where it enters (#178):
   - **Host agents (`ravnd`)** publish over HTTP(S) (`POST /agents/{id}/events`
     and `/heartbeat`) with their per-agent bearer token, bound to their
@@ -108,7 +118,8 @@ boilerplate) and plain HTTPS+WebSocket (simplest, used as the M0 fallback).
   - **Users** authenticate via OIDC (Authelia/Keycloak) or static
     admin/viewer bearer tokens. The API refuses to start on a non-loopback
     address with no authentication configured, unless `RAVN_INSECURE_NO_AUTH=1`
-    is set for development (#169).
+    is set for development (#169). The JWKS is loaded once at startup; runtime
+    refresh is planned ([#215](https://github.com/olafkfreund/ravn-agents/issues/215)).
 - Audit: every remediation state change is appended, with its actor, to a history
   table that the database protects from update, delete and truncate; changes to
   the kill switch and freeze are audited the same way. Approval, the signed
@@ -146,27 +157,34 @@ LLM is never in the propose/act path (it explains, it never decides).
 [#179](https://github.com/olafkfreund/ravn-agents/issues/179)): it enrolls and
 pulls signed commands over HTTP, re-verifies the envelope in-cluster, and runs
 the typed `delete_pod` / `restart_deployment` / `pod_state` capabilities under
-least-privilege RBAC, driven by the same `k8s-pod-restart.toml` /
+verb-limited RBAC (cluster-wide with the Helm chart; see `SECURITY.md`), driven
+by the same `k8s-pod-restart.toml` /
 `k8s-pod-log-restart.toml` templates and verified end-to-end on k3d in CI. The
 audit trail is now **durable in Postgres** ([#143](https://github.com/olafkfreund/ravn-agents/issues/143)): every
 state transition is written to an append-only table that survives a restart.
 
 ## Portal (React + TypeScript)
 
-Vite + Tailwind + shadcn/ui + TanStack Query, WebSocket for live updates.
+Vite + Tailwind + TanStack Query, WebSocket for live updates.
 
-- **Fleet inventory** — agents, status, health, filter/search by category.
+- **Fleet inventory** — agents, status, health; filter by status, search by host
+  or label.
 - **Live message feed** — severity-coded, detail drawer showing raw event + LLM
   explanation + suggested check.
-- **Agent detail** — timeline, recent events, config drift, inference stats.
+- **Agent drawer** — status, editable labels, and up to 15 of the agent's recent
+  events. There is no timeline or config-drift view.
 - **Topology showcase** — React Flow (`@xyflow/react`), nodes = agents grouped by a
   chosen label into containers, with a per-*kind* icon (☸ cluster, ❄ NixOS, 🖥 host),
   colour-coded by worst live severity, filterable.
 - **Remediations** — pending proposals to approve (which signs + dispatches the
   command) and a history of past actions and their results.
-- **Category management** and **settings** (enrollment tokens, users, remediation
-  policy, inference + knowledge connectors). *Alert routing is planned, not yet wired
-  — see "Output / alerting" below.*
+- **Labels** are edited per agent in the drawer; the topology groups by them.
+  **Settings** — the auto-remediation kill switch and the fleet freeze. The
+  inference and knowledge-source cards store their values on the server, but
+  nothing reads them yet ([#213](https://github.com/olafkfreund/ravn-agents/issues/213)). The MCP card is kept in the browser only
+  (`localStorage`). There is no enrollment-token or user management in the
+  portal. *Alert routing is planned, not yet wired — see "Output / alerting"
+  below.*
 
 Full-Rust alternative (Leptos/Dioxus) is viable but React Flow's maturity wins for
 the topology view.

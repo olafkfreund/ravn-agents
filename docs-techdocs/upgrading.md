@@ -40,6 +40,52 @@ Changes that need action when you upgrade. Newest first.
    WHERE decision_state = 'expired';
   ```
 
+## Agents back off on 429 and 503 ([#206](https://github.com/olafkfreund/ravn-agents/issues/206))
+
+No action needed; agents and server can be upgraded in any order.
+
+- `ravnd` (HTTP) and the Kubernetes agents (HTTP ingest) stop sending when the
+  control plane, or a proxy in front of it, answers `429` or `503`, and wait
+  1 s to 60 s before the next request. A `Retry-After` given in seconds is
+  honoured up to 60 s.
+- The agent log shows `control plane overloaded; backing off` with
+  `retry_in_secs`.
+- Events raised meanwhile queue in the outbox (`RAVN_BUFFER_MAX`) and can
+  arrive up to 60 s after the control plane has recovered.
+- An entry the control plane keeps answering `503` (it could not store it)
+  stays queued and is tried again. On an agent that delivers nothing else in
+  between, the wait for that entry grows to 30 to 60 s, and an event raised
+  during the wait is sent when it ends: up to 60 s late although the control
+  plane is healthy. The log line above repeats for as long as this lasts.
+- An agent sees `429` when it sends faster than the server's
+  `RAVN_INGEST_RATE_LIMIT_CAPACITY` (`100`) and
+  `RAVN_INGEST_RATE_LIMIT_REFILL_RATE` (`10` per second) allow, typically while
+  it drains a backlog after an outage.
+
+## The control-plane unit denies `@resources` ([#207](https://github.com/olafkfreund/ravn-agents/issues/207))
+
+Hosts that run the control plane from `dist/systemd/ravn-server.service`:
+install the new unit and restart.
+
+```bash
+sudo install -m 644 ravn-server.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl restart ravn-server.service
+```
+
+The old unit's line `SystemCallFilter=~@privileged ~@resources` did not
+deny `@resources`: systemd ignored the second token and logged
+`System call ~@resources is not known, ignoring.` The new unit denies those
+calls, as the NixOS module always has. `ravn-server` does not use them.
+NixOS, Docker Compose and Kubernetes installs need no action.
+
+`install` replaces the unit file: move edits made in it to a drop-in
+(`systemctl edit ravn-server.service`) first. A drop-in whose `ExecStart=`
+runs the server through `nice`, `taskset`, `chrt` or `ionice` now ends in
+`status=31/SYS` and a restart loop; set `Nice=`, `CPUAffinity=`,
+`CPUSchedulingPolicy=` or `IOSchedulingClass=` instead. To go back, install
+the previous unit file, reload and restart.
+
 ## Kubernetes agents queue events ([#202](https://github.com/olafkfreund/ravn-agents/issues/202))
 
 Upgrade the **server before the agents** (`ravn-server` marks 400/413/422
@@ -262,7 +308,7 @@ This release adds database migration 0007. Do not do a rolling upgrade: an
 older replica writing to the migrated database would change records without
 recording them in the history.
 
-1. Back up the database.
+1. Back up the database ([Backup and Restore](./operations-backup.md)).
 2. Stop approving, and wait one command TTL (`RAVN_COMMAND_TTL_SECS`, default
    300 seconds) so agents can finish. Commands issued by the old server are not
    carried over: a result reported for one after the upgrade is refused (403)

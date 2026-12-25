@@ -3,14 +3,16 @@
 **Self-hosted self-healing for Linux fleets — deterministic detection, signed and
 auditable remediation, and AI that explains but never decides.**
 
-Ravn watches hosts and clusters — logs, services, network, access, config drift,
-updates — with fast, deterministic detection: rules you can read, not a model you
-have to trust. Faults are matched against pre-authored remediation templates; a
-human (or signed policy) approves; a privilege-separated actuator executes typed,
-whitelisted capabilities with Ed25519-signed commands and a full audit trail. A
-small local language model runs the *last mile* only, turning flagged events into
-plain-language explanations. Runs on standalone Linux hosts, Kubernetes, and
-fully air-gapped networks — inference is local and CPU-only.
+Ravn watches hosts and clusters — logs, failed services, SSH and sudo access,
+config drift, NixOS system updates, Kubernetes events and node conditions — with
+fast, deterministic detection: rules you can read, not a model you have to trust.
+Faults are matched against pre-authored remediation templates; a human (or, for
+`safe` templates only, a policy rule you opt in) approves; a privilege-separated
+actuator executes typed, whitelisted capabilities with Ed25519-signed commands and
+a full audit trail. A small local language model runs the *last mile* only,
+turning flagged events into plain-language explanations. Runs on standalone Linux
+hosts, Kubernetes, and fully air-gapped networks — inference is local and
+CPU-only.
 
 !!! info "This is the TechDocs view"
     This site is generated for Backstage from the repository. The public
@@ -21,7 +23,7 @@ fully air-gapped networks — inference is local and CPU-only.
 ## Start here
 
 - **[Architecture](architecture.md)** — the three planes (edge agents, control plane, portal) and the guiding "LLM is never in the detection hot path" principle.
-- **[Roadmap](roadmap.md)** — milestones M0–M5 and where things stand.
+- **[Roadmap](roadmap.md)** — milestones and where things stand.
 - **[Design specs](design/index.md)** — the in-repo design documents (Kubernetes, self-healing remediation, and implementation plans).
 - **[Get involved](get-involved.md)** / **[Contributing](contributing.md)** — dev setup and how to help.
 - **[Security](security.md)** — reporting vulnerabilities and the project's security posture.

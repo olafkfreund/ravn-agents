@@ -503,7 +503,7 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ravn_agent::buffer::{drain, drain_loop};
+    use ravn_agent::buffer::{drain, drain_loop, Cursor};
     use ravn_core::{Explanation, FailedUnitPayload, JournaldPayload, Source};
 
     fn ev(severity: Severity, payload: Payload) -> Event {
@@ -558,11 +558,12 @@ mod tests {
     async fn drain_keeps_an_entry_until_it_is_published() {
         let outbox = outbox();
         outbox.enqueue(&message()).unwrap();
-        let mut skip = 0;
-        assert!(!drain(&outbox, &mut skip, |_| async { anyhow::bail!("down") }).await);
+        let mut cursor = Cursor::default();
+        let pass = drain(&outbox, &mut cursor, |_| async { anyhow::bail!("down") }).await;
+        assert_eq!(pass, Some(Duration::from_secs(1)));
         assert_eq!(outbox.len().unwrap(), 1);
-        skip = 0;
-        assert!(drain(&outbox, &mut skip, |_| async { Ok(()) }).await);
+        cursor.skip = 0;
+        assert!(drain(&outbox, &mut cursor, |_| async { Ok(()) }).await.is_none());
         assert_eq!(outbox.len().unwrap(), 0);
     }
 
@@ -573,9 +574,9 @@ mod tests {
         outbox.enqueue(&refused).unwrap();
         outbox.enqueue(&next).unwrap();
         let sent = Mutex::new(Vec::new());
-        let mut skip = 0;
+        let mut cursor = Cursor::default();
         for _ in 0..3 {
-            drain(&outbox, &mut skip, |m| {
+            drain(&outbox, &mut cursor, |m| {
                 let ok = m.event.id != refused.event.id;
                 if ok {
                     sent.lock().unwrap().push(m.event.id);
@@ -632,9 +633,9 @@ mod tests {
     async fn failed_delete_does_not_resend_in_the_same_pass() {
         let (outbox, path) = broken_outbox("DELETE");
         outbox.enqueue(&message()).unwrap();
-        let (mut skip, sent) = (0, AtomicU64::new(0));
+        let (mut cursor, sent) = (Cursor::default(), AtomicU64::new(0));
         for _ in 0..3 {
-            drain(&outbox, &mut skip, |_| {
+            drain(&outbox, &mut cursor, |_| {
                 sent.fetch_add(1, Ordering::Relaxed);
                 async { Ok(()) }
             })
@@ -711,13 +712,13 @@ mod tests {
         for _ in 0..3 {
             outbox.enqueue(&message()).unwrap();
         }
-        let (mut skip, mut attempts) = (0, 0);
-        let pass = drain(&outbox, &mut skip, |_| {
+        let (mut cursor, mut attempts) = (Cursor::default(), 0);
+        let pass = drain(&outbox, &mut cursor, |_| {
             attempts += 1;
             async { anyhow::bail!("connect timed out") }
         })
         .await;
-        assert!(!pass);
+        assert_eq!(pass, Some(Duration::from_secs(1)), "the 1 s retry, not the back-off");
         assert_eq!(attempts, 1);
     }
 
@@ -740,15 +741,81 @@ mod tests {
         for _ in 0..3 {
             outbox.enqueue(&message()).unwrap();
         }
-        let (mut skip, mut attempts) = (0, 0);
-        let pass = drain(&outbox, &mut skip, |m| {
+        let (mut cursor, mut attempts) = (Cursor::default(), 0);
+        let pass = drain(&outbox, &mut cursor, |m| {
             attempts += 1;
             let transport = &transport;
             async move { transport.publish(&m).await }
         })
         .await;
-        assert!(!pass);
+        assert_eq!(pass, Some(Duration::from_secs(1)), "the 1 s retry, not the back-off");
         assert_eq!(attempts, 1);
+        server.abort();
+    }
+
+    /// 503 (and 429) say the server is overloaded: the drain must not send it
+    /// the whole outbox on every pass (#206).
+    #[tokio::test]
+    async fn overloaded_server_is_not_hammered() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let overloaded = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let requests = Arc::new(AtomicU64::new(0));
+        let server = tokio::spawn({
+            let (overloaded, requests) = (overloaded.clone(), requests.clone());
+            async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let _ = socket.read(&mut [0; 8192]).await;
+                    requests.fetch_add(1, Ordering::Relaxed);
+                    let status = match overloaded.load(Ordering::Relaxed) {
+                        true => "503 Service Unavailable",
+                        false => "202 Accepted",
+                    };
+                    let reply =
+                        format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                }
+            }
+        });
+        let transport = Arc::new(
+            Transport::connect(&endpoint, Uuid::now_v7(), "h", Some("t".into())).await.unwrap(),
+        );
+        let (outbox, wake) = (Arc::new(outbox()), Arc::new(Notify::new()));
+        for _ in 0..3 {
+            outbox.enqueue(&message()).unwrap();
+        }
+        let task = tokio::spawn({
+            let (outbox, wake) = (outbox.clone(), wake.clone());
+            async move {
+                drain_loop(&outbox, &wake, Duration::from_millis(50), |m| {
+                    let transport = transport.clone();
+                    async move { transport.publish(&m).await }
+                })
+                .await;
+            }
+        });
+
+        // Events raised during the wait must not cut it short.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            outbox.enqueue(&message()).unwrap();
+            wake.notify_one();
+        }
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        let sent = requests.load(Ordering::Relaxed);
+        assert!((1..=2).contains(&sent), "{sent} requests in 2 s of 503 answers");
+        assert_eq!(outbox.len().unwrap(), 6, "an overloaded answer keeps the entry");
+
+        overloaded.store(false, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while outbox.len().unwrap() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the outbox is not delivered after the overload ends");
+        task.abort();
         server.abort();
     }
 

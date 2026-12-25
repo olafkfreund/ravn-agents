@@ -50,11 +50,11 @@ the action path):
 | `preview_remediation` | The exact steps, preconditions, verify check and rollback that approving proposal `id` would sign. Errors when the template changed since the proposal. Read-only — signs and runs nothing. Returns `{"preview": {...}}`; the resolved values carry event-derived text and come back marked untrusted. |
 | `get_system_health` | The control plane's `/api/system/health` counters: kill switch active, inference configured, circuit-breaker trips, remediation outcomes by status, inference timeouts and command-channel errors since startup. No arguments. |
 
-### Mutating (gated behind `--allow-mutations` + admin token)
+### Mutating (gated behind `--allow-mutations` + an admin or operator credential)
 
 | Tool | What it does |
 | --- | --- |
-| `approve_remediation` | Approve a **pending** proposal by `id` with `confirm` (`{"action": "...", "host": "..."}`) matching the pending proposal: the control plane signs and enqueues the command, attributed to the supplied admin token. A proposal older than the control plane's limit (`RAVN_PROPOSAL_TTL_SECS`) is refused as expired. |
+| `approve_remediation` | Approve a **pending** proposal by `id` with `confirm` (`{"action": "...", "host": "..."}`) matching the pending proposal: the control plane signs and enqueues the command, attributed to the supplied token. A proposal older than the control plane's limit (`RAVN_PROPOSAL_TTL_SECS`) is refused as expired. With `RAVN_SECOND_APPROVER_TIER` set (#245), a proposal at or above that tier needs two named OIDC users: a static token is refused (403), and a user's first approval queues nothing (relayed as `approved: false`). |
 | `reject_remediation` | Reject a pending proposal by `id`. Records the rejection in the audit trail; no command is issued. |
 
 Each tool carries honest MCP annotations (`readOnlyHint`, `destructiveHint`,
@@ -70,8 +70,8 @@ env var, which wins over the default):
 | Flag | Env var | Default | Meaning |
 | --- | --- | --- | --- |
 | `--url URL` | `RAVN_MCP_URL` | `http://127.0.0.1:8080` | Control-plane base URL. |
-| `--token-file PATH` | `RAVN_MCP_TOKEN` | *(none)* | Bearer token for the control plane (`--token-file` reads and trims a file; `--token` was removed so tokens never appear in the process list). A viewer token is enough for the read tools; mutations need an admin token. |
-| `--allow-mutations` | `RAVN_MCP_ALLOW_MUTATIONS` | off | Expose the approve/reject tools. Requires an admin token. |
+| `--token-file PATH` | `RAVN_MCP_TOKEN` | *(none)* | Bearer token for the control plane (`--token-file` reads and trims a file; `--token` was removed so tokens never appear in the process list). A viewer token is enough for the read tools; mutations need an admin token or an OIDC operator's token. |
+| `--allow-mutations` | `RAVN_MCP_ALLOW_MUTATIONS` | off | Expose the approve/reject tools. Requires an admin or operator credential. |
 | `--listen ADDR` | `RAVN_MCP_LISTEN` | *(stdio)* | Serve Streamable HTTP at `/mcp` instead of stdio. `ADDR` is `ip:port` (an IP address; host names such as `localhost` are refused), or a bare port meaning `127.0.0.1:<port>`. |
 | `--http-tokens-file PATH` | `RAVN_MCP_HTTP_TOKENS_FILE` | *(none)* | The callers' tokens (see [Setup: HTTP](#setup-http)). Required with `--listen`. Unrelated to `--token-file`. |
 | `--allowed-hosts LIST` | `RAVN_MCP_ALLOWED_HOSTS` | `localhost,127.0.0.1,::1` | Comma list of accepted `Host` names; other hosts get 403. Required when `ADDR` is not loopback. |
@@ -80,7 +80,8 @@ env var, which wins over the default):
 
 The bearer token maps to a role on the control plane via `RAVN_ADMIN_TOKEN` /
 `RAVN_VIEWER_TOKEN` (or your portal OIDC groups). Safe (read) methods need a
-viewer; mutating methods need admin. If the control plane has auth disabled, no
+viewer; approve and reject need an operator or admin (#245); other mutating
+methods need admin. If the control plane has auth disabled, no
 token is required.
 
 ---

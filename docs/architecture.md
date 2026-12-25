@@ -119,8 +119,12 @@ boilerplate) and plain HTTPS+WebSocket (simplest, used as the M0 fallback).
     and a subject suffix matching `agent_id`; holders of the NATS password (or
     local processes on a NixOS control plane with default loopback NATS) can
     still publish as any agent.
-  - **Users** authenticate via OIDC (Authelia/Keycloak) or static
-    admin/viewer bearer tokens. The API refuses to start on a non-loopback
+  - **Users** authenticate via OIDC (Authelia/Keycloak), whose admin,
+    operator and viewer groups map to roles, or static admin and viewer bearer
+    tokens. Operators may approve and reject remediations; only admins change
+    settings, control and agents. `RAVN_SECOND_APPROVER_TIER` makes proposals
+    at or above a tier need two different approvers
+    (see `SECURITY.md`). The API refuses to start on a non-loopback
     address with no authentication configured, unless `RAVN_INSECURE_NO_AUTH=1`
     is set for development (#169). The JWKS is loaded once at startup; runtime
     refresh is planned ([#215](https://github.com/olafkfreund/ravn-agents/issues/215)).

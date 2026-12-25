@@ -756,6 +756,7 @@ fn decision_state_tag(d: &Decision) -> &'static str {
         Decision::Pending => "pending",
         Decision::Approved { .. } => "approved",
         Decision::Rejected { .. } => "rejected",
+        Decision::Expired { .. } => "expired",
     }
 }
 
@@ -771,6 +772,8 @@ pub enum Decided {
     NotPending,
     /// The fleet is frozen; nothing changed.
     Frozen,
+    /// Older than the proposal limit: marked expired, nothing run.
+    Expired,
 }
 
 /// Outcome of an agent's report.
@@ -864,6 +867,77 @@ async fn release_fault(conn: &mut PgConnection, proposal_id: Uuid) -> anyhow::Re
         .await
         .context("releasing pending fault")?;
     Ok(())
+}
+
+/// Expire pending proposals older than `ttl_secs` (#208): `only` one, or all.
+/// One statement marks the record, releases its fault and appends `expired`
+/// to the history. A concurrent decision on the same row wins or loses as a
+/// whole: the row lock, then `decision_state` is read again. Returns how many.
+pub async fn expire_proposals(
+    conn: &mut PgConnection,
+    ttl_secs: i64,
+    only: Option<Uuid>,
+) -> anyhow::Result<u64> {
+    let decision = Decision::Expired { at: Utc::now() };
+    let n = sqlx::query(
+        "WITH gone AS (
+             UPDATE remediation_records
+             SET    decision_state = 'expired', decision_json = $1, updated_at = now()
+             WHERE  decision_state = 'pending'
+               AND  proposal_created_at < now() - make_interval(secs => $2::double precision)
+               AND  ($3::uuid IS NULL OR proposal_id = $3)
+             RETURNING proposal_id, proposal_created_at
+         ), released AS (
+             DELETE FROM pending_faults WHERE proposal_id IN (SELECT proposal_id FROM gone)
+         )
+         INSERT INTO remediation_transitions
+             (proposal_id, proposal_created_at, kind, actor, detail)
+         SELECT proposal_id, proposal_created_at, 'expired', 'system',
+                jsonb_build_object('ttl_secs', $2::bigint)
+         FROM gone",
+    )
+    .bind(sqlx::types::Json(&decision))
+    .bind(ttl_secs as f64)
+    .bind(only)
+    .execute(conn)
+    .await
+    .context("expiring pending proposals")?
+    .rows_affected();
+    Ok(n)
+}
+
+/// Why a proposal cannot be decided: unknown, expired, or already decided.
+async fn not_pending(pool: &PgPool, proposal_id: Uuid) -> anyhow::Result<Decided> {
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT decision_state FROM remediation_records WHERE proposal_id = $1")
+            .bind(proposal_id)
+            .fetch_optional(pool)
+            .await
+            .context("reading decision state")?;
+    Ok(match state.as_deref() {
+        None => Decided::NotFound,
+        Some("expired") => Decided::Expired,
+        Some(_) => Decided::NotPending,
+    })
+}
+
+/// Why the proposal can no longer be decided, or `None` while it is pending;
+/// one past the limit is marked first.
+pub async fn proposal_closed(
+    pool: &PgPool,
+    proposal_id: Uuid,
+    ttl_secs: i64,
+) -> anyhow::Result<Option<Decided>> {
+    expire_proposals(&mut *pool.acquire().await?, ttl_secs, Some(proposal_id)).await?;
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM remediation_records
+                        WHERE proposal_id = $1 AND decision_state = 'pending')",
+    )
+    .bind(proposal_id)
+    .fetch_one(pool)
+    .await
+    .context("reading decision state")?;
+    Ok(if pending { None } else { Some(not_pending(pool, proposal_id).await?) })
 }
 
 /// Insert the record row. `false` if this proposal already has one.
@@ -1008,6 +1082,7 @@ pub async fn approve_remediation(
     pool: &PgPool,
     proposal_id: Uuid,
     envelope: &CommandEnvelope,
+    proposal_ttl_secs: i64,
 ) -> anyhow::Result<Decided> {
     let decision = Decision::Approved { by: envelope.approval_ref.clone() };
     let mut tx = pool.begin().await?;
@@ -1019,6 +1094,11 @@ pub async fn approve_remediation(
             .context("reading control state")?;
     if frozen == Some(true) {
         return Ok(Decided::Frozen);
+    }
+    // Same transaction, so the same `now()` as the approval below.
+    if expire_proposals(&mut tx, proposal_ttl_secs, Some(proposal_id)).await? > 0 {
+        tx.commit().await?;
+        return Ok(Decided::Expired);
     }
     let created_at: Option<DateTime<Utc>> = sqlx::query_scalar(
         r#"
@@ -1042,7 +1122,9 @@ pub async fn approve_remediation(
     .await
     .context("approving remediation")?;
     let Some(created_at) = created_at else {
-        return Ok(Decided::NotPending);
+        // Give the connection back before taking another one.
+        tx.rollback().await?;
+        return not_pending(pool, proposal_id).await;
     };
     let key = (proposal_id, created_at);
     release_fault(&mut tx, proposal_id).await?;
@@ -1083,8 +1165,7 @@ pub async fn reject_remediation(
     let Some(created_at) = created_at else {
         // Give the connection back before taking another one.
         tx.rollback().await?;
-        let exists = remediation_proposal(pool, proposal_id).await?.is_some();
-        return Ok(if exists { Decided::NotPending } else { Decided::NotFound });
+        return not_pending(pool, proposal_id).await;
     };
     release_fault(&mut tx, proposal_id).await?;
     let detail = serde_json::to_value(&decision)?;
@@ -1433,6 +1514,7 @@ mod tests {
             decision_state_tag(&Decision::Rejected { by: "x".into(), at: Utc::now(), reason: None }),
             "rejected"
         );
+        assert_eq!(decision_state_tag(&Decision::Expired { at: Utc::now() }), "expired");
     }
 
     /// A pool on a new schema of the live database: these tests replace and

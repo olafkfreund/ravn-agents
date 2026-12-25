@@ -133,6 +133,8 @@ Detection closes the loop, under human control by default. The cycle is
 
 - **Prepare.** A detected fault is matched against a curated, typed **remediation
   template** (TOML); the control plane emits a *proposal* with a risk tier.
+  A proposal nobody decides expires after `RAVN_PROPOSAL_TTL_SECS` (default 1 hour)
+  and is never run (#208).
 - **Act.** On approval the control plane mints an **Ed25519-signed** `CommandEnvelope`.
   The agent pulls it, verifies the signature against a pinned key, and hands it to a
   **privileged actuator** running under privilege separation. The actuator executes

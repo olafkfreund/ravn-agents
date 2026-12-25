@@ -66,6 +66,9 @@ pub struct Config {
     /// How long (seconds) a signed command stays valid. `RAVN_COMMAND_TTL_SECS`,
     /// default 300.
     pub command_ttl_secs: i64,
+    /// How long (seconds) a proposal may wait for a decision before it expires (#208).
+    /// `RAVN_PROPOSAL_TTL_SECS`, default 3600, at least 60.
+    pub proposal_ttl_secs: i64,
     /// Directory for the remediation knowledge base (#118). `RAVN_KB_DIR`. When
     /// unset the KB is disabled (no retrospective writing, recall, or gap
     /// tracking) — P1 behaviour is unchanged.
@@ -328,6 +331,14 @@ fn event_retention_days(raw: Option<String>) -> anyhow::Result<u32> {
     })
 }
 
+/// `RAVN_PROPOSAL_TTL_SECS`: unset or unparsable means the default; never under a minute.
+/// Nor over ten years: Postgres cannot subtract much more than that from `now()`.
+fn proposal_ttl_secs(raw: Option<String>) -> i64 {
+    raw.and_then(|v| v.parse().ok())
+        .unwrap_or(crate::remediation::DEFAULT_PROPOSAL_TTL_SECS)
+        .clamp(60, 10 * 365 * 86_400)
+}
+
 fn validate_auth(
     bind: SocketAddr,
     has_admin: bool,
@@ -384,6 +395,7 @@ impl Config {
             .and_then(|v| v.parse().ok())
             .unwrap_or(300)
             .max(1);
+        let proposal_ttl_secs = proposal_ttl_secs(std::env::var("RAVN_PROPOSAL_TTL_SECS").ok());
         let kb_dir = token("RAVN_KB_DIR");
 
         let policy = PolicyConfig {
@@ -446,6 +458,7 @@ impl Config {
             command_previous_keys_dir,
             templates_dir,
             command_ttl_secs,
+            proposal_ttl_secs,
             kb_dir,
             policy,
             rate_limit_capacity,
@@ -646,6 +659,17 @@ mod tests {
             let error = format!("{:#}", event_retention_days(Some(raw.into())).unwrap_err());
             assert!(error.contains("RAVN_EVENT_RETENTION_DAYS"), "{raw:?}: {error}");
         }
+    }
+
+    #[test]
+    fn proposal_ttl_defaults_and_has_a_floor() {
+        let ttl = |raw: Option<&str>| proposal_ttl_secs(raw.map(str::to_string));
+        assert_eq!(ttl(None), 3600);
+        assert_eq!(ttl(Some("soon")), 3600);
+        assert_eq!(ttl(Some("5400")), 5400);
+        assert_eq!(ttl(Some("5")), 60);
+        assert_eq!(ttl(Some("-1")), 60);
+        assert_eq!(ttl(Some("9223372036854775807")), 315_360_000);
     }
 
     #[test]

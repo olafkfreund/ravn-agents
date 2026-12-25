@@ -11,11 +11,16 @@
 //! (the controller #55 and node-agent #56) can present their projected token
 //! instead of publishing to an unauthenticated NATS subject.
 
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
+use std::time::{Duration, Instant};
+
 use anyhow::{anyhow, Context};
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use serde_json::Value;
+use uuid::Uuid;
 
 /// API access role (#26). Safe methods need a viewer; mutating methods need
 /// admin.
@@ -241,6 +246,74 @@ fn extract_groups(claims: &Value, claim: &str) -> Vec<String> {
             s.split([',', ' ']).filter(|t| !t.is_empty()).map(str::to_string).collect()
         }
         _ => Vec::new(),
+    }
+}
+
+const MAX_LOOKUP_ENTRIES: usize = 4096;
+const LOOKUP_BURST: f64 = 20.0;
+const LOOKUP_REFILL_PER_SEC: f64 = 1.0;
+const DENIED_WARN_WINDOW: Duration = Duration::from_secs(60);
+const MAX_DENIED_ENTRIES: usize = 256;
+
+fn throttle_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let [a, b, c, d, ..] = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+        }
+    }
+}
+
+/// Per-source lookup throttle and denied-request warning cap for agent auth
+/// (#181, #174).
+#[derive(Default)]
+pub struct AuthThrottle {
+    lookups: HashMap<IpAddr, crate::state::TokenBucket>,
+    denied: HashMap<Uuid, Instant>,
+}
+
+impl AuthThrottle {
+    pub fn take(&mut self, ip: IpAddr) -> bool {
+        let key = throttle_key(ip);
+        if !self.lookups.contains_key(&key) && self.lookups.len() >= MAX_LOOKUP_ENTRIES {
+            // shortcut: evict an arbitrary entry at the 4096-entry cap instead of LRU.
+            if let Some(&evict) = self.lookups.keys().next() {
+                self.lookups.remove(&evict);
+            }
+        }
+        self.lookups
+            .entry(key)
+            .or_insert_with(|| crate::state::TokenBucket::new(LOOKUP_BURST, LOOKUP_REFILL_PER_SEC))
+            .consume(1.0)
+    }
+
+    pub fn refund(&mut self, ip: IpAddr) {
+        let key = throttle_key(ip);
+        if let Some(bucket) = self.lookups.get_mut(&key) {
+            bucket.consume(-1.0);
+        }
+    }
+
+    /// A request without a bearer skips the lookup throttle, so it may fill only
+    /// half the table and cannot hide the warnings for agents that present one.
+    pub fn warn_denied(&mut self, agent_id: Uuid, has_bearer: bool) -> bool {
+        let now = Instant::now();
+        if self
+            .denied
+            .get(&agent_id)
+            .is_some_and(|&at| now.saturating_duration_since(at) < DENIED_WARN_WINDOW)
+        {
+            return false;
+        }
+        self.denied
+            .retain(|_, &mut at| now.saturating_duration_since(at) < DENIED_WARN_WINDOW);
+        let cap = if has_bearer { MAX_DENIED_ENTRIES } else { MAX_DENIED_ENTRIES / 2 };
+        if self.denied.len() >= cap {
+            return false;
+        }
+        self.denied.insert(agent_id, now);
+        true
     }
 }
 
@@ -473,5 +546,99 @@ fv0uzdhEI+5TFOnO7jqhncO6
             "exp": exp, "groups": ["ravn-admins"],
         }));
         assert!(user_auth(Some("ravn-admins"), None).authorize(&token).is_err());
+    }
+
+    // --- auth throttle (#181, #174) ---
+
+    #[test]
+    fn throttle_blocks_after_burst_per_address() {
+        let mut t = AuthThrottle::default();
+        let a: IpAddr = "192.0.2.1".parse().unwrap();
+        let b: IpAddr = "192.0.2.2".parse().unwrap();
+        for _ in 0..20 {
+            assert!(t.take(a));
+        }
+        assert!(!t.take(a));
+        assert!(t.take(b));
+    }
+
+    #[test]
+    fn throttle_refund_keeps_valid_clients() {
+        let mut t = AuthThrottle::default();
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        for _ in 0..100 {
+            assert!(t.take(ip));
+            t.refund(ip);
+        }
+    }
+
+    #[test]
+    fn throttle_groups_ipv6_by_64() {
+        let mut t = AuthThrottle::default();
+        let a1: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let a2: IpAddr = "2001:db8:1:2::2".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        for _ in 0..20 {
+            assert!(t.take(a1));
+        }
+        assert!(!t.take(a2));
+        assert!(t.take(other));
+    }
+
+    #[test]
+    fn throttle_ipv4_mapped_addresses_stay_distinct() {
+        let mut t = AuthThrottle::default();
+        let mapped1: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+        let mapped2: IpAddr = "::ffff:10.0.0.2".parse().unwrap();
+        let plain1: IpAddr = "10.0.0.1".parse().unwrap();
+        for _ in 0..20 {
+            assert!(t.take(mapped1));
+        }
+        assert!(t.take(mapped2));
+        assert!(!t.take(plain1));
+    }
+
+    #[test]
+    fn throttle_map_is_bounded() {
+        let mut t = AuthThrottle::default();
+        for i in 0u32..5000 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from((10u32 << 24) | i));
+            t.take(ip);
+        }
+        assert!(!t.lookups.is_empty());
+        assert!(t.lookups.len() <= 4096);
+    }
+
+    #[test]
+    fn throttle_warn_once_per_id_and_capped() {
+        let mut t = AuthThrottle::default();
+        let id = Uuid::from_u128(1);
+        assert!(t.warn_denied(id, true));
+        assert!(!t.warn_denied(id, true));
+
+        let mut t = AuthThrottle::default();
+        let logged = (1u128..=300)
+            .filter(|&n| t.warn_denied(Uuid::from_u128(n), true))
+            .count();
+        assert_eq!(logged, 256);
+
+        // Requests without a bearer leave half the table free.
+        let mut t = AuthThrottle::default();
+        let logged = (1u128..=300)
+            .filter(|&n| t.warn_denied(Uuid::from_u128(n), false))
+            .count();
+        assert_eq!(logged, 128);
+        assert!(t.warn_denied(Uuid::from_u128(1000), true));
+    }
+
+    #[test]
+    fn throttle_warn_again_after_window() {
+        let mut t = AuthThrottle::default();
+        let old = Instant::now().checked_sub(DENIED_WARN_WINDOW).unwrap();
+        for n in 0..MAX_DENIED_ENTRIES as u128 {
+            t.denied.insert(Uuid::from_u128(n), old);
+        }
+        assert!(t.warn_denied(Uuid::from_u128(0), true));
+        assert_eq!(t.denied.len(), 1, "expired entries are dropped");
     }
 }

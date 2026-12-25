@@ -82,8 +82,9 @@ boilerplate) and plain HTTPS+WebSocket (simplest, used as the M0 fallback).
 ## Control plane — `ravn-server` (Rust + Axum)
 
 - Subscribes to NATS, validates, persists to **PostgreSQL** (SQLx); messages in a
-  table range-partitioned on `occurred_at`. Today it has one catch-all partition
-  and nothing prunes it; time-bucketed partitions and retention are planned
+  table range-partitioned by day on `occurred_at`. An hourly task creates the
+  next days' partitions and drops whole partitions older than
+  `RAVN_EVENT_RETENTION_DAYS` (`0` keeps events forever)
   ([#211](https://github.com/olafkfreund/ravn-agents/issues/211)).
 - Domain: **Agents** (registry, last-seen, health), **Events/Messages**,
   **Categories** (user-defined tags + a chosen grouping dimension for the diagram),

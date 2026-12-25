@@ -85,6 +85,9 @@ pub struct Config {
     pub rate_limit_capacity: f64,
     /// Refill rate of the token bucket rate limiter for HTTP ingest (tokens/sec).
     pub rate_limit_refill_rate: f64,
+    /// Days of events to keep (#211). `RAVN_EVENT_RETENTION_DAYS`, default
+    /// 30; `0` keeps events forever. Counted in whole UTC days.
+    pub event_retention_days: u32,
 }
 
 /// Remediation policy-engine configuration (#116). When no policy file is set,
@@ -333,6 +336,15 @@ fn nats_auth_from_env(
     }
 }
 
+/// Unset is 30 days. A typo must not turn "keep" into "delete": anything
+/// that is not a non-negative whole number is an error.
+fn event_retention_days(raw: Option<String>) -> anyhow::Result<u32> {
+    let Some(raw) = raw else { return Ok(30) };
+    raw.trim().parse().with_context(|| {
+        format!("RAVN_EVENT_RETENTION_DAYS must be a whole number of days (0 keeps events forever), got {raw:?}")
+    })
+}
+
 /// `RAVN_PROPOSAL_TTL_SECS`: unset or unparsable means the default; never under a minute.
 /// Nor over ten years: Postgres cannot subtract much more than that from `now()`.
 fn proposal_ttl_secs(raw: Option<String>) -> i64 {
@@ -431,6 +443,8 @@ impl Config {
             .and_then(|v| v.parse().ok())
             .unwrap_or(10.0);
 
+        let event_retention_days = event_retention_days(token("RAVN_EVENT_RETENTION_DAYS"))?;
+
         validate_auth(
             bind,
             admin_token.is_some(),
@@ -466,6 +480,7 @@ impl Config {
             policy,
             rate_limit_capacity,
             rate_limit_refill_rate,
+            event_retention_days,
         })
     }
 
@@ -650,6 +665,18 @@ pub fn is_airgapped() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_retention_days_default_zero_and_garbage() {
+        assert_eq!(event_retention_days(None).unwrap(), 30);
+        for (raw, days) in [("0", 0), ("90", 90), (" 7 ", 7)] {
+            assert_eq!(event_retention_days(Some(raw.into())).unwrap(), days, "{raw:?}");
+        }
+        for raw in ["30d", "-1", "1.5"] {
+            let error = format!("{:#}", event_retention_days(Some(raw.into())).unwrap_err());
+            assert!(error.contains("RAVN_EVENT_RETENTION_DAYS"), "{raw:?}: {error}");
+        }
+    }
 
     #[test]
     fn proposal_ttl_defaults_and_has_a_floor() {

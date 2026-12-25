@@ -21,7 +21,7 @@ mod state;
 use anyhow::Context;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
-use crate::auth::{IngestAuth, TokenReviewValidator, UserAuth};
+use crate::auth::{IngestAuth, Jwks, TokenReviewValidator, UserAuth};
 use crate::config::{Config, IngestAuthConfig, JwksSource, OidcConfig};
 use crate::state::{AppState, OidcPublic};
 
@@ -366,27 +366,31 @@ async fn expire_stale_proposals(store: std::sync::Arc<remediation::RemediationSt
 }
 
 /// Load the OIDC JWKS (from a URL or a file) and build the ingest-token
-/// validator. Fetched once at startup; rotating cluster signing keys requires
-/// a restart (acceptable for M0 — keys rotate on the order of months).
+/// validator. The set is read at the start and reloaded while the server
+/// runs (#215), so rotated cluster signing keys need no restart.
 async fn build_ingest_auth(cfg: &IngestAuthConfig) -> anyhow::Result<IngestAuth> {
-    let jwks_json = load_jwks(&cfg.jwks_source).await?;
-    IngestAuth::new(cfg.issuer.clone(), cfg.audience.clone(), &jwks_json)
+    let jwks = Jwks::load(cfg.jwks_source.clone(), auth::JWKS_REFRESH_EVERY, auth::JWKS_MIN_REFETCH).await?;
+    Ok(IngestAuth::new(cfg.issuer.clone(), cfg.audience.clone(), jwks))
 }
 
 /// Build the portal user OIDC validator from config (#26).
 async fn build_user_auth(cfg: &OidcConfig) -> anyhow::Result<UserAuth> {
-    let jwks_json = load_jwks(&cfg.jwks_source).await?;
-    UserAuth::new(
+    let jwks = Jwks::load(cfg.jwks_source.clone(), auth::JWKS_REFRESH_EVERY, auth::JWKS_MIN_REFETCH).await?;
+    Ok(UserAuth::new(
         cfg.issuer.clone(),
         Some(cfg.audience.clone()),
-        &jwks_json,
+        jwks,
         cfg.groups_claim.clone(),
         cfg.admin_group.clone(),
         cfg.viewer_group.clone(),
-    )
+    ))
 }
 
-/// Load a JWKS document from a URL (fetched at startup) or a local file.
+/// Time limit of one JWKS request, at the start and for every reload (#215).
+const JWKS_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Load a JWKS document from a URL or a local file. Called at the start and
+/// for every reload (#215).
 ///
 /// When `RAVN_AIRGAPPED=1` is set the URL variant is rejected at startup rather
 /// than silently making an outbound HTTPS call — the operator must supply the
@@ -402,7 +406,12 @@ async fn load_jwks(source: &JwksSource) -> anyhow::Result<String> {
         }
     }
     match source {
-        JwksSource::Url(url) => reqwest::get(url)
+        JwksSource::Url(url) => reqwest::Client::builder()
+            .timeout(JWKS_FETCH_TIMEOUT)
+            .build()
+            .context("building the JWKS HTTP client")?
+            .get(url)
+            .send()
             .await
             .with_context(|| format!("fetching JWKS from {url}"))?
             .error_for_status()
@@ -410,6 +419,8 @@ async fn load_jwks(source: &JwksSource) -> anyhow::Result<String> {
             .text()
             .await
             .context("reading JWKS response body"),
+        // shortcut: a blocking read of a small local file on a runtime thread;
+        // use spawn_blocking if a JWKS file may sit on a slow mount.
         JwksSource::File(path) => {
             std::fs::read_to_string(path).with_context(|| format!("reading JWKS file {path}"))
         }

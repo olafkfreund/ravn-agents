@@ -204,6 +204,11 @@ RAVN_INGEST_AUDIENCE=ravn
 RAVN_INGEST_ALLOW="system:serviceaccount:ravn-system:ravn-controller=prod-eu;system:serviceaccount:ravn-system:ravn-node-agent=*"
 ```
 
+The server reads the JWKS when it starts, every five minutes, and when a token
+names a signing key it does not know, so a key rotation in the cluster needs
+no restart of `ravn-server`. If the endpoint cannot be reached later, the keys
+read last stay in use.
+
 If the JWKS endpoint is not reachable from the external control plane, enable
 the TokenReview fallback:
 

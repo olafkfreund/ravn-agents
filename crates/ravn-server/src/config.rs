@@ -158,9 +158,10 @@ pub struct IngestAuthConfig {
     /// Expected audience on presented tokens. `RAVN_INGEST_AUDIENCE`,
     /// default `ravn`.
     pub audience: String,
-    /// Where to load the OIDC JWKS document from: a URL fetched at startup
+    /// Where to load the OIDC JWKS document from: a URL
     /// (`RAVN_INGEST_OIDC_JWKS_URL`) or a local file
-    /// (`RAVN_INGEST_OIDC_JWKS_FILE`).
+    /// (`RAVN_INGEST_OIDC_JWKS_FILE`), fetched at startup and reloaded while
+    /// the server runs.
     pub jwks_source: JwksSource,
 }
 
@@ -287,9 +288,9 @@ fn ingest_allow_from_env(
 /// Source of the OIDC JWKS document.
 #[derive(Debug, Clone)]
 pub enum JwksSource {
-    /// Fetch over HTTPS at startup.
+    /// Fetch over HTTPS at startup and reload while the server runs.
     Url(String),
-    /// Read from a local file (e.g. a mounted ConfigMap).
+    /// Read from a local file (e.g. a mounted ConfigMap), on the same schedule.
     File(String),
 }
 

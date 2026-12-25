@@ -13,14 +13,17 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
-use jsonwebtoken::jwk::JwkSet;
+use jsonwebtoken::jwk::{Jwk, JwkSet};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
+
+use crate::config::JwksSource;
 
 /// API access role (#26). Safe methods need a viewer; mutating methods need
 /// admin.
@@ -30,17 +33,97 @@ pub enum Role {
     Admin,
 }
 
+/// How often a JWKS is reloaded from its source (#215).
+pub const JWKS_REFRESH_EVERY: Duration = Duration::from_secs(300);
+/// Least time between a reload and one that an unknown `kid` asks for.
+pub const JWKS_MIN_REFETCH: Duration = Duration::from_secs(60);
+
+/// An IdP's signing keys, reloaded from their source while the server
+/// runs (#215). A failed reload keeps the last good set.
+pub struct Jwks {
+    /// `None`: a fixed set (tests).
+    source: Option<JwksSource>,
+    keys: RwLock<JwkSet>,
+    /// When the last reload started. The lock lets one reload run at a time.
+    reloaded: tokio::sync::Mutex<Option<Instant>>,
+    min_refetch: Duration,
+}
+
+fn parse_jwks(json: &str) -> anyhow::Result<JwkSet> {
+    let jwks: JwkSet = serde_json::from_str(json).context("parsing OIDC JWKS")?;
+    if jwks.keys.is_empty() {
+        return Err(anyhow!("OIDC JWKS contains no keys"));
+    }
+    Ok(jwks)
+}
+
+impl Jwks {
+    /// Read the set (an error here stops the start) and reload it every
+    /// `every` from then on.
+    pub async fn load(source: JwksSource, every: Duration, min_refetch: Duration) -> anyhow::Result<Arc<Self>> {
+        let keys = RwLock::new(parse_jwks(&crate::load_jwks(&source).await?)?);
+        let jwks = Arc::new(Self { source: Some(source), keys, reloaded: Default::default(), min_refetch });
+        // Weak: the task ends once the validators that own the set are gone.
+        let periodic = Arc::downgrade(&jwks);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(jwks) = periodic.upgrade() else { break };
+                jwks.reload(Duration::ZERO).await;
+            }
+        });
+        Ok(jwks)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixed(json: &str) -> Arc<Self> {
+        let keys = RwLock::new(parse_jwks(json).unwrap());
+        Arc::new(Self { source: None, keys, reloaded: Default::default(), min_refetch: Duration::ZERO })
+    }
+
+    fn key(&self, kid: &str) -> Option<Jwk> {
+        self.keys.read().expect("JWKS lock poisoned").find(kid).cloned()
+    }
+
+    /// Reload from the source unless a reload started less than `min_age` ago.
+    async fn reload(&self, min_age: Duration) {
+        let Some(source) = &self.source else { return };
+        // A request that waited here finds the fresh set and a recent time.
+        let mut reloaded = self.reloaded.lock().await;
+        if reloaded.is_some_and(|at| at.elapsed() < min_age) {
+            return;
+        }
+        // Before the read: a client can drop its request, and this future
+        // with it, while the read runs. That read must count too.
+        // shortcut: a dropped read loads nothing, so a new key then waits for
+        // `min_age` or the periodic reload; spawn the read if that matters.
+        *reloaded = Some(Instant::now());
+        match crate::load_jwks(source).await.and_then(|json| parse_jwks(&json)) {
+            Ok(keys) => *self.keys.write().expect("JWKS lock poisoned") = keys,
+            Err(error) => tracing::warn!(
+                error = format!("{error:#}"),
+                "JWKS reload failed; keeping the last good set"
+            ),
+        }
+    }
+}
+
 /// Verify a JWT's RS256 signature against `jwks`, plus issuer (and audience
 /// when given), returning its claims. `alg` is pinned to RS256 rather than
 /// trusting the header (avoids algorithm-confusion attacks). Shared by the
-/// agent ServiceAccount path (#57) and the user OIDC path (#26).
-fn verify(jwks: &JwkSet, issuer: &str, audience: Option<&str>, token: &str) -> anyhow::Result<Value> {
+/// agent ServiceAccount path (#57) and the user OIDC path (#26). A `kid` that
+/// is not in the set reloads the set once, at most once per `min_refetch`.
+async fn verify(jwks: &Jwks, issuer: &str, audience: Option<&str>, token: &str) -> anyhow::Result<Value> {
     let header = decode_header(token).context("decoding token header")?;
     let kid = header.kid.context("token has no `kid`")?;
-    let jwk = jwks
-        .find(&kid)
-        .ok_or_else(|| anyhow!("no JWKS key matches token `kid` {kid}"))?;
-    let key = DecodingKey::from_jwk(jwk).context("building decoding key from JWK")?;
+    let mut jwk = jwks.key(&kid);
+    if jwk.is_none() {
+        // The IdP may have rotated its keys (#215).
+        jwks.reload(jwks.min_refetch).await;
+        jwk = jwks.key(&kid);
+    }
+    let jwk = jwk.ok_or_else(|| anyhow!("no JWKS key matches token `kid` {kid}"))?;
+    let key = DecodingKey::from_jwk(&jwk).context("building decoding key from JWK")?;
 
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_issuer(&[issuer]);
@@ -60,28 +143,25 @@ pub struct SaClaims {
     pub sub: String,
 }
 
-/// Validates ServiceAccount JWTs against a fixed issuer/audience and JWKS.
+/// Validates ServiceAccount JWTs against a fixed issuer/audience and the
+/// issuer's JWKS.
 pub struct IngestAuth {
     issuer: String,
     audience: String,
-    jwks: JwkSet,
+    jwks: Arc<Jwks>,
 }
 
 impl IngestAuth {
-    /// Build a validator from an issuer, expected audience, and the JWKS JSON
-    /// document served at the issuer's `jwks_uri`.
-    pub fn new(issuer: String, audience: String, jwks_json: &str) -> anyhow::Result<Self> {
-        let jwks: JwkSet = serde_json::from_str(jwks_json).context("parsing OIDC JWKS")?;
-        if jwks.keys.is_empty() {
-            return Err(anyhow!("OIDC JWKS contains no keys"));
-        }
-        Ok(Self { issuer, audience, jwks })
+    /// Build a validator from an issuer, expected audience, and the JWKS
+    /// served at the issuer's `jwks_uri`.
+    pub fn new(issuer: String, audience: String, jwks: Arc<Jwks>) -> Self {
+        Self { issuer, audience, jwks }
     }
 
     /// Verify a bearer token's signature, issuer, audience, and expiry,
     /// returning its claims. Any failure is an authentication error.
-    pub fn validate(&self, token: &str) -> anyhow::Result<SaClaims> {
-        let claims = verify(&self.jwks, &self.issuer, Some(&self.audience), token)?;
+    pub async fn validate(&self, token: &str) -> anyhow::Result<SaClaims> {
+        let claims = verify(&self.jwks, &self.issuer, Some(&self.audience), token).await?;
         let sub = claims
             .get("sub")
             .and_then(Value::as_str)
@@ -186,7 +266,7 @@ pub struct UserAuth {
     issuer: String,
     /// Expected audience (the OIDC client id). `None` skips the aud check.
     audience: Option<String>,
-    jwks: JwkSet,
+    jwks: Arc<Jwks>,
     /// Claim holding the user's group memberships (default `groups`).
     groups_claim: String,
     /// Group whose members get [`Role::Admin`].
@@ -200,23 +280,19 @@ impl UserAuth {
     pub fn new(
         issuer: String,
         audience: Option<String>,
-        jwks_json: &str,
+        jwks: Arc<Jwks>,
         groups_claim: String,
         admin_group: Option<String>,
         viewer_group: Option<String>,
-    ) -> anyhow::Result<Self> {
-        let jwks: JwkSet = serde_json::from_str(jwks_json).context("parsing OIDC JWKS")?;
-        if jwks.keys.is_empty() {
-            return Err(anyhow!("OIDC JWKS contains no keys"));
-        }
-        Ok(Self { issuer, audience, jwks, groups_claim, admin_group, viewer_group })
+    ) -> Self {
+        Self { issuer, audience, jwks, groups_claim, admin_group, viewer_group }
     }
 
     /// Verify a user's token and resolve their role. `Err` means the token is
     /// invalid; `Ok(None)` means a valid user who is not authorized for any
     /// role (authenticated but not in an allowed group).
-    pub fn authorize(&self, token: &str) -> anyhow::Result<Option<(Role, String)>> {
-        let claims = verify(&self.jwks, &self.issuer, self.audience.as_deref(), token)?;
+    pub async fn authorize(&self, token: &str) -> anyhow::Result<Option<(Role, String)>> {
+        let claims = verify(&self.jwks, &self.issuer, self.audience.as_deref(), token).await?;
         let subject = ["email", "preferred_username", "sub"].into_iter()
             .find_map(|key| claims.get(key)?.as_str().filter(|s| !s.is_empty()))
             .ok_or_else(|| anyhow!("missing OIDC subject"))?.to_owned();
@@ -322,6 +398,8 @@ pub(crate) mod tests {
     use super::*;
     use jsonwebtoken::{encode, EncodingKey, Header};
     use serde::Serialize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     // A throwaway RSA-2048 keypair generated for tests only, with its matching
     // JWK (kid `ravn-test-key`). Lets us exercise the real from_jwk + RS256
@@ -357,10 +435,44 @@ fv0uzdhEI+5TFOnO7jqhncO6
 
     const TEST_JWK_N: &str = "2GjvK_fOVsi3b7hC4hB9BT07GfkG0l7pefrt1FDBoX9LPOCVOAWasNMTHLF2AI_JpzNxui4_HS66hdaqLReMPIJNrCcmDYMURsBigeoiz1H6_Je3KD1P5W_mY6kekvxiSjZl4w0PIUtUv3myjujL5vpEWr_N3YvZI6TcgSh8MpVQ5dnwxVqMORC3l61GBtE0WjV9oS4vrRtGM9Zrw1Xo0H-Zd7VADed_tOTg6q_XiOYc_tY5GFC2caRnq9aIc4R0C_0CKLKqeWYCcZZMphsZrzHWDpel8YT2VcZ1ObAGloFEpApW6S5-Xh2GONR6Rh9Qe-A_hPGgqL7ZUXTvsI3xuw";
 
+    // A second throwaway keypair, for the reload tests (#215) only.
+    const TEST_RSA_PEM_2: &str = "-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCddt3kVWyDAfXA
+7nbMHDNvKQLDjTc4AAzQyPrHH1zUwFccEQdbymRUSgJ15ArnvJW+8qFiOhpNRrdO
+6/UZeA3zIgTx3ep2K55sQhkiWtxYV7gUKQWI55gPC0pCw4AoF4CibABBjxlRHPs6
+SfD1xor+DAjyENhlHjh5zGr4fdQ1EWVPjdZsOZ5XSuavPxiFgj5j+ucXXNxwupZr
+vHkxVjc74M1TwEsgUrpIntI7lsRMT32EoUMlrSD0+RTnQw1X5m4OY87HnqobUKwq
+FtV/xOhMFozOVQq3V3PTC+OWetn2ePHUlNGOXoNy5eXYSGvYWEj9z8NKAUgSKiCQ
+n0zPCU6LAgMBAAECggEAERzYSTaov/rC4isdnq8N6UMUDtErssVRSeYdrZg7TCUf
+EmjIsPFnl+rMe6gYhfjDxBMK9j7e7uOu4OqEd4vJkFEefR6jRXZratPVdsYDHlgM
+zvwU+DzwaeojMZWc5D6G90qKI0B8Ut61xYRAUKWOzhncEFqY+dxKl59fR2QoCiA5
+0p2TMMoU1guiOknmrlDv/gUuUlgdt6ai1Ken5UxxFuJA42KFLLs8uqnQuMeeGmqO
+GLj9tI0ZUIHDeEt7BEHsRd07bULa2KEbXp+JJV1NyLunYl2UDxrxRGoRuZJX3H8G
+pDq1oU3Yd/NDDy/+1r5YfdvqnXA5Eqvo9mvCmg1EOQKBgQDTMy3g++w05B4dm2lS
+0yTK2AVTCPXWjd6UWxMmaUCSHI3dgfcLfReOHq++7ms8vzPvvi8gYU6y4U6FdTxg
+T+88S3+Ch+FrQ543kyNtGDRg1ZYCdPcUKumJz9V8Fe7yBNQMfgwzfTUU/8Lc//i7
+8FSqSKC/20jVBgFfJ4GmeeioNQKBgQC+3azrls/T3IUQdq+4rW45zKOUVj/RkreX
+mkVPM2xKUWSCX4swvG/AwcM/J6IQCeEIHbmWb9+OF61XPXFeSe+ICGZgynI6XkIo
+HK/qJsEw5e86wgwUvYQNw2au39qIy71wrlGIj3xAv80zoBHvhfda1uhhO1DCNdqg
+wyC0P9RzvwKBgFKiUa8XooHHR2k6J2l6p4ieIOcuOFHsTEwrnkCHKfaBKZijgy+B
+kDfRFd5Ulqy7+uwws2ut5wbiVMCu8CKW4/npaEiANdisKjmAXnoO4F+K8hif/xRq
+/dkn8lWMl2MmNHl2z/tNX/mJYIrrtDyEefvuUsb+W27N3LeIU5f5VuiJAoGAb5MY
+rdPIhBoKM1ieWoAPynwFOAa/Ydy5tEb7s1PlPwCbl9cQgBn33h+m6nlZtLSBtwPh
+ZL7bWa4fp7sEVdE01DnM11IhOlu1oss6Ts/+6X3QvnGHLGypEH6kvR+hGYy4nnFY
+ulLemN9GrqIpOfL/aTvuNkC9cfqXZpkKujQCFvMCgYEAjZVFiYamxAAlylxNcqJk
+FW46zW8Uy13gti11kupcURfUQ14M+0ihvXko01h/H5WZfr2HqnEDrQolaEEQ3DRv
+dkKMvB20U+yjqysCwkjmAUiV198jat9Ly1bBtYTKUrthwNVKrCvjQOg9QHFbAw24
+Vt9vQvX6zgYn5uuF1opRQi0=
+-----END PRIVATE KEY-----";
+
+    const TEST_JWK_N_2: &str = "nXbd5FVsgwH1wO52zBwzbykCw403OAAM0Mj6xx9c1MBXHBEHW8pkVEoCdeQK57yVvvKhYjoaTUa3Tuv1GXgN8yIE8d3qdiuebEIZIlrcWFe4FCkFiOeYDwtKQsOAKBeAomwAQY8ZURz7Oknw9caK_gwI8hDYZR44ecxq-H3UNRFlT43WbDmeV0rmrz8YhYI-Y_rnF1zccLqWa7x5MVY3O-DNU8BLIFK6SJ7SO5bETE99hKFDJa0g9PkU50MNV-ZuDmPOx56qG1CsKhbVf8ToTBaMzlUKt1dz0wvjlnrZ9njx1JTRjl6DcuXl2Ehr2FhI_c_DSgFIEiogkJ9MzwlOiw";
+
+    fn jwks_json(kid: &str, n: &str) -> String {
+        format!(r#"{{"keys":[{{"kty":"RSA","use":"sig","kid":"{kid}","alg":"RS256","n":"{n}","e":"AQAB"}}]}}"#)
+    }
+
     fn test_jwks() -> String {
-        format!(
-            r#"{{"keys":[{{"kty":"RSA","use":"sig","kid":"ravn-test-key","alg":"RS256","n":"{TEST_JWK_N}","e":"AQAB"}}]}}"#
-        )
+        jwks_json("ravn-test-key", TEST_JWK_N)
     }
 
     #[derive(Serialize)]
@@ -371,11 +483,15 @@ fv0uzdhEI+5TFOnO7jqhncO6
         exp: usize,
     }
 
-    pub(crate) fn sign(claims: &Claims) -> String {
+    fn sign_with(pem: &str, kid: &str, claims: &impl Serialize) -> String {
         let mut header = Header::new(Algorithm::RS256);
-        header.kid = Some("ravn-test-key".to_string());
-        let key = EncodingKey::from_rsa_pem(TEST_RSA_PEM.as_bytes()).unwrap();
+        header.kid = Some(kid.to_string());
+        let key = EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
         encode(&header, claims, &key).unwrap()
+    }
+
+    pub(crate) fn sign(claims: &Claims) -> String {
+        sign_with(TEST_RSA_PEM, "ravn-test-key", claims)
     }
 
     pub(crate) fn claims(iss: &str, aud: &str, exp_offset: i64) -> Claims {
@@ -390,56 +506,53 @@ fv0uzdhEI+5TFOnO7jqhncO6
     }
 
     pub(crate) fn auth() -> IngestAuth {
-        IngestAuth::new("https://kube.test".into(), "ravn".into(), &test_jwks()).unwrap()
+        IngestAuth::new("https://kube.test".into(), "ravn".into(), Jwks::fixed(&test_jwks()))
     }
 
-    #[test]
-    fn accepts_a_valid_serviceaccount_token() {
+    #[tokio::test]
+    async fn accepts_a_valid_serviceaccount_token() {
         let token = sign(&claims("https://kube.test", "ravn", 600));
-        let c = auth().validate(&token).expect("a valid token must pass");
+        let c = auth().validate(&token).await.expect("a valid token must pass");
         assert_eq!(c.sub, "system:serviceaccount:ravn:ravn-controller");
     }
 
-    #[test]
-    fn rejects_wrong_audience() {
+    #[tokio::test]
+    async fn rejects_wrong_audience() {
         let token = sign(&claims("https://kube.test", "not-ravn", 600));
-        assert!(auth().validate(&token).is_err());
+        assert!(auth().validate(&token).await.is_err());
     }
 
-    #[test]
-    fn rejects_wrong_issuer() {
+    #[tokio::test]
+    async fn rejects_wrong_issuer() {
         let token = sign(&claims("https://evil.test", "ravn", 600));
-        assert!(auth().validate(&token).is_err());
+        assert!(auth().validate(&token).await.is_err());
     }
 
-    #[test]
-    fn rejects_expired_token() {
+    #[tokio::test]
+    async fn rejects_expired_token() {
         // Beyond jsonwebtoken's default 60s clock-skew leeway.
         let token = sign(&claims("https://kube.test", "ravn", -120));
-        assert!(auth().validate(&token).is_err());
+        assert!(auth().validate(&token).await.is_err());
     }
 
-    #[test]
-    fn rejects_token_with_unknown_kid() {
+    #[tokio::test]
+    async fn rejects_token_with_unknown_kid() {
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some("some-other-key".to_string());
         let key = EncodingKey::from_rsa_pem(TEST_RSA_PEM.as_bytes()).unwrap();
         let token = encode(&header, &claims("https://kube.test", "ravn", 600), &key).unwrap();
-        assert!(auth().validate(&token).is_err());
+        assert!(auth().validate(&token).await.is_err());
     }
 
-    #[test]
-    fn rejects_garbage() {
-        assert!(auth().validate("not.a.jwt").is_err());
+    #[tokio::test]
+    async fn rejects_garbage() {
+        assert!(auth().validate("not.a.jwt").await.is_err());
     }
 
     // --- user OIDC / RBAC (#26) ---
 
     fn sign_value(claims: &serde_json::Value) -> String {
-        let mut header = Header::new(Algorithm::RS256);
-        header.kid = Some("ravn-test-key".to_string());
-        let key = EncodingKey::from_rsa_pem(TEST_RSA_PEM.as_bytes()).unwrap();
-        encode(&header, claims, &key).unwrap()
+        sign_with(TEST_RSA_PEM, "ravn-test-key", claims)
     }
 
     fn user_token(groups: serde_json::Value) -> String {
@@ -457,30 +570,29 @@ fv0uzdhEI+5TFOnO7jqhncO6
         UserAuth::new(
             "https://idp.test".into(),
             Some("ravn-portal".into()),
-            &test_jwks(),
+            Jwks::fixed(&test_jwks()),
             "groups".into(),
             admin.map(str::to_string),
             viewer.map(str::to_string),
         )
-        .unwrap()
     }
 
-    #[test]
-    fn admin_group_member_is_admin() {
+    #[tokio::test]
+    async fn admin_group_member_is_admin() {
         let token = user_token(serde_json::json!(["staff", "ravn-admins"]));
-        let role = user_auth(Some("ravn-admins"), None).authorize(&token).unwrap();
+        let role = user_auth(Some("ravn-admins"), None).authorize(&token).await.unwrap();
         assert_eq!(role, Some((Role::Admin, "alice".into())));
     }
 
-    #[test]
-    fn non_admin_authenticated_user_is_viewer_by_default() {
+    #[tokio::test]
+    async fn non_admin_authenticated_user_is_viewer_by_default() {
         let token = user_token(serde_json::json!(["staff"]));
-        let role = user_auth(Some("ravn-admins"), None).authorize(&token).unwrap();
+        let role = user_auth(Some("ravn-admins"), None).authorize(&token).await.unwrap();
         assert_eq!(role, Some((Role::Viewer, "alice".into())));
     }
 
-    #[test]
-    fn user_subject_prefers_email_then_username_then_sub() {
+    #[tokio::test]
+    async fn user_subject_prefers_email_then_username_then_sub() {
         let auth = user_auth(None, None);
         let mut claims = serde_json::json!({
             "iss": "https://idp.test", "aud": "ravn-portal",
@@ -488,22 +600,22 @@ fv0uzdhEI+5TFOnO7jqhncO6
             "sub": "user-id", "preferred_username": "alice", "email": "alice@example.test"
         });
         for (key, expected) in [("email", "alice@example.test"), ("preferred_username", "alice"), ("sub", "user-id")] {
-            assert_eq!(auth.authorize(&sign_value(&claims)).unwrap(), Some((Role::Viewer, expected.into())));
+            assert_eq!(auth.authorize(&sign_value(&claims)).await.unwrap(), Some((Role::Viewer, expected.into())));
             claims.as_object_mut().unwrap().remove(key);
         }
-        assert!(auth.authorize(&sign_value(&claims)).is_err());
+        assert!(auth.authorize(&sign_value(&claims)).await.is_err());
     }
 
-    #[test]
-    fn viewer_group_gates_access() {
+    #[tokio::test]
+    async fn viewer_group_gates_access() {
         let token = user_token(serde_json::json!(["staff"]));
         // viewer_group required, user is not a member -> authenticated but no role.
-        let role = user_auth(Some("ravn-admins"), Some("ravn-viewers")).authorize(&token).unwrap();
+        let role = user_auth(Some("ravn-admins"), Some("ravn-viewers")).authorize(&token).await.unwrap();
         assert_eq!(role, None);
     }
 
-    #[test]
-    fn user_token_for_another_audience_is_rejected() {
+    #[tokio::test]
+    async fn user_token_for_another_audience_is_rejected() {
         // Audience confusion guard (#100): a token minted for a different
         // relying party at the same issuer must NOT authenticate here.
         let exp = (chrono::Utc::now().timestamp() + 600) as usize;
@@ -511,13 +623,13 @@ fv0uzdhEI+5TFOnO7jqhncO6
             "sub": "mallory", "iss": "https://idp.test", "aud": "some-other-app",
             "exp": exp, "groups": ["ravn-admins"],
         }));
-        assert!(user_auth(Some("ravn-admins"), None).authorize(&token).is_err());
+        assert!(user_auth(Some("ravn-admins"), None).authorize(&token).await.is_err());
     }
 
-    #[test]
-    fn space_separated_groups_claim_is_parsed() {
+    #[tokio::test]
+    async fn space_separated_groups_claim_is_parsed() {
         let token = user_token(serde_json::json!("staff ravn-admins"));
-        let role = user_auth(Some("ravn-admins"), None).authorize(&token).unwrap();
+        let role = user_auth(Some("ravn-admins"), None).authorize(&token).await.unwrap();
         assert_eq!(role, Some((Role::Admin, "alice".into())));
     }
 
@@ -537,15 +649,235 @@ fv0uzdhEI+5TFOnO7jqhncO6
         assert_eq!(r.status.error.as_deref(), Some("invalid bearer token"));
     }
 
-    #[test]
-    fn user_token_with_bad_signature_is_rejected() {
+    #[tokio::test]
+    async fn user_token_with_bad_signature_is_rejected() {
         // Wrong issuer fails verification regardless of groups.
         let exp = (chrono::Utc::now().timestamp() + 600) as usize;
         let token = sign_value(&serde_json::json!({
             "sub": "mallory", "iss": "https://evil.test", "aud": "ravn-portal",
             "exp": exp, "groups": ["ravn-admins"],
         }));
-        assert!(user_auth(Some("ravn-admins"), None).authorize(&token).is_err());
+        assert!(user_auth(Some("ravn-admins"), None).authorize(&token).await.is_err());
+    }
+
+    // --- JWKS reload (#215) ---
+
+    const KID: &str = "ravn-test-key";
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    type Doc = Arc<Mutex<Option<String>>>;
+
+    /// A stub IdP on a loopback port: `/jwks` counts the request and answers
+    /// `doc`; while `doc` is `None` it never answers.
+    async fn stub_idp(doc: Doc, hits: Arc<AtomicUsize>) -> (String, tokio::task::JoinHandle<()>) {
+        let app = axum::Router::new().route(
+            "/jwks",
+            axum::routing::get(move || {
+                let (doc, hits) = (doc.clone(), hits.clone());
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let body = doc.lock().unwrap().clone();
+                    match body {
+                        Some(body) => body,
+                        None => std::future::pending().await,
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        (url, tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }))
+    }
+
+    fn doc(json: String) -> Doc {
+        Arc::new(Mutex::new(Some(json)))
+    }
+
+    fn ingest_auth(jwks: &Arc<Jwks>) -> IngestAuth {
+        IngestAuth::new("https://kube.test".into(), "ravn".into(), jwks.clone())
+    }
+
+    fn token(pem: &str, kid: &str) -> String {
+        sign_with(pem, kid, &claims("https://kube.test", "ravn", 600))
+    }
+
+    /// What the test's thread logs.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Waits up to 5 s for `text` in the captured log. tracing caches a
+    /// callsite's interest from the thread that reaches it first, and a sibling
+    /// test's thread has no subscriber, so rebuild the cache from this thread
+    /// until the next failed reload is logged.
+    async fn logged_soon(log: &Log, text: &str) -> bool {
+        for _ in 0..250 {
+            if String::from_utf8_lossy(&log.0.lock().unwrap()).contains(text) {
+                return true;
+            }
+            tracing::callsite::rebuild_interest_cache();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn jwks_rotated_key_is_accepted_and_the_retired_one_refused() {
+        let doc = doc(test_jwks());
+        let (url, _stub) = stub_idp(doc.clone(), Default::default()).await;
+        let jwks = Jwks::load(JwksSource::Url(url), HOUR, Duration::ZERO).await.unwrap();
+        let ingest = ingest_auth(&jwks);
+        let users =
+            UserAuth::new("https://idp.test".into(), Some("ravn-portal".into()), jwks, "groups".into(), None, None);
+        let old = token(TEST_RSA_PEM, KID);
+        assert!(ingest.validate(&old).await.is_ok());
+
+        // The IdP rotates: key 1 is gone, key 2 is new.
+        *doc.lock().unwrap() = Some(jwks_json("key-2", TEST_JWK_N_2));
+        assert!(ingest.validate(&token(TEST_RSA_PEM_2, "key-2")).await.is_ok(), "the new key is accepted");
+        let user = sign_with(
+            TEST_RSA_PEM_2,
+            "key-2",
+            &serde_json::json!({
+                "sub": "alice", "iss": "https://idp.test", "aud": "ravn-portal",
+                "exp": chrono::Utc::now().timestamp() + 600,
+            }),
+        );
+        assert_eq!(users.authorize(&user).await.unwrap(), Some((Role::Viewer, "alice".into())));
+        assert!(ingest.validate(&old).await.is_err(), "the withdrawn key is refused");
+    }
+
+    #[tokio::test]
+    async fn jwks_unknown_kid_reloads_are_rate_limited() {
+        let (doc, hits) = (doc(test_jwks()), Arc::new(AtomicUsize::new(0)));
+        let (url, _stub) = stub_idp(doc.clone(), hits.clone()).await;
+        let auth = ingest_auth(&Jwks::load(JwksSource::Url(url.clone()), HOUR, HOUR).await.unwrap());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Before any reload has used up the limit: not a JWT, no `kid`, a known
+        // `kid` (good or forged signature): none of them asks for a read.
+        assert!(auth.validate("not.a.jwt").await.is_err());
+        let key = EncodingKey::from_rsa_pem(TEST_RSA_PEM.as_bytes()).unwrap();
+        let no_kid = encode(&Header::new(Algorithm::RS256), &claims("https://kube.test", "ravn", 600), &key).unwrap();
+        assert!(auth.validate(&no_kid).await.is_err());
+        assert!(auth.validate(&token(TEST_RSA_PEM, KID)).await.is_ok());
+        assert!(auth.validate(&token(TEST_RSA_PEM_2, KID)).await.is_err(), "known kid, wrong key");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "no read for a token whose kid is known or missing");
+
+        let new = token(TEST_RSA_PEM_2, "key-2");
+        let results = futures_util::future::join_all((0..20).map(|_| auth.validate(&new))).await;
+        assert!(results.iter().all(Result::is_err));
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "twenty requests cause one read");
+
+        *doc.lock().unwrap() = Some(jwks_json("key-2", TEST_JWK_N_2));
+        assert!(auth.validate(&new).await.is_err(), "no second read within the limit");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // A request that its client drops during the read uses up the limit too.
+        let auth = ingest_auth(&Jwks::load(JwksSource::Url(url), HOUR, HOUR).await.unwrap());
+        *doc.lock().unwrap() = None;
+        let old = token(TEST_RSA_PEM, KID); // the stub served key 2 last, so this `kid` is unknown
+        let read_started = async {
+            while hits.load(Ordering::SeqCst) < 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        // Leaving `select!` drops the call while its read waits for the stub.
+        tokio::select! {
+            _ = auth.validate(&old) => panic!("the stub hangs, so the read cannot end first"),
+            _ = read_started => {}
+        }
+        let next = tokio::time::timeout(Duration::from_secs(1), auth.validate(&old));
+        assert!(next.await.expect("no read, so no wait").is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 4, "the dropped read counts against the limit");
+    }
+
+    #[tokio::test]
+    async fn jwks_periodic_reload_follows_the_idp_and_keeps_the_last_good_set() {
+        // `#[tokio::test]` runs the reload task on this thread, so its log lands here.
+        let log = Log::default();
+        let sink = log.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish(),
+        );
+        let logged = |text: &str| String::from_utf8_lossy(&log.0.lock().unwrap()).contains(text);
+
+        let (doc, hits) = (doc(test_jwks()), Arc::new(AtomicUsize::new(0)));
+        let (url, stub) = stub_idp(doc.clone(), hits.clone()).await;
+        let auth = ingest_auth(&Jwks::load(JwksSource::Url(url), Duration::from_millis(50), HOUR).await.unwrap());
+        // New key material under the old `kid`: no unknown `kid` is involved.
+        let (old, new) = (token(TEST_RSA_PEM, KID), token(TEST_RSA_PEM_2, KID));
+        assert!(auth.validate(&new).await.is_err());
+
+        *doc.lock().unwrap() = Some(jwks_json(KID, TEST_JWK_N_2));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while auth.validate(&new).await.is_err() {
+            assert!(Instant::now() < deadline, "the periodic reload did not take the new key material");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(auth.validate(&old).await.is_err(), "the replaced key material is refused");
+        assert!(!logged("JWKS reload failed"));
+
+        *doc.lock().unwrap() = Some(r#"{"keys":[]}"#.into());
+        let before = hits.load(Ordering::SeqCst);
+        assert!(logged_soon(&log, "OIDC JWKS contains no keys").await, "the warning names the cause");
+        assert!(logged("JWKS reload failed; keeping the last good set"));
+        assert!(hits.load(Ordering::SeqCst) > before);
+        assert!(auth.validate(&new).await.is_ok(), "an empty set keeps the last good one");
+
+        stub.abort();
+        let _ = stub.await;
+        assert!(logged_soon(&log, "fetching JWKS from").await, "the warning names the cause");
+        assert!(auth.validate(&new).await.is_ok(), "an unreachable IdP keeps the last good set");
+    }
+
+    #[tokio::test]
+    async fn jwks_hanging_idp_ends_after_the_time_limit() {
+        let doc = doc(test_jwks());
+        let (url, _stub) = stub_idp(doc.clone(), Default::default()).await;
+        let auth = ingest_auth(&Jwks::load(JwksSource::Url(url), HOUR, Duration::ZERO).await.unwrap());
+        *doc.lock().unwrap() = None;
+        let (known, unknown) = (token(TEST_RSA_PEM, KID), token(TEST_RSA_PEM_2, "key-2"));
+
+        let started = Instant::now();
+        let both = async {
+            tokio::join!(auth.validate(&unknown), async {
+                tokio::time::sleep(Duration::from_millis(100)).await; // the read is running now
+                let asked = Instant::now();
+                (auth.validate(&known).await, asked.elapsed())
+            })
+        };
+        let (waited, (answered, took)) =
+            tokio::time::timeout(Duration::from_secs(8), both).await.expect("the read ends at its time limit");
+        assert!(waited.is_err());
+        assert!(answered.is_ok() && took < Duration::from_secs(1), "a known key never waits for a read");
+        assert!(started.elapsed() >= crate::JWKS_FETCH_TIMEOUT - Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn jwks_file_is_reread() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), test_jwks()).unwrap();
+        let source = JwksSource::File(file.path().to_str().unwrap().to_string());
+        let auth = ingest_auth(&Jwks::load(source, HOUR, Duration::ZERO).await.unwrap());
+        let (old, new) = (token(TEST_RSA_PEM, KID), token(TEST_RSA_PEM_2, "key-2"));
+        assert!(auth.validate(&old).await.is_ok());
+
+        std::fs::write(file.path(), jwks_json("key-2", TEST_JWK_N_2)).unwrap();
+        assert!(auth.validate(&new).await.is_ok(), "the replaced file is read without a restart");
+
+        std::fs::write(file.path(), "garbage").unwrap();
+        assert!(auth.validate(&old).await.is_err());
+        assert!(auth.validate(&new).await.is_ok(), "a file that cannot be parsed keeps the last good set");
     }
 
     // --- auth throttle (#181, #174) ---

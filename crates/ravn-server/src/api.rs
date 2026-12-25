@@ -687,8 +687,12 @@ async fn ingest(
         return (StatusCode::UNAUTHORIZED, "missing bearer token").into_response();
     };
 
-    // Try local JWKS validation first (no network); fall back to TokenReview.
-    let mut identity = state.ingest_auth.as_ref().and_then(|a| a.validate(token).ok());
+    // Try the JWKS first (it is reloaded only for an unknown `kid`, #215);
+    // fall back to TokenReview.
+    let mut identity = match &state.ingest_auth {
+        Some(auth) => auth.validate(token).await.ok(),
+        None => None,
+    };
     if identity.is_none() {
         if let Some(tr) = state.ingest_token_review.as_ref() {
             if !state.token_review_limiter.lock().unwrap().consume(1.0) {
@@ -1009,7 +1013,7 @@ async fn authenticate(
         return Ok(Principal::Token { name, role });
     }
     if let Some(auth) = &state.user_auth {
-        match auth.authorize(token) {
+        match auth.authorize(token).await {
             Ok(Some((role, subject))) => return Ok(Principal::User { role, subject }),
             Ok(None) => return Err(StatusCode::FORBIDDEN),
             Err(_) => {}

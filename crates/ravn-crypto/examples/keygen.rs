@@ -10,5 +10,9 @@ use ravn_crypto::{generate_signing_key, signing_key_to_b64, verifying_key_to_b64
 
 fn main() {
     let key = generate_signing_key();
-    println!("{} {}", signing_key_to_b64(&key), verifying_key_to_b64(&key.verifying_key()));
+    println!(
+        "{} {}",
+        signing_key_to_b64(&key),
+        verifying_key_to_b64(&key.verifying_key())
+    );
 }

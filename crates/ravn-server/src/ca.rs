@@ -30,7 +30,12 @@ impl Ca {
             .context("parsing CA certificate")?
             .self_signed(&key)
             .context("reconstructing CA issuer")?;
-        Ok(Self { issuer, key, cert_pem: ca_cert_pem.trim().to_string(), ttl_days })
+        Ok(Self {
+            issuer,
+            key,
+            cert_pem: ca_cert_pem.trim().to_string(),
+            ttl_days,
+        })
     }
 
     /// The CA certificate PEM, returned to agents so they can trust the chain.
@@ -41,8 +46,7 @@ impl Ca {
     /// Sign `csr_pem`, binding the certificate's identity to `agent_id`.
     /// Returns the client certificate PEM and its expiry.
     pub fn sign(&self, csr_pem: &str, agent_id: Uuid) -> Result<(String, OffsetDateTime)> {
-        let mut csr =
-            CertificateSigningRequestParams::from_pem(csr_pem).context("parsing CSR")?;
+        let mut csr = CertificateSigningRequestParams::from_pem(csr_pem).context("parsing CSR")?;
 
         // Override identity with the authenticated agent_id — never trust the
         // subject/SANs the CSR asked for.
@@ -50,8 +54,7 @@ impl Ca {
         dn.push(DnType::CommonName, agent_id.to_string());
         csr.params.distinguished_name = dn;
         let dns = format!("{agent_id}.agents.ravn");
-        csr.params.subject_alt_names =
-            vec![SanType::DnsName(dns.try_into().context("agent SAN")?)];
+        csr.params.subject_alt_names = vec![SanType::DnsName(dns.try_into().context("agent SAN")?)];
 
         // A client-auth leaf, never a CA.
         csr.params.is_ca = IsCa::ExplicitNoCa;
@@ -63,7 +66,9 @@ impl Ca {
         csr.params.not_before = now - Duration::minutes(5); // tolerate clock skew
         csr.params.not_after = not_after;
 
-        let cert = csr.signed_by(&self.issuer, &self.key).context("signing CSR")?;
+        let cert = csr
+            .signed_by(&self.issuer, &self.key)
+            .context("signing CSR")?;
         Ok((cert.pem(), not_after))
     }
 }
@@ -79,10 +84,16 @@ mod tests {
         let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
         p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         p.distinguished_name = DistinguishedName::new();
-        p.distinguished_name.push(DnType::CommonName, "Ravn Test CA");
+        p.distinguished_name
+            .push(DnType::CommonName, "Ravn Test CA");
         let issuer = p.self_signed(&key).unwrap();
         let cert_pem = issuer.pem();
-        Ca { issuer, key, cert_pem, ttl_days: 30 }
+        Ca {
+            issuer,
+            key,
+            cert_pem,
+            ttl_days: 30,
+        }
     }
 
     /// An agent-side CSR, as `ravn-agent` produces.
@@ -103,7 +114,9 @@ mod tests {
         assert!(not_after > OffsetDateTime::now_utc());
 
         // Issuer is the CA; subject identity is the agent_id, not the CSR claim.
-        let pem = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()).unwrap().1;
+        let pem = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes())
+            .unwrap()
+            .1;
         let cert = pem.parse_x509().unwrap();
         assert!(cert.issuer().to_string().contains("Ravn Test CA"));
         assert!(cert.subject().to_string().contains(&agent_id.to_string()));
@@ -117,8 +130,12 @@ mod tests {
         let ca = test_ca();
         let agent_id = Uuid::now_v7();
         // CSR claims a different identity; the signed cert must ignore it.
-        let (cert_pem, _) = ca.sign(&agent_csr("11111111-1111-1111-1111-111111111111"), agent_id).unwrap();
-        let pem = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()).unwrap().1;
+        let (cert_pem, _) = ca
+            .sign(&agent_csr("11111111-1111-1111-1111-111111111111"), agent_id)
+            .unwrap();
+        let pem = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes())
+            .unwrap()
+            .1;
         let cert = pem.parse_x509().unwrap();
         assert!(cert.subject().to_string().contains(&agent_id.to_string()));
         assert!(!cert.subject().to_string().contains("11111111-1111"));

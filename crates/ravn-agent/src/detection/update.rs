@@ -36,7 +36,11 @@ impl UpdateTap {
             return Ok(());
         };
 
-        let dir = self.profile.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let dir = self
+            .profile
+            .parent()
+            .unwrap_or(Path::new("."))
+            .to_path_buf();
         let mut ticker = tokio::time::interval(self.poll_interval);
         tracing::info!(generation = current, "update tap watching system profile");
 
@@ -46,7 +50,9 @@ impl UpdateTap {
                 return Ok(());
             }
 
-            let Some(latest) = read_generation(&self.profile) else { continue };
+            let Some(latest) = read_generation(&self.profile) else {
+                continue;
+            };
             if latest == current {
                 continue;
             }
@@ -91,7 +97,12 @@ fn read_generation(profile: &Path) -> Option<u64> {
 
 /// `system-142-link` -> `142`. Works for any `<name>-<N>-link`.
 fn parse_generation(target: &str) -> Option<u64> {
-    target.strip_suffix("-link")?.rsplit('-').next()?.parse().ok()
+    target
+        .strip_suffix("-link")?
+        .rsplit('-')
+        .next()?
+        .parse()
+        .ok()
 }
 
 /// Best-effort `nix store diff-closures` between two generations.
@@ -99,7 +110,12 @@ async fn closure_diff(dir: &Path, from: u64, to: u64) -> Vec<String> {
     let a = dir.join(format!("system-{from}-link"));
     let b = dir.join(format!("system-{to}-link"));
     let output = Command::new("nix")
-        .args(["--extra-experimental-features", "nix-command", "store", "diff-closures"])
+        .args([
+            "--extra-experimental-features",
+            "nix-command",
+            "store",
+            "diff-closures",
+        ])
         .arg(&a)
         .arg(&b)
         .output()

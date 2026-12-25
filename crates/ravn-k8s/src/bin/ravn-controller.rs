@@ -16,7 +16,9 @@ use tracing_subscriber::EnvFilter;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_env("RAVN_LOG").unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_env("RAVN_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .init();
 
     let config = Config::from_env()?;
@@ -42,13 +44,25 @@ async fn main() -> anyhow::Result<()> {
     let logs_agent_id = config.agent_id;
     let logs_host = config.host.clone();
     tokio::spawn(async move {
-        if let Err(e) =
-            ravn_k8s::logs::run(logs_client, logs_config, logs_agent_id, logs_host, logs_publisher)
-                .await
+        if let Err(e) = ravn_k8s::logs::run(
+            logs_client,
+            logs_config,
+            logs_agent_id,
+            logs_host,
+            logs_publisher,
+        )
+        .await
         {
             tracing::warn!(%e, "k8s log scraper exited");
         }
     });
 
-    watcher::run(client, config.namespace, config.agent_id, config.host, publisher).await
+    watcher::run(
+        client,
+        config.namespace,
+        config.agent_id,
+        config.host,
+        publisher,
+    )
+    .await
 }

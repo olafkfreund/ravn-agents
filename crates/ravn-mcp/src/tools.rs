@@ -866,7 +866,10 @@ mod tests {
             .unwrap();
         assert_eq!(result.is_error, Some(true));
         let content = serde_json::to_string(&result.content).unwrap();
-        assert!(content.contains("expired before it was decided"), "{content}");
+        assert!(
+            content.contains("expired before it was decided"),
+            "{content}"
+        );
     }
 
     #[tokio::test]
@@ -879,8 +882,7 @@ mod tests {
             })
             .collect();
         let page1_body = serde_json::to_string(&page1).unwrap();
-        let page2_body =
-            json!([record(PROPOSAL_ID, json!({ "decision": "pending" }))]).to_string();
+        let page2_body = json!([record(PROPOSAL_ID, json!({ "decision": "pending" }))]).to_string();
         let (client, seen) = fake_control_plane(move |line| {
             if line.starts_with("POST ") {
                 (
@@ -946,13 +948,22 @@ mod tests {
     async fn confirm_stops_on_cycling_cursors_without_post() {
         let page = |last: u32| {
             let records: Vec<Value> = (0..500)
-                .map(|i| record(&format!("{last}-{}", 499 - i), json!({ "decision": "pending" })))
+                .map(|i| {
+                    record(
+                        &format!("{last}-{}", 499 - i),
+                        json!({ "decision": "pending" }),
+                    )
+                })
                 .collect();
             serde_json::to_string(&records).unwrap()
         };
         let (one, two) = (page(1), page(2));
         let (client, seen) = fake_control_plane(move |line| {
-            let body = if line.contains("before=1-0") { &two } else { &one };
+            let body = if line.contains("before=1-0") {
+                &two
+            } else {
+                &one
+            };
             ("200 OK", body.clone())
         });
         let arguments = json!({
@@ -971,9 +982,14 @@ mod tests {
     #[tokio::test]
     async fn list_remediation_proposals_passes_paging_and_validates() {
         let (client, seen) = always(json!([]));
-        let result = dispatch(&client, false, names::LIST_REMEDIATION_PROPOSALS, &json!({}))
-            .await
-            .unwrap();
+        let result = dispatch(
+            &client,
+            false,
+            names::LIST_REMEDIATION_PROPOSALS,
+            &json!({}),
+        )
+        .await
+        .unwrap();
         assert_ne!(result.is_error, Some(true));
 
         let result = dispatch(

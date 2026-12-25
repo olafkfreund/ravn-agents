@@ -82,11 +82,19 @@ async fn main() -> anyhow::Result<()> {
         Some(e) => {
             let ca = ca::Ca::load(&e.ca_cert_pem, &e.ca_key_pem, e.cert_ttl_days)
                 .context("loading enrollment CA")?;
-            tracing::info!(ttl_days = e.cert_ttl_days, "agent enrollment enabled (/enroll)");
-            (Some(std::sync::Arc::new(ca)), Some(e.bootstrap_token.clone()))
+            tracing::info!(
+                ttl_days = e.cert_ttl_days,
+                "agent enrollment enabled (/enroll)"
+            );
+            (
+                Some(std::sync::Arc::new(ca)),
+                Some(e.bootstrap_token.clone()),
+            )
         }
         None => {
-            tracing::info!("agent enrollment disabled — set RAVN_ENROLL_TOKEN/RAVN_CA_CERT/RAVN_CA_KEY");
+            tracing::info!(
+                "agent enrollment disabled — set RAVN_ENROLL_TOKEN/RAVN_CA_CERT/RAVN_CA_KEY"
+            );
             (None, None)
         }
     };
@@ -95,7 +103,9 @@ async fn main() -> anyhow::Result<()> {
     // ServiceAccount-token validator when configured.
     let ingest_auth = match &config.ingest_auth {
         Some(cfg) => {
-            let auth = build_ingest_auth(cfg).await.context("initializing ingest auth")?;
+            let auth = build_ingest_auth(cfg)
+                .await
+                .context("initializing ingest auth")?;
             tracing::info!(
                 issuer = %cfg.issuer,
                 audience = %cfg.audience,
@@ -104,7 +114,9 @@ async fn main() -> anyhow::Result<()> {
             Some(std::sync::Arc::new(auth))
         }
         None => {
-            tracing::info!("authenticated HTTP ingest disabled — set RAVN_INGEST_OIDC_ISSUER + JWKS");
+            tracing::info!(
+                "authenticated HTTP ingest disabled — set RAVN_INGEST_OIDC_ISSUER + JWKS"
+            );
             None
         }
     };
@@ -133,14 +145,20 @@ async fn main() -> anyhow::Result<()> {
     // Portal user OIDC + RBAC (#26).
     let (user_auth, oidc_public) = match &config.oidc {
         Some(cfg) => {
-            let ua = build_user_auth(cfg).await.context("initializing user OIDC auth")?;
+            let ua = build_user_auth(cfg)
+                .await
+                .context("initializing user OIDC auth")?;
             let client_id = cfg.client_id.clone();
             tracing::info!(
                 issuer = %cfg.issuer,
                 admin_group = cfg.admin_group.as_deref().unwrap_or("<none>"),
                 "portal user OIDC enabled (bearer JWT + RBAC)"
             );
-            let public = OidcPublic { issuer: cfg.issuer.clone(), client_id, scopes: cfg.scopes.clone() };
+            let public = OidcPublic {
+                issuer: cfg.issuer.clone(),
+                client_id,
+                scopes: cfg.scopes.clone(),
+            };
             (Some(std::sync::Arc::new(ua)), Some(public))
         }
         None => {
@@ -179,7 +197,10 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("expiring unverifiable commands")?;
     if expired > 0 {
-        tracing::warn!(commands = expired, "queued commands were signed by an unknown key; closed as unverifiable");
+        tracing::warn!(
+            commands = expired,
+            "queued commands were signed by an unknown key; closed as unverifiable"
+        );
     }
     let command_queue = std::sync::Arc::new(command::CommandQueue::new(pool.clone()));
 
@@ -190,7 +211,8 @@ async fn main() -> anyhow::Result<()> {
     );
     // Durable remediation store (#143), backed by Postgres.
     let remediations = std::sync::Arc::new(
-        remediation::RemediationStore::new(pool.clone()).with_proposal_ttl(config.proposal_ttl_secs),
+        remediation::RemediationStore::new(pool.clone())
+            .with_proposal_ttl(config.proposal_ttl_secs),
     );
 
     // Remediation knowledge base (#118): per-env markdown wiki for deterministic
@@ -207,7 +229,9 @@ async fn main() -> anyhow::Result<()> {
         Some(path) => policy::Policy::load_file(std::path::Path::new(path))
             .context("loading remediation policy")?,
         None => {
-            tracing::info!("no RAVN_POLICY_FILE set — all remediations require approval (default-deny)");
+            tracing::info!(
+                "no RAVN_POLICY_FILE set — all remediations require approval (default-deny)"
+            );
             policy::Policy::default()
         }
     };
@@ -269,12 +293,14 @@ async fn main() -> anyhow::Result<()> {
         knowledge,
         policy,
         command_ttl_secs: config.command_ttl_secs,
-        ingest_rate_limiter: std::sync::Arc::new(std::sync::Mutex::new(
-            state::RateLimiter::new(config.rate_limit_capacity, config.rate_limit_refill_rate)
-        )),
-        token_review_limiter: std::sync::Arc::new(std::sync::Mutex::new(
-            state::TokenBucket::new(config.rate_limit_capacity, config.rate_limit_refill_rate)
-        )),
+        ingest_rate_limiter: std::sync::Arc::new(std::sync::Mutex::new(state::RateLimiter::new(
+            config.rate_limit_capacity,
+            config.rate_limit_refill_rate,
+        ))),
+        token_review_limiter: std::sync::Arc::new(std::sync::Mutex::new(state::TokenBucket::new(
+            config.rate_limit_capacity,
+            config.rate_limit_refill_rate,
+        ))),
         settings_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         auth_throttle: Default::default(),
         tasks: Default::default(),
@@ -285,22 +311,30 @@ async fn main() -> anyhow::Result<()> {
     app_state.apply_control(control.snapshot());
     let tasks = app_state.tasks.clone();
     let state = app_state.clone();
-    state::supervise("control_refresh", tasks.control_refresh, move || refresh_control(state.clone()));
+    state::supervise("control_refresh", tasks.control_refresh, move || {
+        refresh_control(state.clone())
+    });
 
     // The ingestion loops (events + heartbeats), restarted if they stop (#191).
     let state = app_state.clone();
     state::supervise("ingest", tasks.ingest, move || ingest::run(state.clone()));
     let state = app_state.clone();
-    state::supervise("heartbeats", tasks.heartbeats, move || ingest::run_heartbeats(state.clone()));
+    state::supervise("heartbeats", tasks.heartbeats, move || {
+        ingest::run_heartbeats(state.clone())
+    });
     // Housekeeping, not readiness: an approval refuses a stale proposal by itself (#208).
     let store = app_state.remediations.clone();
-    state::supervise("proposal_expiry", Default::default(), move || expire_stale_proposals(store.clone()));
+    state::supervise("proposal_expiry", Default::default(), move || {
+        expire_stale_proposals(store.clone())
+    });
 
     // Daily event partitions and retention (#211). Not part of /ready: late
     // retention must not take the API out of service.
     let (pool, days) = (app_state.pool.clone(), config.event_retention_days);
     tracing::info!(days, "event retention in days (0 keeps events forever)");
-    state::supervise("event_retention", Default::default(), move || maintain_events(pool.clone(), days));
+    state::supervise("event_retention", Default::default(), move || {
+        maintain_events(pool.clone(), days)
+    });
 
     // Agent silence watch (#212). Not a /ready check: a failed sweep must
     // not take the API out of rotation.
@@ -311,7 +345,10 @@ async fn main() -> anyhow::Result<()> {
             ingest::run_silence_watch(state.clone(), window)
         });
     }
-    tracing::info!(window_secs = config.agent_silent_secs, "agent silence watch (0 = off)");
+    tracing::info!(
+        window_secs = config.agent_silent_secs,
+        "agent silence watch (0 = off)"
+    );
 
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
@@ -319,10 +356,13 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!(addr = %config.bind, version = VERSION, "ravn-server listening");
 
-    axum::serve(listener, api::router(app_state).into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("server error")?;
+    axum::serve(
+        listener,
+        api::router(app_state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("server error")?;
 
     Ok(())
 }
@@ -330,7 +370,10 @@ async fn main() -> anyhow::Result<()> {
 /// Re-read the runtime controls every 5 s. A failed read keeps the last ones.
 async fn refresh_control(state: AppState) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
-    state.tasks.control_refresh.store(true, std::sync::atomic::Ordering::SeqCst);
+    state
+        .tasks
+        .control_refresh
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     loop {
         tick.tick().await;
         match db::load_control_state(&state.pool).await {
@@ -346,8 +389,13 @@ async fn maintain_events(pool: sqlx::PgPool, retention_days: u32) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
     loop {
         tick.tick().await;
-        if let Err(error) = db::maintain_event_partitions(&pool, retention_days, chrono::Utc::now()).await {
-            tracing::error!(error = format!("{error:#}"), "event partition maintenance failed; next try in an hour");
+        if let Err(error) =
+            db::maintain_event_partitions(&pool, retention_days, chrono::Utc::now()).await
+        {
+            tracing::error!(
+                error = format!("{error:#}"),
+                "event partition maintenance failed; next try in an hour"
+            );
         }
     }
 }
@@ -369,13 +417,27 @@ async fn expire_stale_proposals(store: std::sync::Arc<remediation::RemediationSt
 /// validator. The set is read at the start and reloaded while the server
 /// runs (#215), so rotated cluster signing keys need no restart.
 async fn build_ingest_auth(cfg: &IngestAuthConfig) -> anyhow::Result<IngestAuth> {
-    let jwks = Jwks::load(cfg.jwks_source.clone(), auth::JWKS_REFRESH_EVERY, auth::JWKS_MIN_REFETCH).await?;
-    Ok(IngestAuth::new(cfg.issuer.clone(), cfg.audience.clone(), jwks))
+    let jwks = Jwks::load(
+        cfg.jwks_source.clone(),
+        auth::JWKS_REFRESH_EVERY,
+        auth::JWKS_MIN_REFETCH,
+    )
+    .await?;
+    Ok(IngestAuth::new(
+        cfg.issuer.clone(),
+        cfg.audience.clone(),
+        jwks,
+    ))
 }
 
 /// Build the portal user OIDC validator from config (#26).
 async fn build_user_auth(cfg: &OidcConfig) -> anyhow::Result<UserAuth> {
-    let jwks = Jwks::load(cfg.jwks_source.clone(), auth::JWKS_REFRESH_EVERY, auth::JWKS_MIN_REFETCH).await?;
+    let jwks = Jwks::load(
+        cfg.jwks_source.clone(),
+        auth::JWKS_REFRESH_EVERY,
+        auth::JWKS_MIN_REFETCH,
+    )
+    .await?;
     Ok(UserAuth::new(
         cfg.issuer.clone(),
         Some(cfg.audience.clone()),
@@ -430,8 +492,8 @@ async fn load_jwks(source: &JwksSource) -> anyhow::Result<String> {
 /// Initialize structured logging. `RUST_LOG` wins; otherwise the configured
 /// default filter applies.
 fn init_tracing(config: &Config) {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(config.log.clone()));
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(config.log.clone()));
 
     tracing_subscriber::registry()
         .with(filter)

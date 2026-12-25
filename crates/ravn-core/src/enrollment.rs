@@ -65,7 +65,8 @@ mod tests {
             "ca_certificate_pem": "ca",
             "command_signing_pubkey": "key",
             "not_after": "2026-12-11T00:00:00Z"
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(response.agent_token.is_none());
     }
 }

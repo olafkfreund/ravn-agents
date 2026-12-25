@@ -58,7 +58,10 @@ static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         (r"\b(?:[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|npm_[A-Za-z0-9]{36,}|AGE-SECRET-KEY-1[A-Z0-9]{20,})".into(), MARK),
         (r#"\b(https://hooks\.slack\.com/services/)[^\s"']+"#.into(), "${1}[REDACTED]"),
     ];
-    rules.into_iter().map(|(re, with)| (Regex::new(&re).expect("redaction rule compiles"), with)).collect()
+    rules
+        .into_iter()
+        .map(|(re, with)| (Regex::new(&re).expect("redaction rule compiles"), with))
+        .collect()
 });
 
 /// Replace secrets in `text` with `[REDACTED]`, keeping the key name, the
@@ -172,7 +175,11 @@ mod tests {
                 failed.push(format!("{text:?} -> {out:?}"));
             }
         }
-        assert!(failed.is_empty(), "not redacted, or not stable on a second pass:\n{}", failed.join("\n"));
+        assert!(
+            failed.is_empty(),
+            "not redacted, or not stable on a second pass:\n{}",
+            failed.join("\n")
+        );
     }
 
     #[test]
@@ -186,7 +193,10 @@ mod tests {
                 "curl -H 'Authorization: Bearer fixture213fixture213' https://api",
                 "curl -H 'Authorization: Bearer [REDACTED]' https://api",
             ),
-            (r#"{"Authorization": "Bearer shortTok1"}"#, r#"{"Authorization": "Bearer [REDACTED]"}"#),
+            (
+                r#"{"Authorization": "Bearer shortTok1"}"#,
+                r#"{"Authorization": "Bearer [REDACTED]"}"#,
+            ),
             (
                 // An unquoted value runs to the next space: it may hold `;`.
                 "Server=db;User Id=sa;Password=Fixture-Pw-213;Encrypt=true",
@@ -200,12 +210,18 @@ mod tests {
                 "https://host:8443/login?user=bob&password=P@ssw0rdTail213",
                 "https://host:8443/login?user=bob&password=[REDACTED]",
             ),
-            ("error connecting: postgres://app_user:Sup3rS3cretPassw0…", "error connecting: postgres://[REDACTED]…"),
+            (
+                "error connecting: postgres://app_user:Sup3rS3cretPassw0…",
+                "error connecting: postgres://[REDACTED]…",
+            ),
             (
                 "+root:$6$saltsalt$Fixturehash213Fixturehash213:19000:0:99999:7:::",
                 "+root:[REDACTED]:19000:0:99999:7:::",
             ),
-            (r#"mysql --password "two words 213" -h db"#, "mysql --password [REDACTED] -h db"),
+            (
+                r#"mysql --password "two words 213" -h db"#,
+                "mysql --password [REDACTED] -h db",
+            ),
             (
                 r#"Authorization: Digest username="bob", nonce="Fixture-Nonce-213", response="Fixture-Resp-213""#,
                 "Authorization: Digest [REDACTED]",

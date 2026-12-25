@@ -72,7 +72,12 @@ pub struct PolicyRule {
 impl PolicyRule {
     /// Whether this rule applies to `(host, tier)`.
     fn matches(&self, host: &str, tier: RiskTier) -> bool {
-        self.tier == tier && self.host.as_deref().map(|g| glob_match(g, host)).unwrap_or(true)
+        self.tier == tier
+            && self
+                .host
+                .as_deref()
+                .map(|g| glob_match(g, host))
+                .unwrap_or(true)
     }
 }
 
@@ -168,8 +173,16 @@ impl PolicyEngine {
     /// Build the engine from a policy and the auto/circuit-breaker settings.
     /// `auto_enabled` holds until the stored control state is applied.
     pub fn new(policy: Policy, auto_enabled: bool, max_auto: u32, window: Duration) -> Self {
-        let control = ControlSnapshot { auto_remediation: auto_enabled, freeze: false, version: 0 };
-        Self { policy, control: Mutex::new(control), breaker: CircuitBreaker::new(max_auto, window) }
+        let control = ControlSnapshot {
+            auto_remediation: auto_enabled,
+            freeze: false,
+            version: 0,
+        };
+        Self {
+            policy,
+            control: Mutex::new(control),
+            breaker: CircuitBreaker::new(max_auto, window),
+        }
     }
 
     /// The controls currently in force.
@@ -206,7 +219,11 @@ impl PolicyEngine {
                 PolicyDecision::Forbid => PolicyDecision::Forbid,
                 _ => PolicyDecision::Approve,
             };
-            return EvaluateResult { decision, breaker_tripped: false, breaker_full: false };
+            return EvaluateResult {
+                decision,
+                breaker_tripped: false,
+                breaker_full: false,
+            };
         }
 
         let mut decision = self.policy.decide(host, tier);
@@ -214,7 +231,12 @@ impl PolicyEngine {
         // Only `safe` auto-executes (#169): `guarded` and `dangerous` always
         // wait for a human, regardless of the rule.
         if decision == PolicyDecision::Auto && tier != RiskTier::Safe {
-            tracing::warn!(host, template = template_id, ?tier, "policy auto for non-safe tier downgraded to approve");
+            tracing::warn!(
+                host,
+                template = template_id,
+                ?tier,
+                "policy auto for non-safe tier downgraded to approve"
+            );
             decision = PolicyDecision::Approve;
         }
 
@@ -226,7 +248,11 @@ impl PolicyEngine {
             match self.breaker.admit(host, template_id, now) {
                 Admission::Ok => {}
                 Admission::Tripped => {
-                    tracing::warn!(host, template = template_id, "circuit breaker tripped; auto downgraded to approve");
+                    tracing::warn!(
+                        host,
+                        template = template_id,
+                        "circuit breaker tripped; auto downgraded to approve"
+                    );
                     decision = PolicyDecision::Approve;
                     breaker_tripped = true;
                 }
@@ -238,7 +264,11 @@ impl PolicyEngine {
             }
         }
 
-        EvaluateResult { decision, breaker_tripped, breaker_full }
+        EvaluateResult {
+            decision,
+            breaker_tripped,
+            breaker_full,
+        }
     }
 }
 
@@ -271,7 +301,11 @@ struct CircuitBreaker {
 
 impl CircuitBreaker {
     fn new(max_auto: u32, window: Duration) -> Self {
-        Self { max_auto, window, hits: Mutex::new(HashMap::new()) }
+        Self {
+            max_auto,
+            window,
+            hits: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Check the cap for `(host, template)` and record the execution at `now`
@@ -283,7 +317,8 @@ impl CircuitBreaker {
         if self.max_auto == 0 {
             return Admission::Tripped;
         }
-        let cutoff = now - chrono::Duration::from_std(self.window).unwrap_or_else(|_| chrono::Duration::zero());
+        let cutoff = now
+            - chrono::Duration::from_std(self.window).unwrap_or_else(|_| chrono::Duration::zero());
         let key = (host.to_string(), template_id.to_string());
         let mut hits = self.hits.lock().expect("circuit breaker poisoned");
         if !hits.contains_key(&key) && hits.len() >= MAX_BREAKER_KEYS {
@@ -344,24 +379,45 @@ mod tests {
     }
 
     /// Shorthand: extract just the decision from the result.
-    fn decide(eng: &PolicyEngine, host: &str, tier: RiskTier, tmpl: &str, now: DateTime<Utc>) -> PolicyDecision {
+    fn decide(
+        eng: &PolicyEngine,
+        host: &str,
+        tier: RiskTier,
+        tmpl: &str,
+        now: DateTime<Utc>,
+    ) -> PolicyDecision {
         eng.evaluate(host, tier, tmpl, now).decision
     }
 
     #[test]
     fn example_policy_file_loads_and_behaves() {
-        let path = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../policy/example.toml"));
+        let path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../policy/example.toml"
+        ));
         let policy = Policy::load_file(path).expect("load example policy");
         let eng = PolicyEngine::new(policy, true, 5, Duration::from_secs(60));
         let now = Utc::now();
         // web-* safe → auto; db-* dangerous → forbid; guarded → approve.
-        assert_eq!(decide(&eng, "web-1", RiskTier::Safe, "t", now), PolicyDecision::Auto);
-        assert_eq!(decide(&eng, "db-1", RiskTier::Dangerous, "t", now), PolicyDecision::Forbid);
-        assert_eq!(decide(&eng, "any-host", RiskTier::Guarded, "t", now), PolicyDecision::Approve);
+        assert_eq!(
+            decide(&eng, "web-1", RiskTier::Safe, "t", now),
+            PolicyDecision::Auto
+        );
+        assert_eq!(
+            decide(&eng, "db-1", RiskTier::Dangerous, "t", now),
+            PolicyDecision::Forbid
+        );
+        assert_eq!(
+            decide(&eng, "any-host", RiskTier::Guarded, "t", now),
+            PolicyDecision::Approve
+        );
         // A missing file is the default-deny policy: everything approves.
         let missing = Policy::load_file(std::path::Path::new("/no/such/policy.toml")).unwrap();
         let eng = PolicyEngine::new(missing, true, 5, Duration::from_secs(60));
-        assert_eq!(decide(&eng, "web-1", RiskTier::Safe, "t", now), PolicyDecision::Approve);
+        assert_eq!(
+            decide(&eng, "web-1", RiskTier::Safe, "t", now),
+            PolicyDecision::Approve
+        );
     }
 
     #[test]
@@ -426,9 +482,15 @@ mod tests {
             5,
         );
         let now = Utc::now();
-        assert_eq!(decide(&eng, "web-1", RiskTier::Safe, "t", now), PolicyDecision::Auto);
+        assert_eq!(
+            decide(&eng, "web-1", RiskTier::Safe, "t", now),
+            PolicyDecision::Auto
+        );
         // Different host falls through to default-deny (approve).
-        assert_eq!(decide(&eng, "db-1", RiskTier::Safe, "t", now), PolicyDecision::Approve);
+        assert_eq!(
+            decide(&eng, "db-1", RiskTier::Safe, "t", now),
+            PolicyDecision::Approve
+        );
     }
 
     #[test]
@@ -445,8 +507,14 @@ mod tests {
             5,
         );
         let now = Utc::now();
-        assert_eq!(decide(&eng, "web-1", RiskTier::Safe, "t", now), PolicyDecision::Forbid);
-        assert_eq!(decide(&eng, "web-2", RiskTier::Safe, "t", now), PolicyDecision::Auto);
+        assert_eq!(
+            decide(&eng, "web-1", RiskTier::Safe, "t", now),
+            PolicyDecision::Forbid
+        );
+        assert_eq!(
+            decide(&eng, "web-2", RiskTier::Safe, "t", now),
+            PolicyDecision::Auto
+        );
     }
 
     #[test]
@@ -479,8 +547,14 @@ mod tests {
         );
         let now = Utc::now();
         // Only `safe` may auto-execute (#169 O6); guarded waits for a human.
-        assert_eq!(decide(&eng, "host-1", RiskTier::Guarded, "t", now), PolicyDecision::Approve);
-        assert_eq!(decide(&eng, "host-1", RiskTier::Safe, "t", now), PolicyDecision::Auto);
+        assert_eq!(
+            decide(&eng, "host-1", RiskTier::Guarded, "t", now),
+            PolicyDecision::Approve
+        );
+        assert_eq!(
+            decide(&eng, "host-1", RiskTier::Safe, "t", now),
+            PolicyDecision::Auto
+        );
     }
 
     #[test]
@@ -497,9 +571,15 @@ mod tests {
         );
         let now = Utc::now();
         // `auto` is forced to `approve` …
-        assert_eq!(decide(&eng, "host-1", RiskTier::Safe, "t", now), PolicyDecision::Approve);
+        assert_eq!(
+            decide(&eng, "host-1", RiskTier::Safe, "t", now),
+            PolicyDecision::Approve
+        );
         // … but `forbid` still forbids (kill switch never widens execution).
-        assert_eq!(decide(&eng, "host-1", RiskTier::Guarded, "t", now), PolicyDecision::Forbid);
+        assert_eq!(
+            decide(&eng, "host-1", RiskTier::Guarded, "t", now),
+            PolicyDecision::Forbid
+        );
     }
 
     #[test]
@@ -511,7 +591,11 @@ mod tests {
             false,
             5,
         );
-        let snap = |auto_remediation, freeze, version| ControlSnapshot { auto_remediation, freeze, version };
+        let snap = |auto_remediation, freeze, version| ControlSnapshot {
+            auto_remediation,
+            freeze,
+            version,
+        };
         let safe = || decide(&eng, "host-1", RiskTier::Safe, "t", Utc::now());
 
         eng.apply_if_newer(snap(true, false, 2));
@@ -535,15 +619,30 @@ mod tests {
         );
         let now = Utc::now();
         // First two auto-executions pass.
-        assert_eq!(decide(&eng, "host-1", RiskTier::Safe, "t", now), PolicyDecision::Auto);
-        assert_eq!(decide(&eng, "host-1", RiskTier::Safe, "t", now), PolicyDecision::Auto);
+        assert_eq!(
+            decide(&eng, "host-1", RiskTier::Safe, "t", now),
+            PolicyDecision::Auto
+        );
+        assert_eq!(
+            decide(&eng, "host-1", RiskTier::Safe, "t", now),
+            PolicyDecision::Auto
+        );
         // The third trips the breaker and escalates to a human.
         let result = eng.evaluate("host-1", RiskTier::Safe, "t", now);
         assert_eq!(result.decision, PolicyDecision::Approve);
-        assert!(result.breaker_tripped, "breaker_tripped must be set on the third call");
+        assert!(
+            result.breaker_tripped,
+            "breaker_tripped must be set on the third call"
+        );
         // A different (host, template) pair has its own independent budget.
-        assert_eq!(decide(&eng, "host-2", RiskTier::Safe, "t", now), PolicyDecision::Auto);
-        assert_eq!(decide(&eng, "host-1", RiskTier::Safe, "other", now), PolicyDecision::Auto);
+        assert_eq!(
+            decide(&eng, "host-2", RiskTier::Safe, "t", now),
+            PolicyDecision::Auto
+        );
+        assert_eq!(
+            decide(&eng, "host-1", RiskTier::Safe, "other", now),
+            PolicyDecision::Auto
+        );
     }
 
     #[test]
@@ -557,14 +656,20 @@ mod tests {
         // A tiny 10ms window so aged-out hits clear quickly.
         let eng = PolicyEngine::new(policy, true, 1, Duration::from_millis(10));
         let t0 = Utc::now();
-        assert_eq!(decide(&eng, "host-1", RiskTier::Safe, "t", t0), PolicyDecision::Auto);
+        assert_eq!(
+            decide(&eng, "host-1", RiskTier::Safe, "t", t0),
+            PolicyDecision::Auto
+        );
         // Immediately again → tripped.
         let result = eng.evaluate("host-1", RiskTier::Safe, "t", t0);
         assert_eq!(result.decision, PolicyDecision::Approve);
         assert!(result.breaker_tripped);
         // After the window elapses, the old hit ages out and auto resumes.
         let later = t0 + chrono::Duration::milliseconds(50);
-        assert_eq!(decide(&eng, "host-1", RiskTier::Safe, "t", later), PolicyDecision::Auto);
+        assert_eq!(
+            decide(&eng, "host-1", RiskTier::Safe, "t", later),
+            PolicyDecision::Auto
+        );
     }
 
     const SAFE_AUTO: &str = r#"[[rule]]
@@ -576,25 +681,40 @@ mod tests {
         let eng = engine(SAFE_AUTO, true, 2);
         let now = Utc::now();
         for i in 0..10_000 {
-            assert_eq!(decide(&eng, &format!("host-{i}"), RiskTier::Safe, "t", now), PolicyDecision::Auto);
+            assert_eq!(
+                decide(&eng, &format!("host-{i}"), RiskTier::Safe, "t", now),
+                PolicyDecision::Auto
+            );
         }
         // The table is full of live keys: a new one needs approval, without a trip.
         let result = eng.evaluate("one-more", RiskTier::Safe, "t", now);
         assert_eq!(result.decision, PolicyDecision::Approve);
         assert!(result.breaker_full && !result.breaker_tripped);
         // A tracked host kept its count and still trips at `max_auto`.
-        assert_eq!(decide(&eng, "host-0", RiskTier::Safe, "t", now), PolicyDecision::Auto);
-        assert!(eng.evaluate("host-0", RiskTier::Safe, "t", now).breaker_tripped);
+        assert_eq!(
+            decide(&eng, "host-0", RiskTier::Safe, "t", now),
+            PolicyDecision::Auto
+        );
+        assert!(
+            eng.evaluate("host-0", RiskTier::Safe, "t", now)
+                .breaker_tripped
+        );
         // Once the window passes, stale keys make room.
         let later = now + chrono::Duration::seconds(61);
-        assert_eq!(decide(&eng, "one-more", RiskTier::Safe, "t", later), PolicyDecision::Auto);
+        assert_eq!(
+            decide(&eng, "one-more", RiskTier::Safe, "t", later),
+            PolicyDecision::Auto
+        );
     }
 
     #[test]
     fn breaker_refuses_oversized_host() {
         let eng = engine(SAFE_AUTO, true, 2);
         let now = Utc::now();
-        assert_eq!(decide(&eng, &"h".repeat(253), RiskTier::Safe, "t", now), PolicyDecision::Auto);
+        assert_eq!(
+            decide(&eng, &"h".repeat(253), RiskTier::Safe, "t", now),
+            PolicyDecision::Auto
+        );
         let result = eng.evaluate(&"h".repeat(254), RiskTier::Safe, "t", now);
         assert_eq!(result.decision, PolicyDecision::Approve);
         assert!(result.breaker_full);

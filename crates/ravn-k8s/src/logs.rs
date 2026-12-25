@@ -111,9 +111,12 @@ impl LogDeduper {
     ///
     /// Panics if `per_pod_cap` is zero.
     pub fn new(per_pod_cap: usize, ttl: Duration) -> Self {
-        let cap = NonZeroUsize::new(per_pod_cap)
-            .expect("per_pod_cap must be > 0");
-        Self { per_pod_cap: cap, ttl, pods: HashMap::new() }
+        let cap = NonZeroUsize::new(per_pod_cap).expect("per_pod_cap must be > 0");
+        Self {
+            per_pod_cap: cap,
+            ttl,
+            pods: HashMap::new(),
+        }
     }
 
     /// Returns `true` and records the line if it is new or its TTL has expired;
@@ -127,7 +130,10 @@ impl LogDeduper {
         let ttl = self.ttl;
         let cap = self.per_pod_cap;
 
-        let cache = self.pods.entry(pod_key.to_owned()).or_insert_with(|| LruCache::new(cap));
+        let cache = self
+            .pods
+            .entry(pod_key.to_owned())
+            .or_insert_with(|| LruCache::new(cap));
 
         match cache.get_mut(&hash) {
             Some(seen_at) if now.duration_since(*seen_at) < ttl => {
@@ -226,7 +232,11 @@ fn line_to_message(
         host: host.to_string(),
         severity,
         title: format!("{reason}: Pod {namespace}/{pod_name}"),
-        category_hints: vec![namespace.to_string(), "kubernetes".to_string(), "logs".to_string()],
+        category_hints: vec![
+            namespace.to_string(),
+            "kubernetes".to_string(),
+            "logs".to_string(),
+        ],
         payload: Payload::KubeWorkload(payload),
     };
     Message::new(event)
@@ -404,8 +414,10 @@ mod tests {
 
         // After removal the same lines are treated as new again — no
         // re-emission suppression from the evicted state.
-        assert!(d.is_new("ns/pod-a", "error one"),
-            "line must re-emit after pod eviction");
+        assert!(
+            d.is_new("ns/pod-a", "error one"),
+            "line must re-emit after pod eviction"
+        );
     }
 
     #[test]
@@ -413,8 +425,10 @@ mod tests {
         // A line seen on pod-a must not suppress the same line on pod-b.
         let mut d = LogDeduper::new(64, Duration::from_secs(60));
         d.is_new("ns/pod-a", "error: connection refused");
-        assert!(d.is_new("ns/pod-b", "error: connection refused"),
-            "pods must maintain independent dedup state");
+        assert!(
+            d.is_new("ns/pod-b", "error: connection refused"),
+            "pods must maintain independent dedup state"
+        );
     }
 
     #[test]
@@ -428,8 +442,10 @@ mod tests {
         assert_eq!(d.total_entries(), 2, "cap must be respected");
 
         // line-1 was evicted so it must now be treated as new.
-        assert!(d.is_new("ns/pod-a", "line-1"),
-            "evicted line must re-emit as if new");
+        assert!(
+            d.is_new("ns/pod-a", "line-1"),
+            "evicted line must re-emit as if new"
+        );
     }
 
     #[test]
@@ -453,13 +469,19 @@ mod tests {
 
     #[test]
     fn classify_panic_as_critical() {
-        assert_eq!(classify_line("thread 'main' panicked at 'overflow'"), Severity::Critical);
+        assert_eq!(
+            classify_line("thread 'main' panicked at 'overflow'"),
+            Severity::Critical
+        );
     }
 
     #[test]
     fn long_line_is_cut_with_a_marker() {
         let agent = AgentId(Uuid::now_v7());
-        let message = |line: &str| match line_to_message(line, "shop", "api-0", agent, "node-1").event.payload {
+        let message = |line: &str| match line_to_message(line, "shop", "api-0", agent, "node-1")
+            .event
+            .payload
+        {
             Payload::KubeWorkload(p) => p.message.unwrap_or_default(),
             _ => String::new(),
         };
@@ -470,7 +492,10 @@ mod tests {
 
     #[test]
     fn classify_fatal_as_critical() {
-        assert_eq!(classify_line("FATAL: cannot allocate memory"), Severity::Critical);
+        assert_eq!(
+            classify_line("FATAL: cannot allocate memory"),
+            Severity::Critical
+        );
     }
 
     #[test]
@@ -485,7 +510,10 @@ mod tests {
 
     #[test]
     fn classify_info_line_as_info() {
-        assert_eq!(classify_line("INFO: server started on :8080"), Severity::Info);
+        assert_eq!(
+            classify_line("INFO: server started on :8080"),
+            Severity::Info
+        );
     }
 
     // ── hash_line collision sanity ────────────────────────────────────────────

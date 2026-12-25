@@ -67,7 +67,9 @@ fn aggregate(
     // Per-category overall mean, in a stable category order.
     let mut buckets: BTreeMap<&'static str, (Category, f64, usize)> = BTreeMap::new();
     for r in results {
-        let entry = buckets.entry(r.category.label()).or_insert((r.category, 0.0, 0));
+        let entry = buckets
+            .entry(r.category.label())
+            .or_insert((r.category, 0.0, 0));
         entry.1 += r.score.overall();
         entry.2 += 1;
     }
@@ -134,7 +136,13 @@ pub async fn bench_recorded(backend: &RecordedBackend, corpus: &[Fixture]) -> Re
         results.push(r);
     }
     let mem_mb = backend.memory_mb().await;
-    Ok(aggregate(backend.name(), true, backend.captured_on().to_string(), mem_mb, &results))
+    Ok(aggregate(
+        backend.name(),
+        true,
+        backend.captured_on().to_string(),
+        mem_mb,
+        &results,
+    ))
 }
 
 /// Replay every committed recorded run under `recordings_root` against `corpus`,
@@ -184,7 +192,11 @@ mod tests {
         assert_eq!(rows.len(), 3, "#157 needs >=3 scored models");
         // A capable model should beat the weak baseline if present.
         let qwen3 = rows.iter().find(|r| r.model.contains("qwen3")).unwrap();
-        assert!(qwen3.overall > 0.5, "qwen3 should score reasonably, got {}", qwen3.overall);
+        assert!(
+            qwen3.overall > 0.5,
+            "qwen3 should score reasonably, got {}",
+            qwen3.overall
+        );
     }
 
     #[tokio::test]
@@ -206,7 +218,11 @@ mod tests {
             best
         );
         // And the weak model must trip hallucination traps (low faithfulness).
-        assert!(weak.faithfulness < 0.7, "weak faithfulness was {:.2}", weak.faithfulness);
+        assert!(
+            weak.faithfulness < 0.7,
+            "weak faithfulness was {:.2}",
+            weak.faithfulness
+        );
     }
 
     /// Golden regression for the published results table + site page.

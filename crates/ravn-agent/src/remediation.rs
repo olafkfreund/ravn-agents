@@ -39,8 +39,12 @@ pub fn load_pinned_keyring(cred_dir: &Path) -> Option<Keyring> {
     if let Ok(json) = std::fs::read_to_string(&ring_path) {
         match Keyring::from_json(&json) {
             Ok(ring) if !ring.is_empty() => return Some(ring),
-            Ok(_) => tracing::warn!(path = %ring_path.display(), "pinned keyring is empty; ignoring"),
-            Err(e) => tracing::warn!(%e, path = %ring_path.display(), "pinned keyring is unreadable"),
+            Ok(_) => {
+                tracing::warn!(path = %ring_path.display(), "pinned keyring is empty; ignoring")
+            }
+            Err(e) => {
+                tracing::warn!(%e, path = %ring_path.display(), "pinned keyring is unreadable")
+            }
         }
     }
     // Legacy single pinned key.
@@ -82,12 +86,18 @@ impl Ledger {
                 }
             }
         }
-        Self { path, seen: Mutex::new(seen) }
+        Self {
+            path,
+            seen: Mutex::new(seen),
+        }
     }
 
     /// Whether this command id has already been executed.
     pub fn contains(&self, id: Uuid) -> bool {
-        self.seen.lock().expect("ledger mutex poisoned").contains(&id)
+        self.seen
+            .lock()
+            .expect("ledger mutex poisoned")
+            .contains(&id)
     }
 
     /// Record a command id as executed (in memory and appended to disk).
@@ -97,7 +107,10 @@ impl Ledger {
             if let Some(parent) = self.path.parent() {
                 std::fs::create_dir_all(parent).ok();
             }
-            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
             writeln!(f, "{id}")?;
         }
         Ok(())
@@ -126,7 +139,11 @@ pub async fn process_command(
     }
     if let Err(e) = verify_envelope_with(ring, env, now) {
         tracing::warn!(command_id = %env.command_id, %e, "rejecting command: signature/expiry");
-        return Some(result(env.command_id, ActionStatus::Rejected, e.to_string()));
+        return Some(result(
+            env.command_id,
+            ActionStatus::Rejected,
+            e.to_string(),
+        ));
     }
     // A validly signed command for another host must not run here (#180).
     if env.agent_id.0 != agent_id {
@@ -141,14 +158,22 @@ pub async fn process_command(
     }
     match dispatch.await {
         Ok(r) => Some(r),
-        Err(e) => {
-            Some(result(env.command_id, ActionStatus::Failed, format!("dispatch failed: {e}")))
-        }
+        Err(e) => Some(result(
+            env.command_id,
+            ActionStatus::Failed,
+            format!("dispatch failed: {e}"),
+        )),
     }
 }
 
 fn result(command_id: Uuid, status: ActionStatus, detail: String) -> ActionResult {
-    ActionResult { command_id, status, detail: Some(detail), observed_state: None, finished_at: Utc::now() }
+    ActionResult {
+        command_id,
+        status,
+        detail: Some(detail),
+        observed_state: None,
+        finished_at: Utc::now(),
+    }
 }
 
 /// Time allowed to write a command to the actuator.
@@ -162,7 +187,11 @@ const ACTUATOR_GRACE_SECS: u64 = 300;
 /// round-trip); `ravnd` holds no privilege — the actuator does the work.
 pub fn send_to_actuator(socket: &Path, env: &CommandEnvelope) -> anyhow::Result<ActionResult> {
     let verify = env.verify.as_ref().map_or(0, |v| v.timeout_s);
-    send_with_timeout(socket, env, Duration::from_secs(verify.saturating_add(ACTUATOR_GRACE_SECS)))
+    send_with_timeout(
+        socket,
+        env,
+        Duration::from_secs(verify.saturating_add(ACTUATOR_GRACE_SECS)),
+    )
 }
 
 /// `ravnd`'s dispatch: [`send_to_actuator`] blocks on the socket, so it runs off
@@ -288,7 +317,10 @@ impl PollState {
             );
         }
 
-        (std::time::Duration::from_secs(self.backoff_secs), circuit_opened)
+        (
+            std::time::Duration::from_secs(self.backoff_secs),
+            circuit_opened,
+        )
     }
 
     /// Whether the circuit is currently open (too many consecutive failures).
@@ -320,7 +352,9 @@ impl std::fmt::Debug for Bearer {
 impl Bearer {
     pub fn new(agent: Option<String>, api: Option<String>) -> Self {
         Self {
-            agent: agent.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            agent: agent
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             api: api.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         }
     }
@@ -347,8 +381,10 @@ impl Bearer {
         let resp = req.send().await?;
 
         use reqwest::StatusCode;
-        if matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS)
-            && self.agent.is_some()
+        if matches!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS
+        ) && self.agent.is_some()
         {
             if let Some(fallback) = self.api.as_deref() {
                 tracing::warn!(
@@ -422,7 +458,11 @@ pub async fn run<D, F>(
         // pinned now, before any command signed by the new key arrives (#150).
         refresh_keyring(&http, &base_url, &bearer, &ring, &cred_dir).await;
 
-        match poll_once(&http, &base_url, agent_id, &bearer, &ring, &ledger, &dispatch).await {
+        match poll_once(
+            &http, &base_url, agent_id, &bearer, &ring, &ledger, &dispatch,
+        )
+        .await
+        {
             Ok(()) => state.record_success(),
             Err(e) => {
                 let (_delay, _opened) = state.record_error(&e);
@@ -444,8 +484,15 @@ async fn refresh_keyring(
     cred_dir: &Path,
 ) {
     let url = format!("{}/command-keys", base_url.trim_end_matches('/'));
-    let json = match async { bearer.send(|| http.get(&url)).await?.error_for_status()?.text().await }
-        .await
+    let json = match async {
+        bearer
+            .send(|| http.get(&url))
+            .await?
+            .error_for_status()?
+            .text()
+            .await
+    }
+    .await
     {
         Ok(j) => j,
         Err(e) => {
@@ -489,7 +536,10 @@ async fn refresh_keyring(
     }
     let kids = next.kids();
     *ring.write().expect("keyring lock poisoned") = next;
-    tracing::info!(?kids, "command-signing keyring updated; new trust set pinned");
+    tracing::info!(
+        ?kids,
+        "command-signing keyring updated; new trust set pinned"
+    );
 }
 
 async fn poll_once<D, F>(
@@ -507,18 +557,27 @@ where
 {
     let base = base_url.trim_end_matches('/');
     let url = format!("{base}/agents/{agent_id}/commands");
-    let envelopes: Vec<CommandEnvelope> =
-        bearer.send(|| http.get(&url)).await?.error_for_status()?.json().await?;
+    let envelopes: Vec<CommandEnvelope> = bearer
+        .send(|| http.get(&url))
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
 
     for env in &envelopes {
         // Cloned so the lock is never held across `.await`.
         let ring = ring.read().expect("keyring lock poisoned").clone();
         // `dispatch` is only called once `process_command` polls this, after its checks.
         let dispatched = async { dispatch(env.clone(), ring.clone()).await };
-        let Some(result) = process_command(env, agent_id, &ring, ledger, Utc::now(), dispatched).await else {
+        let Some(result) =
+            process_command(env, agent_id, &ring, ledger, Utc::now(), dispatched).await
+        else {
             continue;
         };
-        let post_url = format!("{base}/agents/{agent_id}/commands/{}/result", result.command_id);
+        let post_url = format!(
+            "{base}/agents/{agent_id}/commands/{}/result",
+            result.command_id
+        );
         match bearer.send(|| http.post(&post_url).json(&result)).await {
             Ok(resp) => {
                 if let Err(e) = resp.error_for_status() {
@@ -536,9 +595,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use ravn_core::{AgentId, ApprovalRef, Capability, RiskTier};
     use ravn_crypto::{generate_signing_key, sign_envelope, SigningKey};
+    use std::sync::Arc;
 
     // -----------------------------------------------------------------------
     // PollState / backoff tests
@@ -687,7 +746,11 @@ mod tests {
     }
 
     fn temp_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("ravn-{name}-{}-{}", std::process::id(), Uuid::now_v7()))
+        std::env::temp_dir().join(format!(
+            "ravn-{name}-{}-{}",
+            std::process::id(),
+            Uuid::now_v7()
+        ))
     }
 
     fn signed(key: &SigningKey) -> CommandEnvelope {
@@ -699,7 +762,9 @@ mod tests {
             template_version: 3,
             risk_tier: RiskTier::Safe,
             preconditions: vec![],
-            steps: vec![Capability::RestartUnit { unit: "nginx.service".into() }],
+            steps: vec![Capability::RestartUnit {
+                unit: "nginx.service".into(),
+            }],
             verify: None,
             rollback: ravn_core::Rollback::None,
             approval_ref: ApprovalRef::PolicyAuto,
@@ -749,15 +814,30 @@ mod tests {
             *calls.lock().unwrap() += 1;
             ok_result(e)
         };
-        let r = process_command(&env, env.agent_id.0, &ring_of(&key), &ledger, Utc::now(), async { send(&env) }).await;
+        let r = process_command(
+            &env,
+            env.agent_id.0,
+            &ring_of(&key),
+            &ledger,
+            Utc::now(),
+            async { send(&env) },
+        )
+        .await;
         assert_eq!(r.unwrap().status, ActionStatus::Succeeded);
         assert_eq!(*calls.lock().unwrap(), 1);
 
         // Re-processing the same command does nothing (at-most-once).
-        let r2 = process_command(&env, env.agent_id.0, &ring_of(&key), &ledger, Utc::now(), async {
-            *calls.lock().unwrap() += 1;
-            ok_result(&env)
-        })
+        let r2 = process_command(
+            &env,
+            env.agent_id.0,
+            &ring_of(&key),
+            &ledger,
+            Utc::now(),
+            async {
+                *calls.lock().unwrap() += 1;
+                ok_result(&env)
+            },
+        )
         .await;
         assert!(r2.is_none());
         assert_eq!(*calls.lock().unwrap(), 1, "send must not run again");
@@ -771,14 +851,24 @@ mod tests {
         let ledger = Ledger::load(temp_path("ledger"));
 
         let mut ran = false;
-        let r = process_command(&env, env.agent_id.0, &ring_of(&key), &ledger, Utc::now(), async {
-            ran = true;
-            ok_result(&env)
-        })
+        let r = process_command(
+            &env,
+            env.agent_id.0,
+            &ring_of(&key),
+            &ledger,
+            Utc::now(),
+            async {
+                ran = true;
+                ok_result(&env)
+            },
+        )
         .await;
         assert_eq!(r.unwrap().status, ActionStatus::Rejected);
         assert!(!ran, "a forged command must never reach the actuator");
-        assert!(!ledger.contains(env.command_id), "rejected commands are not recorded as executed");
+        assert!(
+            !ledger.contains(env.command_id),
+            "rejected commands are not recorded as executed"
+        );
     }
 
     #[tokio::test]
@@ -786,9 +876,14 @@ mod tests {
         let key = generate_signing_key();
         let env = signed(&key);
         let ledger = Ledger::load(temp_path("ledger"));
-        let r = process_command(&env, env.agent_id.0, &ring_of(&key), &ledger, Utc::now(), async {
-            Err(anyhow::anyhow!("connection refused"))
-        })
+        let r = process_command(
+            &env,
+            env.agent_id.0,
+            &ring_of(&key),
+            &ledger,
+            Utc::now(),
+            async { Err(anyhow::anyhow!("connection refused")) },
+        )
         .await;
         assert_eq!(r.unwrap().status, ActionStatus::Failed);
         // Recorded before dispatch — at-most-once even on dispatch failure.
@@ -811,7 +906,12 @@ mod tests {
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
             let got: CommandEnvelope = serde_json::from_str(line.trim()).unwrap();
-            let mut out = serde_json::to_vec(&result(got.command_id, ActionStatus::Succeeded, "done".into())).unwrap();
+            let mut out = serde_json::to_vec(&result(
+                got.command_id,
+                ActionStatus::Succeeded,
+                "done".into(),
+            ))
+            .unwrap();
             out.push(b'\n');
             let mut w = stream;
             w.write_all(&out).unwrap();
@@ -948,8 +1048,10 @@ mod tests {
                 headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
             }
         }
-        let content_len: usize =
-            headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let content_len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         while buf.len() < header_end + content_len {
             let n = stream.read(&mut tmp).await.unwrap();
             if n == 0 {
@@ -1001,7 +1103,10 @@ mod tests {
         let http = reqwest::Client::new();
         let bearer = Bearer::new(Some("agent-tok".into()), Some("api-tok".into()));
 
-        let resp = bearer.send(|| http.get(format!("{base}/test"))).await.unwrap();
+        let resp = bearer
+            .send(|| http.get(format!("{base}/test")))
+            .await
+            .unwrap();
         handle.await.unwrap();
 
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
@@ -1018,7 +1123,10 @@ mod tests {
         let http = reqwest::Client::new();
         let bearer = Bearer::new(Some("agent-tok".into()), Some("api-tok".into()));
 
-        let resp = bearer.send(|| http.get(format!("{base}/test"))).await.unwrap();
+        let resp = bearer
+            .send(|| http.get(format!("{base}/test")))
+            .await
+            .unwrap();
         handle.await.unwrap();
 
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
@@ -1032,7 +1140,10 @@ mod tests {
         let http = reqwest::Client::new();
         let bearer = Bearer::new(Some("agent-tok".into()), Some("api-tok".into()));
 
-        let resp = bearer.send(|| http.get(format!("{base}/test"))).await.unwrap();
+        let resp = bearer
+            .send(|| http.get(format!("{base}/test")))
+            .await
+            .unwrap();
         handle.await.unwrap();
 
         assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
@@ -1048,7 +1159,10 @@ mod tests {
         let http = reqwest::Client::new();
         let bearer = Bearer::new(None, Some("api-tok".into()));
 
-        let resp = bearer.send(|| http.get(format!("{base}/test"))).await.unwrap();
+        let resp = bearer
+            .send(|| http.get(format!("{base}/test")))
+            .await
+            .unwrap();
         handle.await.unwrap();
 
         assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
@@ -1091,9 +1205,23 @@ mod tests {
         let ledger = Ledger::load(temp_path("remediation-ledger"));
 
         refresh_keyring(&http, &base, &bearer, &ring, &cred_dir).await;
-        assert_eq!(ring.read().unwrap().len(), 2, "refreshed keyring should be swapped in");
+        assert_eq!(
+            ring.read().unwrap().len(),
+            2,
+            "refreshed keyring should be swapped in"
+        );
 
-        poll_once(&http, &base, agent_id, &bearer, &ring, &ledger, &no_dispatch).await.unwrap();
+        poll_once(
+            &http,
+            &base,
+            agent_id,
+            &bearer,
+            &ring,
+            &ledger,
+            &no_dispatch,
+        )
+        .await
+        .unwrap();
         handle.await.unwrap();
 
         let calls = seen.lock().await;
@@ -1108,7 +1236,11 @@ mod tests {
         ];
         for (i, expected_line) in expected_paths.iter().enumerate() {
             assert_eq!(&calls[i].0, expected_line);
-            let expected_auth = if i % 2 == 0 { "Bearer agent-tok" } else { "Bearer api-tok" };
+            let expected_auth = if i % 2 == 0 {
+                "Bearer agent-tok"
+            } else {
+                "Bearer api-tok"
+            };
             assert_eq!(calls[i].1.as_deref(), Some(expected_auth));
         }
 
@@ -1123,8 +1255,12 @@ mod tests {
         let agent_id = env.agent_id.0;
         let pending = serde_json::to_string(&vec![env]).unwrap();
         // GET commands, POST result, then the same envelope offered again.
-        let (base, seen, handle) =
-            spawn_mock_http(vec![(200, pending.clone()), (200, "{}".into()), (200, pending)]).await;
+        let (base, seen, handle) = spawn_mock_http(vec![
+            (200, pending.clone()),
+            (200, "{}".into()),
+            (200, pending),
+        ])
+        .await;
 
         let http = reqwest::Client::new();
         let bearer = Bearer::new(Some("agent-tok".into()), None);
@@ -1138,14 +1274,23 @@ mod tests {
         };
 
         for _ in 0..2 {
-            poll_once(&http, &base, agent_id, &bearer, &ring, &ledger, &dispatch).await.unwrap();
+            poll_once(&http, &base, agent_id, &bearer, &ring, &ledger, &dispatch)
+                .await
+                .unwrap();
         }
         handle.await.unwrap();
 
-        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1, "dispatch must run once");
+        assert_eq!(
+            ran.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "dispatch must run once"
+        );
         let calls = seen.lock().await;
         assert_eq!(calls.len(), 3);
-        assert_eq!(calls[1].0, format!("POST /agents/{agent_id}/commands/{cmd_id}/result HTTP/1.1"));
+        assert_eq!(
+            calls[1].0,
+            format!("POST /agents/{agent_id}/commands/{cmd_id}/result HTTP/1.1")
+        );
         assert_eq!(calls[1].1.as_deref(), Some("Bearer agent-tok"));
     }
 
@@ -1155,11 +1300,8 @@ mod tests {
         let ring_json = ring_of(&key).to_json();
         let agent_id = Uuid::now_v7();
 
-        let (base, seen, handle) = spawn_mock_http(vec![
-            (200, ring_json),
-            (200, "[]".into()),
-        ])
-        .await;
+        let (base, seen, handle) =
+            spawn_mock_http(vec![(200, ring_json), (200, "[]".into())]).await;
 
         let http = reqwest::Client::new();
         let bearer = Bearer::new(None, Some("api-tok".into()));
@@ -1168,7 +1310,17 @@ mod tests {
         let ledger = Ledger::load(temp_path("fallback-ledger"));
 
         refresh_keyring(&http, &base, &bearer, &ring, &cred_dir).await;
-        poll_once(&http, &base, agent_id, &bearer, &ring, &ledger, &no_dispatch).await.unwrap();
+        poll_once(
+            &http,
+            &base,
+            agent_id,
+            &bearer,
+            &ring,
+            &ledger,
+            &no_dispatch,
+        )
+        .await
+        .unwrap();
         handle.await.unwrap();
 
         let calls = seen.lock().await;
@@ -1182,7 +1334,14 @@ mod tests {
     /// Serve `doc` from `/command-keys` once and run one refresh against it.
     async fn refresh_with(doc: String, ring: &RwLock<Keyring>, cred_dir: &Path) {
         let (base, _seen, handle) = spawn_mock_http(vec![(200, doc)]).await;
-        refresh_keyring(&reqwest::Client::new(), &base, &Bearer::default(), ring, cred_dir).await;
+        refresh_keyring(
+            &reqwest::Client::new(),
+            &base,
+            &Bearer::default(),
+            ring,
+            cred_dir,
+        )
+        .await;
         handle.await.unwrap();
     }
 
@@ -1198,7 +1357,11 @@ mod tests {
 
         for doc in [evil.to_json(), evil.to_signed_json(&attacker, i64::MAX)] {
             refresh_with(doc, &ring, &cred_dir).await;
-            assert_eq!(ring.read().unwrap().kids(), ring_of(&pinned).kids(), "ring must not change");
+            assert_eq!(
+                ring.read().unwrap().kids(),
+                ring_of(&pinned).kids(),
+                "ring must not change"
+            );
             let after = std::fs::read_to_string(cred_dir.join(KEYRING_FILE)).unwrap();
             assert_eq!(after, before, "pin on disk must not change");
         }
@@ -1220,7 +1383,11 @@ mod tests {
 
         let cred_dir = temp_path("walk-creds");
         let ring = RwLock::new(ring_of(&old));
-        for (doc, keys, at) in [(&pre_doc, 2, 100), (&cut_doc, 2, 200), (&retired_doc, 1, 300)] {
+        for (doc, keys, at) in [
+            (&pre_doc, 2, 100),
+            (&cut_doc, 2, 200),
+            (&retired_doc, 1, 300),
+        ] {
             refresh_with(doc.clone(), &ring, &cred_dir).await;
             assert_eq!(ring.read().unwrap().len(), keys);
             assert_eq!(ring.read().unwrap().issued_at(), at);
@@ -1228,7 +1395,11 @@ mod tests {
 
         for doc in [pre_doc, cut_doc] {
             refresh_with(doc, &ring, &cred_dir).await;
-            assert_eq!(ring.read().unwrap().kids(), vec![new_kid.clone()], "retired key stays out");
+            assert_eq!(
+                ring.read().unwrap().kids(),
+                vec![new_kid.clone()],
+                "retired key stays out"
+            );
         }
         assert_eq!(load_pinned_keyring(&cred_dir).unwrap().issued_at(), 300);
         let _ = std::fs::remove_dir_all(&cred_dir);
@@ -1251,7 +1422,9 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let start = ticks.load(Ordering::SeqCst);
             let mut line = String::new();
-            BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
             std::thread::sleep(delay);
             *held_bg.lock().unwrap() = Some(ticks.load(Ordering::SeqCst) - start);
             if reply {
@@ -1276,10 +1449,24 @@ mod tests {
         let http = reqwest::Client::new();
         let socket = socket.to_path_buf();
         let dispatch = move |env, _| dispatch_to_actuator(socket.clone(), env);
-        poll_once(&http, &base, agent_id, &Bearer::default(), &ring, &ledger, &dispatch).await.unwrap();
+        poll_once(
+            &http,
+            &base,
+            agent_id,
+            &Bearer::default(),
+            &ring,
+            &ledger,
+            &dispatch,
+        )
+        .await
+        .unwrap();
         handle.await.unwrap();
         let recorded = ledger.contains(env.command_id);
-        assert_eq!(recorded, env.agent_id.0 == agent_id, "only this agent's commands are recorded");
+        assert_eq!(
+            recorded,
+            env.agent_id.0 == agent_id,
+            "only this agent's commands are recorded"
+        );
     }
 
     #[tokio::test]
@@ -1288,7 +1475,10 @@ mod tests {
         let env = signed(&key);
         let (sock, held) = fake_actuator(false, Duration::ZERO, Default::default());
         poll_one(&key, &env, Uuid::now_v7(), &sock).await;
-        assert!(held.lock().unwrap().is_none(), "actuator must not be contacted");
+        assert!(
+            held.lock().unwrap().is_none(),
+            "actuator must not be contacted"
+        );
         let _ = std::fs::remove_file(&sock);
     }
 
@@ -1308,7 +1498,10 @@ mod tests {
         poll_one(&key, &env, env.agent_id.0, &sock).await;
         ticker.abort();
         let during = held.lock().unwrap().expect("actuator was contacted");
-        assert!(during >= 5, "other tasks must run during dispatch, saw {during} ticks");
+        assert!(
+            during >= 5,
+            "other tasks must run during dispatch, saw {during} ticks"
+        );
         let _ = std::fs::remove_file(&sock);
     }
 
@@ -1318,7 +1511,10 @@ mod tests {
         let (sock, _held) = fake_actuator(false, Duration::from_secs(3), Default::default());
         let started = std::time::Instant::now();
         assert!(send_with_timeout(&sock, &env, Duration::from_millis(100)).is_err());
-        assert!(started.elapsed() < Duration::from_secs(2), "read must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "read must time out"
+        );
         let _ = std::fs::remove_file(&sock);
     }
 }

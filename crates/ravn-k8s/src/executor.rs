@@ -55,16 +55,16 @@ pub fn is_valid_k8s_name(name: &str) -> bool {
 
 /// Validate both fields of a (namespace, resource) pair. Returns a combined
 /// error message if either field is invalid.
-fn validate_ns_and_name(
-    namespace: &str,
-    name: &str,
-    name_label: &str,
-) -> Result<(), ExecError> {
+fn validate_ns_and_name(namespace: &str, name: &str, name_label: &str) -> Result<(), ExecError> {
     if !is_valid_k8s_name(namespace) {
-        return Err(ExecError(format!("invalid Kubernetes namespace: {namespace:?}")));
+        return Err(ExecError(format!(
+            "invalid Kubernetes namespace: {namespace:?}"
+        )));
     }
     if !is_valid_k8s_name(name) {
-        return Err(ExecError(format!("invalid Kubernetes {name_label}: {name:?}")));
+        return Err(ExecError(format!(
+            "invalid Kubernetes {name_label}: {name:?}"
+        )));
     }
     Ok(())
 }
@@ -89,16 +89,10 @@ fn single_pod_state(pod: &Pod) -> &str {
         let Some(state) = cs.state.as_ref() else {
             return false;
         };
-        let waiting_crash = state
-            .waiting
-            .as_ref()
-            .and_then(|w| w.reason.as_deref())
-            == Some("CrashLoopBackOff");
-        let terminated_crash = cs.restart_count > 0
-            && state
-                .terminated
-                .as_ref()
-                .is_some_and(|t| t.exit_code != 0);
+        let waiting_crash =
+            state.waiting.as_ref().and_then(|w| w.reason.as_deref()) == Some("CrashLoopBackOff");
+        let terminated_crash =
+            cs.restart_count > 0 && state.terminated.as_ref().is_some_and(|t| t.exit_code != 0);
         waiting_crash || terminated_crash
     });
     if crash_looping {
@@ -194,8 +188,7 @@ fn prepare_delete_pod(
     let live_count = pods
         .iter()
         .filter(|p| {
-            p.metadata.deletion_timestamp.is_none()
-                && controller_owner_uid(p) == Some(owner_uid)
+            p.metadata.deletion_timestamp.is_none() && controller_owner_uid(p) == Some(owner_uid)
         })
         .count();
 
@@ -238,13 +231,16 @@ impl KubeExecutor {
             .await
             .map_err(|e| ExecError(format!("listing pods in {namespace}: {e}")))?;
         let (owner_uid, before, params) = prepare_delete_pod(&pod_list.items, namespace, pod)?;
-        api.delete(pod, &params).await.map_err(|e| {
-            ExecError(format!("deleting pod {namespace}/{pod}: {e}"))
-        })?;
+        api.delete(pod, &params)
+            .await
+            .map_err(|e| ExecError(format!("deleting pod {namespace}/{pod}: {e}")))?;
         self.replaced
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((namespace.to_string(), pod.to_string()), (owner_uid, before));
+            .insert(
+                (namespace.to_string(), pod.to_string()),
+                (owner_uid, before),
+            );
         tracing::info!(namespace, pod, before, "deleted pod for restart");
         Ok(None)
     }
@@ -278,7 +274,11 @@ impl KubeExecutor {
         )
         .await
         .map_err(|e| ExecError(format!("patching deployment {namespace}/{deployment}: {e}")))?;
-        tracing::info!(namespace, deployment, "triggered deployment rollout restart");
+        tracing::info!(
+            namespace,
+            deployment,
+            "triggered deployment rollout restart"
+        );
         Ok(None)
     }
 
@@ -290,8 +290,10 @@ impl KubeExecutor {
         validate_ns_and_name(namespace, pod_prefix, "pod prefix")?;
         let api: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
         let lp = ListParams::default();
-        let pod_list =
-            api.list(&lp).await.map_err(|e| ExecError(format!("listing pods in {namespace}: {e}")))?;
+        let pod_list = api
+            .list(&lp)
+            .await
+            .map_err(|e| ExecError(format!("listing pods in {namespace}: {e}")))?;
 
         let replaced = self
             .replaced
@@ -299,9 +301,7 @@ impl KubeExecutor {
             .unwrap_or_else(|e| e.into_inner())
             .get(&(namespace.to_string(), pod_prefix.to_string()))
             .cloned();
-        let replaced_ref = replaced
-            .as_ref()
-            .map(|(uid, count)| (uid.as_str(), *count));
+        let replaced_ref = replaced.as_ref().map(|(uid, count)| (uid.as_str(), *count));
 
         // shortcut: a point-in-time read (spec D5). A crash-looping container
         // caught between crashes reads Running, both in a precondition (the
@@ -322,15 +322,15 @@ impl CapabilityExecutor for KubeExecutor {
         // async), so we await them directly — no `block_on` runtime re-entry.
         Box::pin(async move {
             match cap {
-                Capability::DeletePod { namespace, pod } => {
-                    self.delete_pod(namespace, pod).await
-                }
-                Capability::RestartDeployment { namespace, deployment } => {
-                    self.restart_deployment(namespace, deployment).await
-                }
-                Capability::PodState { namespace, pod_prefix } => {
-                    self.pod_state(namespace, pod_prefix).await
-                }
+                Capability::DeletePod { namespace, pod } => self.delete_pod(namespace, pod).await,
+                Capability::RestartDeployment {
+                    namespace,
+                    deployment,
+                } => self.restart_deployment(namespace, deployment).await,
+                Capability::PodState {
+                    namespace,
+                    pod_prefix,
+                } => self.pod_state(namespace, pod_prefix).await,
                 // Host capabilities — not this executor's concern.
                 Capability::ResetFailed { .. }
                 | Capability::RestartUnit { .. }
@@ -374,13 +374,21 @@ mod tests {
     #[test]
     fn validate_ns_and_name_errors_on_bad_namespace() {
         let err = validate_ns_and_name("BAD-NS", "ok-pod", "pod name").unwrap_err();
-        assert!(err.0.contains("namespace"), "error should mention namespace, got: {}", err.0);
+        assert!(
+            err.0.contains("namespace"),
+            "error should mention namespace, got: {}",
+            err.0
+        );
     }
 
     #[test]
     fn validate_ns_and_name_errors_on_bad_pod_name() {
         let err = validate_ns_and_name("good-ns", "BAD POD", "pod name").unwrap_err();
-        assert!(err.0.contains("pod name"), "error should mention pod name, got: {}", err.0);
+        assert!(
+            err.0.contains("pod name"),
+            "error should mention pod name, got: {}",
+            err.0
+        );
     }
 
     #[test]
@@ -470,7 +478,10 @@ mod tests {
                 }]
             }
         }));
-        assert_eq!(pods_state(&[pod], "web-1", None).as_deref(), Some("NotReady"));
+        assert_eq!(
+            pods_state(&[pod], "web-1", None).as_deref(),
+            Some("NotReady")
+        );
     }
 
     #[test]
@@ -479,7 +490,10 @@ mod tests {
             "metadata": { "name": "web-1" },
             "status": { "phase": "Running" }
         }));
-        assert_eq!(pods_state(&[pod], "web-1", None).as_deref(), Some("NotReady"));
+        assert_eq!(
+            pods_state(&[pod], "web-1", None).as_deref(),
+            Some("NotReady")
+        );
     }
 
     #[test]
@@ -571,7 +585,10 @@ mod tests {
                 "containerStatuses": []
             }
         }));
-        assert_eq!(pods_state(&[pod], "web-1", None).as_deref(), Some("NotReady"));
+        assert_eq!(
+            pods_state(&[pod], "web-1", None).as_deref(),
+            Some("NotReady")
+        );
     }
 
     #[test]
@@ -583,8 +600,14 @@ mod tests {
         let unknown = pod_from_json(serde_json::json!({
             "metadata": { "name": "web-2" }
         }));
-        assert_eq!(pods_state(&[pending], "web-1", None).as_deref(), Some("Pending"));
-        assert_eq!(pods_state(&[unknown], "web-2", None).as_deref(), Some("Unknown"));
+        assert_eq!(
+            pods_state(&[pending], "web-1", None).as_deref(),
+            Some("Pending")
+        );
+        assert_eq!(
+            pods_state(&[unknown], "web-2", None).as_deref(),
+            Some("Unknown")
+        );
         assert_eq!(pods_state(&[], "web-1", None), None);
     }
 
@@ -635,8 +658,8 @@ mod tests {
                 }]
             }
         }));
-        let err = prepare_delete_pod(&[terminating], "ravn-test", "heal-target-abc-111")
-            .unwrap_err();
+        let err =
+            prepare_delete_pod(&[terminating], "ravn-test", "heal-target-abc-111").unwrap_err();
         assert!(
             err.0.contains("refusing to delete"),
             "unexpected error: {}",
@@ -706,6 +729,10 @@ mod tests {
         assert_eq!(owner_uid, "rs-uid-1");
         assert_eq!(live_count, 2);
         let uid = params.preconditions.and_then(|p| p.uid);
-        assert_eq!(uid.as_deref(), Some("pod-uid-1"), "delete must be bound to the checked pod");
+        assert_eq!(
+            uid.as_deref(),
+            Some("pod-uid-1"),
+            "delete must be bound to the checked pod"
+        );
     }
 }

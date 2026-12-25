@@ -21,7 +21,9 @@ struct Detected {
 /// Classify a journal record as an auth event, if it is one.
 pub fn classify(rec: &Map<String, Value>, agent_id: Uuid, host: &str) -> Option<Event> {
     let field = |k: &str| rec.get(k).and_then(Value::as_str);
-    let ident = field("SYSLOG_IDENTIFIER").or_else(|| field("_COMM")).unwrap_or("");
+    let ident = field("SYSLOG_IDENTIFIER")
+        .or_else(|| field("_COMM"))
+        .unwrap_or("");
     let transport = field("_TRANSPORT").unwrap_or("");
     let msg = field("MESSAGE")?;
 
@@ -142,7 +144,11 @@ fn classify_audit(msg: &str) -> Option<Detected> {
         user: word_after(msg, "acct="),
         remote: word_after(msg, "addr=").filter(|a| a != "?"),
         succeeded,
-        severity: if succeeded { Severity::Info } else { Severity::Warning },
+        severity: if succeeded {
+            Severity::Info
+        } else {
+            Severity::Warning
+        },
     })
 }
 
@@ -197,7 +203,10 @@ mod tests {
 
     #[test]
     fn ssh_accepted_login() {
-        let e = auth("sshd", "Accepted publickey for alice from 10.0.0.5 port 53122 ssh2");
+        let e = auth(
+            "sshd",
+            "Accepted publickey for alice from 10.0.0.5 port 53122 ssh2",
+        );
         assert_eq!(e.source(), Source::Auth);
         assert_eq!(e.severity, Severity::Notice);
         let p = payload(&e);
@@ -209,7 +218,10 @@ mod tests {
 
     #[test]
     fn ssh_failed_password() {
-        let e = auth("sshd", "Failed password for bob from 203.0.113.9 port 40000 ssh2");
+        let e = auth(
+            "sshd",
+            "Failed password for bob from 203.0.113.9 port 40000 ssh2",
+        );
         let p = payload(&e);
         assert_eq!(p.action, "ssh_failed");
         assert_eq!(p.user.as_deref(), Some("bob"));
@@ -219,7 +231,10 @@ mod tests {
 
     #[test]
     fn ssh_failed_invalid_user() {
-        let e = auth("sshd", "Failed password for invalid user root from 1.2.3.4 port 22 ssh2");
+        let e = auth(
+            "sshd",
+            "Failed password for invalid user root from 1.2.3.4 port 22 ssh2",
+        );
         let p = payload(&e);
         assert_eq!(p.user.as_deref(), Some("root"));
         assert_eq!(p.remote_addr.as_deref(), Some("1.2.3.4"));
@@ -227,7 +242,10 @@ mod tests {
 
     #[test]
     fn sudo_command() {
-        let e = auth("sudo", "olaf : TTY=pts/0 ; PWD=/home ; USER=root ; COMMAND=/bin/systemctl restart nginx");
+        let e = auth(
+            "sudo",
+            "olaf : TTY=pts/0 ; PWD=/home ; USER=root ; COMMAND=/bin/systemctl restart nginx",
+        );
         let p = payload(&e);
         assert_eq!(p.action, "sudo");
         assert_eq!(p.user.as_deref(), Some("olaf"));
@@ -246,6 +264,11 @@ mod tests {
 
     #[test]
     fn non_auth_returns_none() {
-        assert!(classify(&rec("kernel", "usb 1-1: new high-speed USB device"), Uuid::now_v7(), "h").is_none());
+        assert!(classify(
+            &rec("kernel", "usb 1-1: new high-speed USB device"),
+            Uuid::now_v7(),
+            "h"
+        )
+        .is_none());
     }
 }

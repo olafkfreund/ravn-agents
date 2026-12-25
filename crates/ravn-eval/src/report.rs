@@ -105,7 +105,11 @@ pub fn render_category_table(rows: &[Row]) -> String {
     for r in sorted(rows) {
         let _ = write!(out, "| {} |", r.model);
         for c in &categories {
-            let v = r.per_category.iter().find(|(cc, _)| cc == c).map(|(_, v)| *v);
+            let v = r
+                .per_category
+                .iter()
+                .find(|(cc, _)| cc == c)
+                .map(|(_, v)| *v);
             let _ = write!(out, " {} |", fmt_opt(v, 2));
         }
         out.push('\n');
@@ -152,8 +156,10 @@ pub fn render_site_page(rows: &[Row], corpus: &[Fixture]) -> String {
     );
 
     // Provenance for recorded runs so the numbers are reproducible.
-    let provenance: Vec<&Row> =
-        rows.iter().filter(|r| r.recorded && !r.captured_on.is_empty()).collect();
+    let provenance: Vec<&Row> = rows
+        .iter()
+        .filter(|r| r.recorded && !r.captured_on.is_empty())
+        .collect();
     if !provenance.is_empty() {
         out.push_str("### Recorded-run provenance\n\n");
         for r in &provenance {
@@ -201,7 +207,11 @@ mod tests {
         Row {
             model: model.into(),
             recorded,
-            captured_on: if recorded { "test CPU".into() } else { String::new() },
+            captured_on: if recorded {
+                "test CPU".into()
+            } else {
+                String::new()
+            },
             faithfulness: overall,
             actionability: overall,
             overall,

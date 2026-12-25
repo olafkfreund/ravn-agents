@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use tokio::sync::Notify;
 use ravn_core::{AgentId, Event, Heartbeat, JournaldPayload, Message, Payload, Severity};
+use tokio::sync::Notify;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 use uuid::Uuid;
 
@@ -83,19 +83,29 @@ async fn main() -> anyhow::Result<()> {
             None
         }
     };
-    let transport_token = identity.as_ref().and_then(enrollment::Identity::agent_token);
+    let transport_token = identity
+        .as_ref()
+        .and_then(enrollment::Identity::agent_token);
     let agent_token = identity
         .unwrap_or_else(|| enrollment::Identity::in_dir(&config.cred_dir))
         .agent_token();
 
     // Outbox (#21, #190): every message is stored here before it is published,
     // so it is opened before the transport connects.
-    let buffer = Arc::new(buffer::Buffer::open_or_memory(&config.buffer_path, config.buffer_max)?);
+    let buffer = Arc::new(buffer::Buffer::open_or_memory(
+        &config.buffer_path,
+        config.buffer_max,
+    )?);
     let wake = Arc::new(Notify::new());
 
     let transport = Arc::new(
-        Transport::connect(&config.server_url, config.agent_id, &config.host, transport_token)
-            .await?,
+        Transport::connect(
+            &config.server_url,
+            config.agent_id,
+            &config.host,
+            transport_token,
+        )
+        .await?,
     );
     tracing::info!("transport connected");
 
@@ -161,7 +171,9 @@ fn spawn_heartbeat(config: &Config, transport: Arc<Transport>, health: Health) {
 /// control-plane endpoint are available; otherwise log why it stays off.
 fn spawn_remediation(config: &Config, agent_token: Option<String>) {
     let Some(ring) = remediation::load_pinned_keyring(&config.cred_dir) else {
-        tracing::warn!("remediation enabled but no pinned command key (enroll first); pull disabled");
+        tracing::warn!(
+            "remediation enabled but no pinned command key (enroll first); pull disabled"
+        );
         return;
     };
     let Some(base) = config.enroll_endpoint.clone() else {
@@ -170,7 +182,9 @@ fn spawn_remediation(config: &Config, agent_token: Option<String>) {
         );
         return;
     };
-    let ledger = Arc::new(remediation::Ledger::load(config.cred_dir.join("command-ledger")));
+    let ledger = Arc::new(remediation::Ledger::load(
+        config.cred_dir.join("command-ledger"),
+    ));
     let bearer = remediation::Bearer::new(agent_token, config.api_token.clone());
     let socket = config.actuator_socket.clone();
     tracing::info!(socket = %socket.display(), "remediation command pull enabled");
@@ -308,14 +322,16 @@ async fn run_detection(
         _ => None,
     };
 
-    let digest = digest_buf
-        .map(|buf| (buf, config.digest_min_severity, config.digest_max_events));
+    let digest = digest_buf.map(|buf| (buf, config.digest_min_severity, config.digest_max_events));
     tokio::select! {
         _ = shutdown_signal() => {}
         _ = pump(rx, buffer, wake, transport, health.clone(), inference, digest) => {} // taps ended
     }
 
-    tracing::info!(published = health.published.load(Ordering::Relaxed), "detection loop ended");
+    tracing::info!(
+        published = health.published.load(Ordering::Relaxed),
+        "detection loop ended"
+    );
 }
 
 /// The detection loop: queue every event the taps emit, then hand it to the
@@ -414,13 +430,21 @@ fn build_digest_message(
     explanation: Option<ravn_core::Explanation>,
 ) -> Message {
     let now = Utc::now();
-    let severity = events.iter().map(|e| e.severity).max().unwrap_or(Severity::Notice);
+    let severity = events
+        .iter()
+        .map(|e| e.severity)
+        .max()
+        .unwrap_or(Severity::Notice);
 
     let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for e in events {
         *counts.entry(format!("{:?}", e.source())).or_default() += 1;
     }
-    let summary = counts.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ");
+    let summary = counts
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ");
 
     let mut message = Message::new(Event {
         id: Uuid::now_v7(),
@@ -464,8 +488,8 @@ fn startup_message(config: &Config) -> Message {
 }
 
 fn init_tracing(config: &Config) {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(config.log.clone()));
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(config.log.clone()));
 
     tracing_subscriber::registry()
         .with(filter)
@@ -524,8 +548,21 @@ mod tests {
     #[test]
     fn digest_message_summarizes_window() {
         let events = vec![
-            ev(Severity::Warning, Payload::Journald(JournaldPayload { message: "a".into(), ..Default::default() })),
-            ev(Severity::Error, Payload::FailedUnit(FailedUnitPayload { unit: "x".into(), result: "y".into(), ..Default::default() })),
+            ev(
+                Severity::Warning,
+                Payload::Journald(JournaldPayload {
+                    message: "a".into(),
+                    ..Default::default()
+                }),
+            ),
+            ev(
+                Severity::Error,
+                Payload::FailedUnit(FailedUnitPayload {
+                    unit: "x".into(),
+                    result: "y".into(),
+                    ..Default::default()
+                }),
+            ),
         ];
         let expl = Some(Explanation {
             text: "two issues; the failed unit matters most".into(),
@@ -535,18 +572,28 @@ mod tests {
         });
         let msg = build_digest_message(Uuid::now_v7(), "host-9", &events, expl);
 
-        assert_eq!(msg.event.severity, Severity::Error, "digest takes the window's max severity");
+        assert_eq!(
+            msg.event.severity,
+            Severity::Error,
+            "digest takes the window's max severity"
+        );
         assert!(msg.event.title.contains("2 events"));
         assert!(msg.event.category_hints.contains(&"digest".to_string()));
         // Rides the existing journald schema (no new payload variant).
         assert_eq!(msg.event.source(), Source::Journald);
-        assert_eq!(msg.explanation.as_ref().unwrap().text, "two issues; the failed unit matters most");
+        assert_eq!(
+            msg.explanation.as_ref().unwrap().text,
+            "two issues; the failed unit matters most"
+        );
     }
 
     fn message() -> Message {
         Message::new(ev(
             Severity::Error,
-            Payload::Journald(JournaldPayload { message: "a".into(), ..Default::default() }),
+            Payload::Journald(JournaldPayload {
+                message: "a".into(),
+                ..Default::default()
+            }),
         ))
     }
 
@@ -563,7 +610,9 @@ mod tests {
         assert_eq!(pass, Some(Duration::from_secs(1)));
         assert_eq!(outbox.len().unwrap(), 1);
         cursor.skip = 0;
-        assert!(drain(&outbox, &mut cursor, |_| async { Ok(()) }).await.is_none());
+        assert!(drain(&outbox, &mut cursor, |_| async { Ok(()) })
+            .await
+            .is_none());
         assert_eq!(outbox.len().unwrap(), 0);
     }
 
@@ -609,8 +658,16 @@ mod tests {
         tx.send(sent.clone()).await.unwrap();
         drop(tx);
         let health = Health::new();
-        pump(rx, outbox.clone(), Arc::default(), idle_transport().await, health.clone(), None, None)
-            .await;
+        pump(
+            rx,
+            outbox.clone(),
+            Arc::default(),
+            idle_transport().await,
+            health.clone(),
+            None,
+            None,
+        )
+        .await;
         assert_eq!(outbox.drain_batch(0, 10).unwrap()[0].2, sent);
         assert_eq!(health.published.load(Ordering::Relaxed), 1);
     }
@@ -718,7 +775,11 @@ mod tests {
             async { anyhow::bail!("connect timed out") }
         })
         .await;
-        assert_eq!(pass, Some(Duration::from_secs(1)), "the 1 s retry, not the back-off");
+        assert_eq!(
+            pass,
+            Some(Duration::from_secs(1)),
+            "the 1 s retry, not the back-off"
+        );
         assert_eq!(attempts, 1);
     }
 
@@ -730,7 +791,8 @@ mod tests {
         let server = tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let _ = socket.read(&mut [0; 8192]).await;
-                let reply = b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                let reply =
+                    b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
                 let _ = socket.write_all(reply).await;
             }
         });
@@ -748,7 +810,11 @@ mod tests {
             async move { transport.publish(&m).await }
         })
         .await;
-        assert_eq!(pass, Some(Duration::from_secs(1)), "the 1 s retry, not the back-off");
+        assert_eq!(
+            pass,
+            Some(Duration::from_secs(1)),
+            "the 1 s retry, not the back-off"
+        );
         assert_eq!(attempts, 1);
         server.abort();
     }
@@ -772,14 +838,17 @@ mod tests {
                         true => "503 Service Unavailable",
                         false => "202 Accepted",
                     };
-                    let reply =
-                        format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
                     let _ = socket.write_all(reply.as_bytes()).await;
                 }
             }
         });
         let transport = Arc::new(
-            Transport::connect(&endpoint, Uuid::now_v7(), "h", Some("t".into())).await.unwrap(),
+            Transport::connect(&endpoint, Uuid::now_v7(), "h", Some("t".into()))
+                .await
+                .unwrap(),
         );
         let (outbox, wake) = (Arc::new(outbox()), Arc::new(Notify::new()));
         for _ in 0..3 {
@@ -804,8 +873,15 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(1400)).await;
         let sent = requests.load(Ordering::Relaxed);
-        assert!((1..=2).contains(&sent), "{sent} requests in 2 s of 503 answers");
-        assert_eq!(outbox.len().unwrap(), 6, "an overloaded answer keeps the entry");
+        assert!(
+            (1..=2).contains(&sent),
+            "{sent} requests in 2 s of 503 answers"
+        );
+        assert_eq!(
+            outbox.len().unwrap(),
+            6,
+            "an overloaded answer keeps the entry"
+        );
 
         overloaded.store(false, Ordering::Relaxed);
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -841,7 +917,9 @@ mod tests {
             .unwrap();
         let (wake, message) = (Notify::new(), message());
         let queued = queue(&outbox, &wake, &transport, &message);
-        assert!(tokio::time::timeout(Duration::from_millis(300), queued).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(300), queued)
+            .await
+            .is_err());
         server.abort();
         std::fs::remove_file(path).unwrap();
     }
@@ -871,8 +949,16 @@ mod tests {
         tx.send(bare.clone()).await.unwrap();
         drop(tx);
         let transport = idle_transport().await;
-        pump(rx, outbox.clone(), Arc::default(), transport, Health::new(), Some(Arc::new(client)), None)
-            .await;
+        pump(
+            rx,
+            outbox.clone(),
+            Arc::default(),
+            transport,
+            Health::new(),
+            Some(Arc::new(client)),
+            None,
+        )
+        .await;
         let stored = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let batch = outbox.drain_batch(0, 10).unwrap();
@@ -892,8 +978,7 @@ mod tests {
     #[tokio::test]
     async fn hung_model_does_not_delay_alert() {
         let (endpoint, server) = silent_server().await;
-        let client =
-            inference::InferenceClient::new(endpoint, "m".into(), Duration::from_secs(30));
+        let client = inference::InferenceClient::new(endpoint, "m".into(), Duration::from_secs(30));
         let outbox = Arc::new(outbox());
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         tx.send(message()).await.unwrap();

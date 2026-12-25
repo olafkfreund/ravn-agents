@@ -42,7 +42,10 @@ const POLL_SECS: u64 = 10;
 
 /// A non-empty environment variable, trimmed.
 fn env(name: &str) -> Option<String> {
-    std::env::var(name).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 #[tokio::main]

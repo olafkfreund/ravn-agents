@@ -362,11 +362,15 @@ fn validate_template_paths(template: &Template) -> anyhow::Result<()> {
 /// names are listed in [`K8S_ID_PARAM_NAMES`] are additionally validated against
 /// RFC 1123 DNS-label rules (#145) before being accepted, guarding the K8s API
 /// surface against injection-shaped values.
-pub fn resolve_params(template: &Template, event: &Event) -> anyhow::Result<BTreeMap<String, String>> {
+pub fn resolve_params(
+    template: &Template,
+    event: &Event,
+) -> anyhow::Result<BTreeMap<String, String>> {
     let mut params = BTreeMap::new();
     for (name, spec) in &template.parameters {
-        let value = event_field(event, spec.from.as_str())
-            .ok_or_else(|| anyhow::anyhow!("parameter {name}: no string value at '{}'", spec.from))?;
+        let value = event_field(event, spec.from.as_str()).ok_or_else(|| {
+            anyhow::anyhow!("parameter {name}: no string value at '{}'", spec.from)
+        })?;
 
         // Validate Kubernetes identifiers before they can reach any API call (#145).
         if K8S_ID_PARAM_NAMES.contains(&name.as_str()) && !is_valid_k8s_label(value) {
@@ -396,7 +400,11 @@ pub fn build_proposal(
         template.title,
         template.id,
         template.title,
-        if detail.is_empty() { "no parameters".into() } else { detail },
+        if detail.is_empty() {
+            "no parameters".into()
+        } else {
+            detail
+        },
     );
     RemediationProposal {
         id: Uuid::now_v7(),
@@ -439,7 +447,10 @@ pub fn build_command(
         .map_err(|e| anyhow::anyhow!("resolving preconditions: {e}"))?;
     let verify = match &template.verify {
         Some(v) => Some(ravn_core::Verify {
-            check: v.check.resolve(&proposal.params).map_err(|e| anyhow::anyhow!("resolving verify: {e}"))?,
+            check: v
+                .check
+                .resolve(&proposal.params)
+                .map_err(|e| anyhow::anyhow!("resolving verify: {e}"))?,
             equals: v.equals.clone(),
             timeout_s: v.timeout_s,
         }),
@@ -500,7 +511,10 @@ pub const DEFAULT_PROPOSAL_TTL_SECS: i64 = 3600;
 
 impl RemediationStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool, proposal_ttl_secs: DEFAULT_PROPOSAL_TTL_SECS }
+        Self {
+            pool,
+            proposal_ttl_secs: DEFAULT_PROPOSAL_TTL_SECS,
+        }
     }
 
     /// How long a proposal may wait for a decision (#208).
@@ -558,7 +572,12 @@ impl RemediationStore {
     }
 
     /// One page of records, newest first (reads from Postgres).
-    pub async fn list(&self, limit: i64, before: Option<Uuid>, pending: bool) -> anyhow::Result<Vec<RemediationRecord>> {
+    pub async fn list(
+        &self,
+        limit: i64,
+        before: Option<Uuid>,
+        pending: bool,
+    ) -> anyhow::Result<Vec<RemediationRecord>> {
         db::list_remediation_records(&self.pool, limit, before, pending).await
     }
 
@@ -632,7 +651,12 @@ impl RemediationStore {
 /// action result; a self-observability Ravn event is published when the circuit
 /// breaker trips so the portal shows the alert.
 pub async fn prepare(state: &crate::state::AppState, message: &ravn_core::Message) {
-    let permit = state.prepare_slots.clone().acquire_owned().await.expect("prepare slots are never closed");
+    let permit = state
+        .prepare_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("prepare slots are never closed");
     let event = message.event.clone();
     let state = state.clone();
     tokio::spawn(async move {
@@ -662,7 +686,9 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
         proposal.rationale = format!("{} {}", proposal.rationale, note);
     }
 
-    let result = state.policy.evaluate(&event.host, template.risk_tier, &template_id, Utc::now());
+    let result = state
+        .policy
+        .evaluate(&event.host, template.risk_tier, &template_id, Utc::now());
 
     // #149: emit the circuit-breaker trip metric + a self-observability Ravn
     // event so the portal shows the alert and Grafana can graph it.
@@ -689,7 +715,15 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
         }
         PolicyDecision::Auto => {
             state.metrics.record_remediation_proposed("auto");
-            auto_execute(state, template, proposal, &template_id, &event.host, signature).await
+            auto_execute(
+                state,
+                template,
+                proposal,
+                &template_id,
+                &event.host,
+                signature,
+            )
+            .await
         }
     }
 }
@@ -711,7 +745,9 @@ fn emit_breaker_trip_event(state: &crate::state::AppState, host: &str, template_
         agent_id,
         host: host.to_string(),
         severity: Severity::Warning,
-        title: format!("Circuit breaker tripped: auto→approve for template {template_id} on {host}"),
+        title: format!(
+            "Circuit breaker tripped: auto→approve for template {template_id} on {host}"
+        ),
         category_hints: vec!["ravn:self".to_string(), "circuit-breaker".to_string()],
         payload: Payload::CircuitBreakerTrip(ravn_core::CircuitBreakerTripPayload {
             host: host.to_string(),
@@ -722,7 +758,11 @@ fn emit_breaker_trip_event(state: &crate::state::AppState, host: &str, template_
     // for an in-memory self-observability ping).
     let stored = crate::db::synthetic_event_to_stored(&event);
     let _ = state.events_tx.send(stored);
-    tracing::warn!(host, template = template_id, "circuit breaker tripped — emitting self-observability event");
+    tracing::warn!(
+        host,
+        template = template_id,
+        "circuit breaker tripped — emitting self-observability event"
+    );
 }
 
 /// Sign, record and queue a policy-auto-approved remediation. Best-effort: a
@@ -766,8 +806,8 @@ async fn auto_execute(
 pub(crate) mod tests {
     use super::*;
     use ravn_core::{
-        AgentId, Capability, Decision, FailedUnitPayload, KubeWorkloadPayload, ParameterSpec, ParamType,
-        Payload, RiskTier, Rollback, Severity, Source, Template, TemplateMatch,
+        AgentId, Capability, Decision, FailedUnitPayload, KubeWorkloadPayload, ParamType,
+        ParameterSpec, Payload, RiskTier, Rollback, Severity, Source, Template, TemplateMatch,
     };
     use ravn_crypto::{verify_envelope, verifying_key_from_b64};
 
@@ -791,14 +831,19 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn registry() -> TemplateRegistry {
-        TemplateRegistry::load_dir(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates")))
-            .expect("load templates")
+        TemplateRegistry::load_dir(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../templates"
+        )))
+        .expect("load templates")
     }
 
     #[test]
     fn loads_and_matches_the_failed_unit_template() {
         let reg = registry();
-        let tpl = reg.match_event(&failed_unit_event("nginx.service")).expect("match");
+        let tpl = reg
+            .match_event(&failed_unit_event("nginx.service"))
+            .expect("match");
         assert_eq!(tpl.id, "failed-unit-restart");
         assert_eq!(tpl.match_.source, Source::FailedUnit);
     }
@@ -813,7 +858,9 @@ pub(crate) mod tests {
             p.result = "signal".into();
         }
         let reg = registry();
-        let tpl = reg.match_event(&event).expect("a signal-killed unit must still match");
+        let tpl = reg
+            .match_event(&event)
+            .expect("a signal-killed unit must still match");
         assert_eq!(tpl.id, "failed-unit-restart");
     }
 
@@ -823,7 +870,10 @@ pub(crate) mod tests {
         let event = failed_unit_event("nginx.service");
         let tpl = reg.match_event(&event).unwrap();
         let params = resolve_params(tpl, &event).unwrap();
-        assert_eq!(params.get("unit").map(String::as_str), Some("nginx.service"));
+        assert_eq!(
+            params.get("unit").map(String::as_str),
+            Some("nginx.service")
+        );
     }
 
     #[test]
@@ -840,8 +890,12 @@ pub(crate) mod tests {
         assert_eq!(
             env.steps,
             vec![
-                Capability::ResetFailed { unit: "nginx.service".into() },
-                Capability::RestartUnit { unit: "nginx.service".into() },
+                Capability::ResetFailed {
+                    unit: "nginx.service".into()
+                },
+                Capability::RestartUnit {
+                    unit: "nginx.service".into()
+                },
             ]
         );
         // And it verifies against the signer's public key.
@@ -882,8 +936,7 @@ pub(crate) mod tests {
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
     async fn audit_trail_survives_restart() {
         use ravn_core::ActionStatus;
-        let url = std::env::var("DATABASE_URL")
-            .expect("DATABASE_URL must be set for this test");
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for this test");
         let pool = crate::db::connect(&url).await.expect("connect");
         crate::db::migrate(&pool).await.expect("migrate");
 
@@ -899,23 +952,33 @@ pub(crate) mod tests {
         assert!(inserted.is_some(), "proposal must be inserted");
 
         // -- Step 2: approve it.
-        let env = envelope(&proposal, &signer(), ApprovalRef::Human {
-            user: "user:e2e-test".into(),
-            approved_at: Utc::now(),
-        });
+        let env = envelope(
+            &proposal,
+            &signer(),
+            ApprovalRef::Human {
+                user: "user:e2e-test".into(),
+                approved_at: Utc::now(),
+            },
+        );
         let command_id = env.command_id;
-        assert_eq!(store.approve(proposal_id, &env).await.expect("approve"), Decided::Done);
+        assert_eq!(
+            store.approve(proposal_id, &env).await.expect("approve"),
+            Decided::Done
+        );
 
         // -- Step 3: simulate restart by building a new store from the same DB.
         let store2 = RemediationStore::new(pool.clone());
 
         // -- Step 4: the approved record is visible in the new store.
         let records = store2.list(500, None, false).await.expect("list");
-        let rec = records.iter().find(|r| r.proposal.id == proposal_id)
+        let rec = records
+            .iter()
+            .find(|r| r.proposal.id == proposal_id)
             .expect("record must survive restart");
         assert!(
             matches!(rec.decision, Decision::Approved { .. }),
-            "decision must be Approved after restart, got {:?}", rec.decision
+            "decision must be Approved after restart, got {:?}",
+            rec.decision
         );
         assert_eq!(rec.command_id, Some(command_id));
 
@@ -928,7 +991,10 @@ pub(crate) mod tests {
             finished_at: Utc::now(),
         };
         let agent = rec.proposal.agent_id.0;
-        let outcome = store2.record_result(agent, "insecure", &result).await.unwrap();
+        let outcome = store2
+            .record_result(agent, "insecure", &result)
+            .await
+            .unwrap();
         let ResultOutcome::Recorded(closed, _sig) = outcome else {
             panic!("result must be recorded");
         };
@@ -943,11 +1009,17 @@ pub(crate) mod tests {
         let mut parameters = BTreeMap::new();
         parameters.insert(
             "namespace".to_string(),
-            ParameterSpec { ty: ParamType::String, from: "payload.namespace".to_string() },
+            ParameterSpec {
+                ty: ParamType::String,
+                from: "payload.namespace".to_string(),
+            },
         );
         parameters.insert(
             "pod".to_string(),
-            ParameterSpec { ty: ParamType::String, from: "payload.name".to_string() },
+            ParameterSpec {
+                ty: ParamType::String,
+                from: "payload.name".to_string(),
+            },
         );
         Template {
             id: "k8s-pod-restart".to_string(),
@@ -995,7 +1067,10 @@ pub(crate) mod tests {
         let tpl = k8s_pod_restart_template();
         let event = kube_workload_event("payments", "api-7d9f");
         let params = resolve_params(&tpl, &event).unwrap();
-        assert_eq!(params.get("namespace").map(String::as_str), Some("payments"));
+        assert_eq!(
+            params.get("namespace").map(String::as_str),
+            Some("payments")
+        );
         assert_eq!(params.get("pod").map(String::as_str), Some("api-7d9f"));
     }
 
@@ -1004,8 +1079,14 @@ pub(crate) mod tests {
         let tpl = k8s_pod_restart_template();
         let event = kube_workload_event("Payments", "api-7d9f");
         let err = resolve_params(&tpl, &event).unwrap_err();
-        assert!(err.to_string().contains("namespace"), "error must name the offending field");
-        assert!(err.to_string().contains("Payments"), "error must include the bad value");
+        assert!(
+            err.to_string().contains("namespace"),
+            "error must name the offending field"
+        );
+        assert!(
+            err.to_string().contains("Payments"),
+            "error must include the bad value"
+        );
     }
 
     #[test]
@@ -1072,7 +1153,10 @@ pub(crate) mod tests {
         "#;
         std::fs::write(dir.path().join("bad.toml"), bad_toml).unwrap();
         let result = TemplateRegistry::load_dir(dir.path()).map(|_| ());
-        assert!(result.is_err(), "expected load_dir to fail with bad condition path");
+        assert!(
+            result.is_err(),
+            "expected load_dir to fail with bad condition path"
+        );
         let msg = result.unwrap_err().to_string();
         assert!(
             msg.contains("active_state"),
@@ -1103,7 +1187,10 @@ pub(crate) mod tests {
         "#;
         std::fs::write(dir.path().join("bad.toml"), bad_toml).unwrap();
         let result = TemplateRegistry::load_dir(dir.path()).map(|_| ());
-        assert!(result.is_err(), "expected load_dir to fail with bad parameter from-path");
+        assert!(
+            result.is_err(),
+            "expected load_dir to fail with bad parameter from-path"
+        );
         let msg = result.unwrap_err().to_string();
         assert!(
             msg.contains("payload.typo_unit"),
@@ -1174,14 +1261,21 @@ pub(crate) mod tests {
             version: 1,
             title: "matches every ravn_internal event".to_string(),
             risk_tier: RiskTier::Guarded,
-            match_: TemplateMatch { source: Source::RavnInternal, conditions: BTreeMap::new() },
+            match_: TemplateMatch {
+                source: Source::RavnInternal,
+                conditions: BTreeMap::new(),
+            },
             parameters: BTreeMap::new(),
             preconditions: vec![],
-            steps: vec![Capability::ResetFailed { unit: "ravnd.service".to_string() }],
+            steps: vec![Capability::ResetFailed {
+                unit: "ravnd.service".to_string(),
+            }],
             verify: None,
             rollback: Rollback::None,
         };
-        let registry = TemplateRegistry { templates: vec![template] };
+        let registry = TemplateRegistry {
+            templates: vec![template],
+        };
         let mut event = failed_unit_event("ravnd.service");
         for payload in [
             Payload::AgentSilence(Default::default()),
@@ -1189,7 +1283,11 @@ pub(crate) mod tests {
         ] {
             event.payload = payload;
             assert_eq!(event.source(), Source::RavnInternal);
-            assert!(registry.match_event(&event).is_none(), "{:?} matched a template", event.payload);
+            assert!(
+                registry.match_event(&event).is_none(),
+                "{:?} matched a template",
+                event.payload
+            );
         }
     }
 
@@ -1258,12 +1356,19 @@ pub(crate) mod tests {
             .await
             .expect("create scratch database");
         let opts: sqlx::postgres::PgConnectOptions = url.parse().expect("parse DATABASE_URL");
-        let pool = sqlx::PgPool::connect_with(opts.database(&name)).await.expect("connect scratch");
+        let pool = sqlx::PgPool::connect_with(opts.database(&name))
+            .await
+            .expect("connect scratch");
 
         // Everything before 0007: the schema an upgrading server starts from.
         let mut before = sqlx::migrate!("./migrations");
-        before.migrations =
-            before.migrations.iter().filter(|m| m.version < 7).cloned().collect::<Vec<_>>().into();
+        before.migrations = before
+            .migrations
+            .iter()
+            .filter(|m| m.version < 7)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
         before.run(&pool).await.expect("migrate up to 0006");
 
         (admin, pool, name)
@@ -1290,7 +1395,10 @@ pub(crate) mod tests {
             template_id: "failed-unit-restart".into(),
             template_version: 1,
             risk_tier: RiskTier::Safe,
-            params: params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            params: params
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
             rationale: "seeded".into(),
             created_at: at(0),
         }
@@ -1348,26 +1456,39 @@ pub(crate) mod tests {
         CommandSigner::load_or_generate(None).unwrap()
     }
 
-    pub(crate) fn envelope(p: &RemediationProposal, signer: &CommandSigner, by: ApprovalRef) -> CommandEnvelope {
+    pub(crate) fn envelope(
+        p: &RemediationProposal,
+        signer: &CommandSigner,
+        by: ApprovalRef,
+    ) -> CommandEnvelope {
         let reg = registry();
         build_command(p, reg.get(&p.template_id).unwrap(), signer, by, 600).unwrap()
     }
 
     pub(crate) fn fault() -> RemediationProposal {
-        RemediationProposal { created_at: Utc::now(), ..proposal(&[("unit", "test.service")]) }
+        RemediationProposal {
+            created_at: Utc::now(),
+            ..proposal(&[("unit", "test.service")])
+        }
     }
 
     /// The same fault detected again, by a new event.
     fn again(p: &RemediationProposal) -> RemediationProposal {
-        RemediationProposal { id: Uuid::now_v7(), event_id: Uuid::now_v7(), ..p.clone() }
+        RemediationProposal {
+            id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            ..p.clone()
+        }
     }
 
     async fn count(pool: &PgPool, table: &str, proposal: Uuid) -> i64 {
-        sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE proposal_id = $1"))
-            .bind(proposal)
-            .fetch_one(pool)
-            .await
-            .unwrap()
+        sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM {table} WHERE proposal_id = $1"
+        ))
+        .bind(proposal)
+        .fetch_one(pool)
+        .await
+        .unwrap()
     }
 
     async fn live() -> PgPool {
@@ -1384,8 +1505,18 @@ pub(crate) mod tests {
         let store = RemediationStore::new(pool.clone());
         let p = fault();
         let env = || envelope(&p, &signer(), ApprovalRef::PolicyAuto);
-        assert_eq!(store.insert_auto_approved(p.clone(), &env(), String::new()).await, Some(p.id));
-        assert_eq!(store.insert_auto_approved(p.clone(), &env(), String::new()).await, None);
+        assert_eq!(
+            store
+                .insert_auto_approved(p.clone(), &env(), String::new())
+                .await,
+            Some(p.id)
+        );
+        assert_eq!(
+            store
+                .insert_auto_approved(p.clone(), &env(), String::new())
+                .await,
+            None
+        );
         assert_eq!(count(&pool, "remediation_commands", p.id).await, 1);
         let kinds: Vec<_> = store
             .transitions(p.id)
@@ -1398,9 +1529,17 @@ pub(crate) mod tests {
             .map(|k| (k.to_string(), "policy:auto".to_string()));
         assert_eq!(kinds, want);
         // Another replica handling the same event runs nothing and asks nothing.
-        let replica = RemediationProposal { id: Uuid::now_v7(), ..p.clone() };
+        let replica = RemediationProposal {
+            id: Uuid::now_v7(),
+            ..p.clone()
+        };
         let env = envelope(&replica, &signer(), ApprovalRef::PolicyAuto);
-        assert_eq!(store.insert_auto_approved(replica.clone(), &env, String::new()).await, None);
+        assert_eq!(
+            store
+                .insert_auto_approved(replica.clone(), &env, String::new())
+                .await,
+            None
+        );
         assert_eq!(store.insert(replica, String::new()).await, None);
         // The claim was released, so the next occurrence is not deduplicated.
         assert!(store.insert(again(&p), String::new()).await.is_some());
@@ -1414,9 +1553,14 @@ pub(crate) mod tests {
         let tasks: Vec<_> = (0..8)
             .map(|_| {
                 let store = RemediationStore::new(pool.clone());
-                let p = RemediationProposal { id: Uuid::now_v7(), ..p.clone() };
+                let p = RemediationProposal {
+                    id: Uuid::now_v7(),
+                    ..p.clone()
+                };
                 let env = envelope(&p, &signer(), ApprovalRef::PolicyAuto);
-                tokio::spawn(async move { store.insert_auto_approved(p, &env, String::new()).await })
+                tokio::spawn(
+                    async move { store.insert_auto_approved(p, &env, String::new()).await },
+                )
             })
             .collect();
         let mut won = 0;
@@ -1429,21 +1573,33 @@ pub(crate) mod tests {
     #[tokio::test]
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
     async fn dedup_second_store_readmits_after_a_decision() {
-        let (a, b) = (RemediationStore::new(live().await), RemediationStore::new(live().await));
+        let (a, b) = (
+            RemediationStore::new(live().await),
+            RemediationStore::new(live().await),
+        );
         let p = fault();
         assert!(a.insert(p.clone(), String::new()).await.is_some());
         assert!(b.insert(again(&p), String::new()).await.is_none());
         // A pending fault also holds back an automatic run of the same fix.
         let twin = again(&p);
         let env = envelope(&twin, &signer(), ApprovalRef::PolicyAuto);
-        assert!(b.insert_auto_approved(twin, &env, String::new()).await.is_none());
+        assert!(b
+            .insert_auto_approved(twin, &env, String::new())
+            .await
+            .is_none());
 
         let env = envelope(&p, &signer(), ApprovalRef::PolicyAuto);
         assert_eq!(a.approve(p.id, &env).await.unwrap(), Decided::Done);
         let next = again(&p);
         assert!(b.insert(next.clone(), String::new()).await.is_some());
-        assert_eq!(a.reject(next.id, "insecure", None).await.unwrap(), Decided::Done);
-        assert_eq!(a.reject(next.id, "insecure", None).await.unwrap(), Decided::NotPending);
+        assert_eq!(
+            a.reject(next.id, "insecure", None).await.unwrap(),
+            Decided::Done
+        );
+        assert_eq!(
+            a.reject(next.id, "insecure", None).await.unwrap(),
+            Decided::NotPending
+        );
         // The lookup behind `NotPending` must not need a second connection.
         let url = std::env::var("DATABASE_URL").unwrap();
         let one = sqlx::postgres::PgPoolOptions::new()
@@ -1453,8 +1609,17 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let single = RemediationStore::new(one);
-        assert_eq!(single.reject(next.id, "insecure", None).await.unwrap(), Decided::NotPending);
-        assert_eq!(single.reject(Uuid::now_v7(), "insecure", None).await.unwrap(), Decided::NotFound);
+        assert_eq!(
+            single.reject(next.id, "insecure", None).await.unwrap(),
+            Decided::NotPending
+        );
+        assert_eq!(
+            single
+                .reject(Uuid::now_v7(), "insecure", None)
+                .await
+                .unwrap(),
+            Decided::NotFound
+        );
         assert!(b.insert(again(&p), String::new()).await.is_some());
     }
 
@@ -1499,7 +1664,10 @@ pub(crate) mod tests {
         assert_eq!(count(&pool, "pending_faults", p.id).await, 1);
         assert_eq!(count(&pool, "remediation_commands", p.id).await, 0);
         assert_eq!(count(&pool, "remediation_transitions", p.id).await, 1);
-        assert!(matches!(store.list(500, None, false).await.expect("list")[0].decision, Decision::Pending));
+        assert!(matches!(
+            store.list(500, None, false).await.expect("list")[0].decision,
+            Decision::Pending
+        ));
         drop_scratch_db(admin, pool, name).await;
     }
 
@@ -1511,14 +1679,38 @@ pub(crate) mod tests {
         let (old, new) = (signer(), signer());
         let p = fault();
         let env = envelope(&p, &old, ApprovalRef::PolicyAuto);
-        store.insert_auto_approved(p.clone(), &env, String::new()).await.unwrap();
+        store
+            .insert_auto_approved(p.clone(), &env, String::new())
+            .await
+            .unwrap();
 
-        assert_eq!(crate::db::expire_unverifiable(&pool, old.kids()).await.unwrap(), 0);
-        assert_eq!(crate::db::expire_unverifiable(&pool, new.kids()).await.unwrap(), 1);
-        assert_eq!(crate::db::expire_unverifiable(&pool, new.kids()).await.unwrap(), 0);
-        assert!(crate::db::pending_commands_for(&pool, p.agent_id.0).await.unwrap().is_empty());
+        assert_eq!(
+            crate::db::expire_unverifiable(&pool, old.kids())
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::db::expire_unverifiable(&pool, new.kids())
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            crate::db::expire_unverifiable(&pool, new.kids())
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(crate::db::pending_commands_for(&pool, p.agent_id.0)
+            .await
+            .unwrap()
+            .is_empty());
         let last = store.transitions(p.id).await.unwrap().pop().unwrap();
-        assert_eq!((last.kind.as_str(), last.actor.as_str()), ("unverifiable", "system"));
+        assert_eq!(
+            (last.kind.as_str(), last.actor.as_str()),
+            ("unverifiable", "system")
+        );
         drop_scratch_db(admin, pool, name).await;
     }
 
@@ -1530,37 +1722,77 @@ pub(crate) mod tests {
         let (waiting, queued) = (fault(), fault());
         store.insert(waiting.clone(), String::new()).await.unwrap();
         let env = envelope(&queued, &signer(), ApprovalRef::PolicyAuto);
-        store.insert_auto_approved(queued.clone(), &env, String::new()).await.unwrap();
-        sqlx::query(r#"INSERT INTO control_state (id, auto_remediation, "freeze", version, updated_by)
-                       VALUES (1, false, true, 1, 'test')"#)
-            .execute(&pool)
+        store
+            .insert_auto_approved(queued.clone(), &env, String::new())
             .await
             .unwrap();
+        sqlx::query(
+            r#"INSERT INTO control_state (id, auto_remediation, "freeze", version, updated_by)
+                       VALUES (1, false, true, 1, 'test')"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let env = envelope(&waiting, &signer(), ApprovalRef::PolicyAuto);
-        assert_eq!(store.approve(waiting.id, &env).await.unwrap(), Decided::Frozen);
+        assert_eq!(
+            store.approve(waiting.id, &env).await.unwrap(),
+            Decided::Frozen
+        );
         assert_eq!(count(&pool, "pending_faults", waiting.id).await, 1);
         // A replica whose snapshot is stale: the fault is left for a human.
-        for controls in ["auto_remediation = true", r#"auto_remediation = false, "freeze" = false"#] {
-            sqlx::query(&format!("UPDATE control_state SET {controls}")).execute(&pool).await.unwrap();
+        for controls in [
+            "auto_remediation = true",
+            r#"auto_remediation = false, "freeze" = false"#,
+        ] {
+            sqlx::query(&format!("UPDATE control_state SET {controls}"))
+                .execute(&pool)
+                .await
+                .unwrap();
             let held = fault();
-            let held = RemediationProposal { params: [("unit".into(), format!("{}.service", held.id))].into(), ..held };
+            let held = RemediationProposal {
+                params: [("unit".into(), format!("{}.service", held.id))].into(),
+                ..held
+            };
             let env = envelope(&held, &signer(), ApprovalRef::PolicyAuto);
-            assert_eq!(store.insert_auto_approved(held.clone(), &env, String::new()).await, None);
+            assert_eq!(
+                store
+                    .insert_auto_approved(held.clone(), &env, String::new())
+                    .await,
+                None
+            );
             assert_eq!(count(&pool, "remediation_commands", held.id).await, 0);
             assert_eq!(count(&pool, "pending_faults", held.id).await, 1);
         }
-        sqlx::query(r#"UPDATE control_state SET "freeze" = true"#).execute(&pool).await.unwrap();
+        sqlx::query(r#"UPDATE control_state SET "freeze" = true"#)
+            .execute(&pool)
+            .await
+            .unwrap();
         let agent = queued.agent_id.0;
-        assert!(crate::db::pending_commands_for(&pool, agent).await.unwrap().is_empty());
-        sqlx::query(r#"UPDATE control_state SET "freeze" = false"#).execute(&pool).await.unwrap();
-        assert_eq!(crate::db::pending_commands_for(&pool, agent).await.unwrap().len(), 1);
+        assert!(crate::db::pending_commands_for(&pool, agent)
+            .await
+            .unwrap()
+            .is_empty());
+        sqlx::query(r#"UPDATE control_state SET "freeze" = false"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::db::pending_commands_for(&pool, agent)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         drop_scratch_db(admin, pool, name).await;
     }
 
     /// `fault()` for `unit`, proposed two hours ago: past the default limit.
     fn stale_fault(unit: &str) -> RemediationProposal {
-        RemediationProposal { created_at: Utc::now() - chrono::Duration::hours(2), ..proposal(&[("unit", unit)]) }
+        RemediationProposal {
+            created_at: Utc::now() - chrono::Duration::hours(2),
+            ..proposal(&[("unit", unit)])
+        }
     }
 
     #[tokio::test]
@@ -1572,12 +1804,22 @@ pub(crate) mod tests {
         for p in [&stale, &decided, &young] {
             store.insert(p.clone(), String::new()).await.unwrap();
         }
-        assert_eq!(store.reject(decided.id, "insecure", None).await.unwrap(), Decided::Done);
+        assert_eq!(
+            store.reject(decided.id, "insecure", None).await.unwrap(),
+            Decided::Done
+        );
 
         assert_eq!(store.expire_stale().await.unwrap(), 1);
         assert_eq!(store.expire_stale().await.unwrap(), 0);
         let records = store.list(500, None, false).await.expect("list");
-        let decision = |id| records.iter().find(|r| r.proposal.id == id).unwrap().decision.clone();
+        let decision = |id| {
+            records
+                .iter()
+                .find(|r| r.proposal.id == id)
+                .unwrap()
+                .decision
+                .clone()
+        };
         assert!(matches!(decision(stale.id), Decision::Expired { .. }));
         assert!(matches!(decision(decided.id), Decision::Rejected { .. }));
         assert!(matches!(decision(young.id), Decision::Pending));
@@ -1585,11 +1827,17 @@ pub(crate) mod tests {
         assert_eq!(count(&pool, "pending_faults", young.id).await, 1);
         assert_eq!(count(&pool, "remediation_transitions", stale.id).await, 2);
         let last = store.transitions(stale.id).await.unwrap().pop().unwrap();
-        assert_eq!((last.kind.as_str(), last.actor.as_str()), ("expired", "system"));
+        assert_eq!(
+            (last.kind.as_str(), last.actor.as_str()),
+            ("expired", "system")
+        );
         assert_eq!(last.detail, Some(serde_json::json!({ "ttl_secs": 3600 })));
         // A longer limit keeps a two-hour-old proposal.
         let patient = RemediationStore::new(pool.clone()).with_proposal_ttl(3 * 3600);
-        patient.insert(stale_fault("c.service"), String::new()).await.unwrap();
+        patient
+            .insert(stale_fault("c.service"), String::new())
+            .await
+            .unwrap();
         assert_eq!(patient.expire_stale().await.unwrap(), 0);
         drop_scratch_db(admin, pool, name).await;
     }
@@ -1623,7 +1871,10 @@ pub(crate) mod tests {
         // Hold every row until the sweep, then the approvals, wait on it: the sweep
         // is first in line for one row and the approvals expire the others themselves.
         let mut held = pool.begin().await.unwrap();
-        sqlx::query("SELECT FROM remediation_records FOR UPDATE").execute(&mut *held).await.unwrap();
+        sqlx::query("SELECT FROM remediation_records FOR UPDATE")
+            .execute(&mut *held)
+            .await
+            .unwrap();
         let sweep = tokio::spawn(async move { store.expire_stale().await.unwrap() });
         lock_waiters(&admin, &name, 1).await;
         let approvals: Vec<_> = stale
@@ -1640,7 +1891,10 @@ pub(crate) mod tests {
             assert_eq!(approval.await.unwrap(), Decided::Expired);
         }
         let swept = sweep.await.unwrap();
-        assert!((1..8).contains(&swept), "the sweep and the approvals each expire a row: {swept}");
+        assert!(
+            (1..8).contains(&swept),
+            "the sweep and the approvals each expire a row: {swept}"
+        );
         for p in &stale {
             assert_eq!(count(&pool, "remediation_commands", p.id).await, 0);
             assert_eq!(count(&pool, "pending_faults", p.id).await, 0);
@@ -1658,20 +1912,29 @@ pub(crate) mod tests {
         // Escapes, control and non-ASCII characters, and keys whose byte order
         // differs from a locale collation: SQL must encode them as serde does.
         let pending = proposal(&[
-            ("unit", "a \"b\" \\ c\n\t\u{8}\u{c}\r\u{1}\u{1f}\u{7f} é 🐦 | /"),
+            (
+                "unit",
+                "a \"b\" \\ c\n\t\u{8}\u{c}\r\u{1}\u{1f}\u{7f} é 🐦 | /",
+            ),
             ("B", "2"),
             ("a", "1"),
             ("_x", ""),
         ]);
         let no_params = proposal(&[]);
         // Same fault as `pending`, proposed later: the older one keeps the claim.
-        let duplicate = RemediationProposal { id: Uuid::now_v7(), ..pending.clone() };
+        let duplicate = RemediationProposal {
+            id: Uuid::now_v7(),
+            ..pending.clone()
+        };
         let approved = proposal(&[("unit", "approved.service")]);
         let rejected = proposal(&[("unit", "rejected.service")]);
         let auto = proposal(&[("unit", "auto.service")]);
 
         let human = Decision::Approved {
-            by: ApprovalRef::Human { user: "alice".into(), approved_at: at(1) },
+            by: ApprovalRef::Human {
+                user: "alice".into(),
+                approved_at: at(1),
+            },
         };
         let result = ActionResult {
             command_id: Uuid::now_v7(),
@@ -1685,16 +1948,25 @@ pub(crate) mod tests {
         seed(&pool, &no_params, &Decision::Pending, None, at(0), at(0)).await;
         // `updated_at` was overwritten by the result, so it is not the approval time.
         seed(&pool, &approved, &human, Some(&result), at(0), at(3)).await;
-        let no = Decision::Rejected { by: "bob".into(), at: at(1), reason: None };
+        let no = Decision::Rejected {
+            by: "bob".into(),
+            at: at(1),
+            reason: None,
+        };
         seed(&pool, &rejected, &no, None, at(0), at(1)).await;
-        let policy = Decision::Approved { by: ApprovalRef::PolicyAuto };
+        let policy = Decision::Approved {
+            by: ApprovalRef::PolicyAuto,
+        };
         seed(&pool, &auto, &policy, None, at(0), at(0)).await;
 
         crate::db::migrate(&pool).await.expect("migrate 0007");
 
         for (p, want) in [
             (&pending, vec![("proposed", at(0))]),
-            (&approved, vec![("proposed", at(0)), ("approved", at(1)), ("result", at(2))]),
+            (
+                &approved,
+                vec![("proposed", at(0)), ("approved", at(1)), ("result", at(2))],
+            ),
             (&rejected, vec![("proposed", at(0)), ("rejected", at(1))]),
             (&auto, vec![("proposed", at(0)), ("approved", at(0))]),
         ] {
@@ -1727,12 +1999,10 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(claims, want);
 
-        sqlx::query(
-            "INSERT INTO control_state_audit (actor, old, new) VALUES ('t', '{}', '{}')",
-        )
-        .execute(&pool)
-        .await
-        .expect("audit insert");
+        sqlx::query("INSERT INTO control_state_audit (actor, old, new) VALUES ('t', '{}', '{}')")
+            .execute(&pool)
+            .await
+            .expect("audit insert");
         for sql in [
             "UPDATE remediation_transitions SET actor = 'x'",
             "DELETE FROM remediation_transitions",
@@ -1775,12 +2045,20 @@ pub(crate) mod tests {
     async fn migration_0007_backfill_refuses_duplicate_proposal_id() {
         let (admin, pool, name) = scratch_db().await;
         let first = proposal(&[]);
-        let second = RemediationProposal { created_at: at(9), ..first.clone() };
+        let second = RemediationProposal {
+            created_at: at(9),
+            ..first.clone()
+        };
         seed(&pool, &first, &Decision::Pending, None, at(0), at(0)).await;
         seed(&pool, &second, &Decision::Pending, None, at(9), at(9)).await;
 
-        let err = crate::db::migrate(&pool).await.expect_err("0007 must abort");
-        assert!(format!("{err:#}").contains("duplicated proposal_id"), "{err:#}");
+        let err = crate::db::migrate(&pool)
+            .await
+            .expect_err("0007 must abort");
+        assert!(
+            format!("{err:#}").contains("duplicated proposal_id"),
+            "{err:#}"
+        );
         let created: Option<String> =
             sqlx::query_scalar("SELECT to_regclass('remediation_transitions')::text")
                 .fetch_one(&pool)

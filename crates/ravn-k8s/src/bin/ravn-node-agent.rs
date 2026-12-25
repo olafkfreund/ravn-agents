@@ -13,19 +13,24 @@
 
 use anyhow::Context;
 use kube::Client;
-use ravn_k8s::{config::Config, publish::Publisher, node};
+use ravn_k8s::{config::Config, node, publish::Publisher};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_env("RAVN_LOG").unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_env("RAVN_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .init();
 
     let config = Config::from_env()?;
     // On a node, record the node name as the event host; fall back to the
     // generic host identity when run outside a DaemonSet.
-    let host = config.node_name.clone().unwrap_or_else(|| config.host.clone());
+    let host = config
+        .node_name
+        .clone()
+        .unwrap_or_else(|| config.host.clone());
     tracing::info!(
         agent_id = %config.agent_id.0,
         node = %host,

@@ -37,11 +37,15 @@ impl Transport {
         token: Option<String>,
     ) -> anyhow::Result<Self> {
         if server_url.starts_with("nats://") || server_url.starts_with("tls://") {
-            Ok(Self::Nats(NatsTransport::connect(server_url, agent_id).await?))
+            Ok(Self::Nats(
+                NatsTransport::connect(server_url, agent_id).await?,
+            ))
         } else if server_url.starts_with("ws://") || server_url.starts_with("wss://") {
             Ok(Self::Ws(Box::new(WsTransport::connect(server_url).await?)))
         } else if server_url.starts_with("http://") || server_url.starts_with("https://") {
-            Ok(Self::Http(HttpTransport::connect(server_url, agent_id, host, token)?))
+            Ok(Self::Http(HttpTransport::connect(
+                server_url, agent_id, host, token,
+            )?))
         } else {
             anyhow::bail!("unsupported transport URL scheme: {server_url}");
         }
@@ -163,7 +167,11 @@ impl NatsTransport {
         self.publish_to(&self.heartbeat_subject, hb).await
     }
 
-    async fn publish_to<T: serde::Serialize>(&self, subject: &str, value: &T) -> anyhow::Result<()> {
+    async fn publish_to<T: serde::Serialize>(
+        &self,
+        subject: &str,
+        value: &T,
+    ) -> anyhow::Result<()> {
         let payload = serde_json::to_vec(value).context("serializing payload")?;
         self.client
             .publish(subject.to_string(), payload.into())
@@ -187,7 +195,10 @@ pub struct WsTransport {
 impl WsTransport {
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
         let stream = connect_with_backoff(url).await?;
-        Ok(Self { url: url.to_string(), stream: Mutex::new(stream) })
+        Ok(Self {
+            url: url.to_string(),
+            stream: Mutex::new(stream),
+        })
     }
 
     pub async fn publish(&self, message: &Message) -> anyhow::Result<()> {
@@ -282,7 +293,9 @@ mod tests {
         });
 
         let url = format!("ws://{addr}");
-        let transport = Transport::connect(&url, Uuid::now_v7(), "test", None).await.unwrap();
+        let transport = Transport::connect(&url, Uuid::now_v7(), "test", None)
+            .await
+            .unwrap();
         let message = sample_message();
         transport.publish(&message).await.unwrap();
 
@@ -325,8 +338,10 @@ mod tests {
                 headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
             }
         }
-        let content_len: usize =
-            headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let content_len: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         while buf.len() < header_end + content_len {
             let n = stream.read(&mut tmp).await.unwrap();
             if n == 0 {
@@ -370,10 +385,14 @@ mod tests {
         let (base, handle) = spawn_http_stub(vec![202], "").await;
         let agent_id = Uuid::now_v7();
         let url_with_slash = format!("{base}/");
-        let transport =
-            Transport::connect(&url_with_slash, agent_id, "real-host", Some("tok-123".into()))
-                .await
-                .unwrap();
+        let transport = Transport::connect(
+            &url_with_slash,
+            agent_id,
+            "real-host",
+            Some("tok-123".into()),
+        )
+        .await
+        .unwrap();
 
         let mut msg = sample_message();
         msg.event.agent_id = AgentId(Uuid::now_v7());
@@ -383,8 +402,14 @@ mod tests {
         let seen = handle.await.unwrap();
         assert_eq!(seen.len(), 1);
         let (req_line, headers, body) = &seen[0];
-        assert_eq!(req_line, &format!("POST /agents/{agent_id}/events HTTP/1.1"));
-        assert_eq!(headers.get("authorization").map(String::as_str), Some("Bearer tok-123"));
+        assert_eq!(
+            req_line,
+            &format!("POST /agents/{agent_id}/events HTTP/1.1")
+        );
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Bearer tok-123")
+        );
         let decoded: Message = serde_json::from_slice(body).unwrap();
         assert_eq!(decoded.event.agent_id, AgentId(agent_id));
         assert_eq!(decoded.event.host, "real-host");
@@ -395,10 +420,9 @@ mod tests {
     async fn http_transport_publishes_heartbeat_with_bearer_and_stamped_fields() {
         let (base, handle) = spawn_http_stub(vec![202], "").await;
         let agent_id = Uuid::now_v7();
-        let transport =
-            Transport::connect(&base, agent_id, "real-host", Some("tok-hb".into()))
-                .await
-                .unwrap();
+        let transport = Transport::connect(&base, agent_id, "real-host", Some("tok-hb".into()))
+            .await
+            .unwrap();
 
         let hb = Heartbeat {
             agent_id: AgentId(Uuid::now_v7()),
@@ -414,8 +438,14 @@ mod tests {
         let seen = handle.await.unwrap();
         assert_eq!(seen.len(), 1);
         let (req_line, headers, body) = &seen[0];
-        assert_eq!(req_line, &format!("POST /agents/{agent_id}/heartbeat HTTP/1.1"));
-        assert_eq!(headers.get("authorization").map(String::as_str), Some("Bearer tok-hb"));
+        assert_eq!(
+            req_line,
+            &format!("POST /agents/{agent_id}/heartbeat HTTP/1.1")
+        );
+        assert_eq!(
+            headers.get("authorization").map(String::as_str),
+            Some("Bearer tok-hb")
+        );
         let decoded: Heartbeat = serde_json::from_slice(body).unwrap();
         assert_eq!(decoded.agent_id, AgentId(agent_id));
         assert_eq!(decoded.host, "real-host");
@@ -438,8 +468,13 @@ mod tests {
                     .await
                     .unwrap();
             for status in [429, 503] {
-                let error = transport.publish(&sample_message()).await.expect_err("must stay buffered");
-                let overloaded = error.downcast_ref::<Overloaded>().unwrap_or_else(|| panic!("{status}: {error}"));
+                let error = transport
+                    .publish(&sample_message())
+                    .await
+                    .expect_err("must stay buffered");
+                let overloaded = error
+                    .downcast_ref::<Overloaded>()
+                    .unwrap_or_else(|| panic!("{status}: {error}"));
                 assert_eq!(overloaded.1, retry_after, "{status} with {header:?}");
             }
             assert_eq!(handle.await.unwrap().len(), 2);
@@ -451,16 +486,24 @@ mod tests {
         // 200 is not "stored": a wrong server answering it must not lose the alarm.
         let (base, handle) = spawn_http_stub(vec![403, 200, 302], "").await;
         let agent_id = Uuid::now_v7();
-        let transport =
-            Transport::connect(&base, agent_id, "real-host", Some("tok-err".into()))
-                .await
-                .unwrap();
+        let transport = Transport::connect(&base, agent_id, "real-host", Some("tok-err".into()))
+            .await
+            .unwrap();
         let msg = sample_message();
 
-        let error = transport.publish(&msg).await.expect_err("403 must return Err to buffer");
+        let error = transport
+            .publish(&msg)
+            .await
+            .expect_err("403 must return Err to buffer");
         assert!(error.is::<Refused>(), "an HTTP status is an answer");
-        assert!(transport.publish(&msg).await.is_err(), "only 202 means stored");
-        assert!(transport.publish(&msg).await.is_err(), "a redirect is not followed");
+        assert!(
+            transport.publish(&msg).await.is_err(),
+            "only 202 means stored"
+        );
+        assert!(
+            transport.publish(&msg).await.is_err(),
+            "a redirect is not followed"
+        );
         let seen = handle.await.unwrap();
         assert_eq!(seen.len(), 3);
     }
@@ -469,15 +512,23 @@ mod tests {
     async fn http_transport_drops_on_400_413_422() {
         let (base, handle) = spawn_http_stub(vec![422, 400, 413], "X-Ravn-Publish: 1\r\n").await;
         let agent_id = Uuid::now_v7();
-        let transport =
-            Transport::connect(&base, agent_id, "real-host", Some("tok-drop".into()))
-                .await
-                .unwrap();
+        let transport = Transport::connect(&base, agent_id, "real-host", Some("tok-drop".into()))
+            .await
+            .unwrap();
         let msg = sample_message();
 
-        transport.publish(&msg).await.expect("422 must be dropped (Ok)");
-        transport.publish(&msg).await.expect("400 must be dropped (Ok)");
-        transport.publish(&msg).await.expect("413 must be dropped (Ok)");
+        transport
+            .publish(&msg)
+            .await
+            .expect("422 must be dropped (Ok)");
+        transport
+            .publish(&msg)
+            .await
+            .expect("400 must be dropped (Ok)");
+        transport
+            .publish(&msg)
+            .await
+            .expect("413 must be dropped (Ok)");
         let seen = handle.await.unwrap();
         assert_eq!(seen.len(), 3);
     }
@@ -485,14 +536,16 @@ mod tests {
     #[tokio::test]
     async fn http_transport_keeps_a_proxy_rejection() {
         let (base, handle) = spawn_http_stub(vec![422, 400, 413], "").await;
-        let transport =
-            Transport::connect(&base, Uuid::now_v7(), "real-host", Some("tok".into()))
-                .await
-                .unwrap();
+        let transport = Transport::connect(&base, Uuid::now_v7(), "real-host", Some("tok".into()))
+            .await
+            .unwrap();
         let msg = sample_message();
 
         for _ in 0..3 {
-            assert!(transport.publish(&msg).await.is_err(), "not ravn's answer: keep the alarm");
+            assert!(
+                transport.publish(&msg).await.is_err(),
+                "not ravn's answer: keep the alarm"
+            );
         }
         assert_eq!(handle.await.unwrap().len(), 3);
     }
@@ -505,7 +558,9 @@ mod tests {
         let url = format!("nats://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            sock.write_all(b"INFO {\"max_payload\":1048576}\r\n").await.unwrap();
+            sock.write_all(b"INFO {\"max_payload\":1048576}\r\n")
+                .await
+                .unwrap();
             let (read, mut write) = sock.into_split();
             let mut lines = tokio::io::BufReader::new(read).lines();
             while let Some(line) = lines.next_line().await.unwrap() {
@@ -518,13 +573,18 @@ mod tests {
             panic!("no PUB received");
         });
 
-        let transport = Transport::connect(&url, Uuid::now_v7(), "h", None).await.unwrap();
+        let transport = Transport::connect(&url, Uuid::now_v7(), "h", None)
+            .await
+            .unwrap();
         // Buffered by an earlier run, so its id is not the transport's.
         let message = sample_message();
         transport.publish(&message).await.unwrap();
 
         let want = format!("ravn.messages.{}", message.event.agent_id.0);
-        let got = tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(got, want);
     }
 

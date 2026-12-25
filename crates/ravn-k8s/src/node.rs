@@ -31,7 +31,11 @@ const PRESSURE_CONDITIONS: &[&str] = &["MemoryPressure", "DiskPressure", "PIDPre
 /// Map a Node's currently-active conditions to ravn [`Message`]s (one per
 /// active condition). Returns empty when the node is healthy.
 pub fn node_to_messages(node: &Node, agent_id: AgentId, host: &str) -> Vec<Message> {
-    let node_name = node.metadata.name.clone().unwrap_or_else(|| host.to_string());
+    let node_name = node
+        .metadata
+        .name
+        .clone()
+        .unwrap_or_else(|| host.to_string());
     let Some(conditions) = node.status.as_ref().and_then(|s| s.conditions.as_ref()) else {
         return Vec::new();
     };
@@ -49,8 +53,11 @@ pub fn node_to_messages(node: &Node, agent_id: AgentId, host: &str) -> Vec<Messa
         let Some(condition) = condition else { continue };
 
         let severity = kube_severity_for_reason(&condition);
-        let occurred_at =
-            c.last_transition_time.as_ref().map(|t| t.0).unwrap_or_else(Utc::now);
+        let occurred_at = c
+            .last_transition_time
+            .as_ref()
+            .map(|t| t.0)
+            .unwrap_or_else(Utc::now);
         let event = Event {
             id: Uuid::now_v7(),
             occurred_at,
@@ -59,7 +66,11 @@ pub fn node_to_messages(node: &Node, agent_id: AgentId, host: &str) -> Vec<Messa
             host: host.to_string(),
             severity,
             title: format!("{condition} on node {node_name}"),
-            category_hints: vec![node_name.clone(), "kubernetes".to_string(), "node".to_string()],
+            category_hints: vec![
+                node_name.clone(),
+                "kubernetes".to_string(),
+                "node".to_string(),
+            ],
             payload: Payload::KubeNode(KubeNodePayload {
                 node: node_name.clone(),
                 condition,
@@ -127,11 +138,17 @@ fn reconcile(
     host: &str,
     emit: bool,
 ) -> Vec<Message> {
-    let node_name = node.metadata.name.clone().unwrap_or_else(|| host.to_string());
+    let node_name = node
+        .metadata
+        .name
+        .clone()
+        .unwrap_or_else(|| host.to_string());
     let messages = node_to_messages(node, agent_id, host);
 
-    let current: HashSet<String> =
-        messages.iter().map(|m| key(&node_name, condition_of(m))).collect();
+    let current: HashSet<String> = messages
+        .iter()
+        .map(|m| key(&node_name, condition_of(m)))
+        .collect();
     // Drop this node's conditions that are no longer active (re-arm them).
     let prefix = format!("{node_name}/");
     active.retain(|k| !k.starts_with(&prefix) || current.contains(k));
@@ -170,7 +187,10 @@ mod tests {
 
     fn node(name: &str, conditions: Vec<(&str, &str)>) -> Node {
         Node {
-            metadata: ObjectMeta { name: Some(name.to_string()), ..Default::default() },
+            metadata: ObjectMeta {
+                name: Some(name.to_string()),
+                ..Default::default()
+            },
             status: Some(NodeStatus {
                 conditions: Some(
                     conditions
@@ -191,13 +211,19 @@ mod tests {
 
     #[test]
     fn healthy_node_yields_no_signals() {
-        let n = node("node-a", vec![("Ready", "True"), ("MemoryPressure", "False")]);
+        let n = node(
+            "node-a",
+            vec![("Ready", "True"), ("MemoryPressure", "False")],
+        );
         assert!(node_to_messages(&n, agent(), "node-a").is_empty());
     }
 
     #[test]
     fn memory_pressure_maps_to_kube_node_error() {
-        let n = node("node-a", vec![("Ready", "True"), ("MemoryPressure", "True")]);
+        let n = node(
+            "node-a",
+            vec![("Ready", "True"), ("MemoryPressure", "True")],
+        );
         let msgs = node_to_messages(&n, agent(), "node-a");
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].event.severity, Severity::Error);
@@ -221,7 +247,14 @@ mod tests {
 
     #[test]
     fn multiple_active_conditions_each_emit() {
-        let n = node("node-a", vec![("Ready", "Unknown"), ("DiskPressure", "True"), ("PIDPressure", "True")]);
+        let n = node(
+            "node-a",
+            vec![
+                ("Ready", "Unknown"),
+                ("DiskPressure", "True"),
+                ("PIDPressure", "True"),
+            ],
+        );
         let msgs = node_to_messages(&n, agent(), "node-a");
         assert_eq!(msgs.len(), 3);
     }
@@ -233,13 +266,25 @@ mod tests {
         let healthy = node("node-a", vec![("MemoryPressure", "False")]);
 
         // First sighting: one fresh signal.
-        assert_eq!(reconcile(&mut active, &pressured, agent(), "node-a", true).len(), 1);
+        assert_eq!(
+            reconcile(&mut active, &pressured, agent(), "node-a", true).len(),
+            1
+        );
         // Still pressured, no transition: no new signal.
-        assert_eq!(reconcile(&mut active, &pressured, agent(), "node-a", true).len(), 0);
+        assert_eq!(
+            reconcile(&mut active, &pressured, agent(), "node-a", true).len(),
+            0
+        );
         // Cleared: no signal, but the condition re-arms.
-        assert_eq!(reconcile(&mut active, &healthy, agent(), "node-a", true).len(), 0);
+        assert_eq!(
+            reconcile(&mut active, &healthy, agent(), "node-a", true).len(),
+            0
+        );
         // Pressured again: a fresh signal fires.
-        assert_eq!(reconcile(&mut active, &pressured, agent(), "node-a", true).len(), 1);
+        assert_eq!(
+            reconcile(&mut active, &pressured, agent(), "node-a", true).len(),
+            1
+        );
     }
 
     #[test]
@@ -247,9 +292,15 @@ mod tests {
         let mut active = HashSet::new();
         let pressured = node("node-a", vec![("MemoryPressure", "True")]);
         // emit=false seeds state silently...
-        assert_eq!(reconcile(&mut active, &pressured, agent(), "node-a", false).len(), 0);
+        assert_eq!(
+            reconcile(&mut active, &pressured, agent(), "node-a", false).len(),
+            0
+        );
         // ...so a subsequent identical Apply produces nothing (no false alarm
         // for a condition that was already active at startup).
-        assert_eq!(reconcile(&mut active, &pressured, agent(), "node-a", true).len(), 0);
+        assert_eq!(
+            reconcile(&mut active, &pressured, agent(), "node-a", true).len(),
+            0
+        );
     }
 }

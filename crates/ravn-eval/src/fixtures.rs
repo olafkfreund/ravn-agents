@@ -110,7 +110,11 @@ pub fn load_corpus(dir: &Path) -> Result<Vec<Fixture>> {
         let reference: Reference = serde_json::from_str(&ref_json)
             .with_context(|| format!("parsing {name}.reference.json"))?;
 
-        out.push(Fixture { name: name.to_string(), event, reference });
+        out.push(Fixture {
+            name: name.to_string(),
+            event,
+            reference,
+        });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
@@ -124,7 +128,11 @@ mod tests {
     fn loads_all_corpus_pairs() {
         let corpus = load_corpus(&default_corpus_dir()).expect("load corpus");
         // #157 requires the four categories; we ship at least one per category.
-        assert!(corpus.len() >= 5, "expected >=5 fixtures, got {}", corpus.len());
+        assert!(
+            corpus.len() >= 5,
+            "expected >=5 fixtures, got {}",
+            corpus.len()
+        );
         assert!(corpus.iter().any(|f| f.name == "failed_unit_nginx"));
 
         for cat in [

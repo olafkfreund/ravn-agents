@@ -51,12 +51,22 @@ struct ChatMessage {
 impl InferenceClient {
     /// Build a client. `endpoint` is the OpenAI-compatible base URL (e.g.
     /// `http://inference.svc/v1`); `/chat/completions` is appended per request.
-    pub fn new(endpoint: String, model: String, api_key: Option<String>, timeout: Duration) -> Self {
+    pub fn new(
+        endpoint: String,
+        model: String,
+        api_key: Option<String>,
+        timeout: Duration,
+    ) -> Self {
         let http = reqwest::Client::builder()
             .timeout(timeout)
             .build()
             .expect("building HTTP client");
-        Self { endpoint: endpoint.trim_end_matches('/').to_string(), model, api_key, http }
+        Self {
+            endpoint: endpoint.trim_end_matches('/').to_string(),
+            model,
+            api_key,
+            http,
+        }
     }
 
     /// Request an explanation for an event. Returns `Err` on any transport or
@@ -72,7 +82,10 @@ impl InferenceClient {
             "temperature": 0.2,
         });
 
-        let mut req = self.http.post(format!("{}/chat/completions", self.endpoint)).json(&body);
+        let mut req = self
+            .http
+            .post(format!("{}/chat/completions", self.endpoint))
+            .json(&body);
         if let Some(key) = &self.api_key {
             req = req.bearer_auth(key);
         }
@@ -91,7 +104,12 @@ impl InferenceClient {
             .context("inference response had no choices")?;
 
         let (text, suggested_check) = parse_explanation(&content);
-        Ok(Explanation { text, suggested_check, model: self.model.clone(), generated_at: Utc::now() })
+        Ok(Explanation {
+            text,
+            suggested_check,
+            model: self.model.clone(),
+            generated_at: Utc::now(),
+        })
     }
 }
 
@@ -100,11 +118,19 @@ fn build_user_prompt(event: &Event) -> String {
     let head = format!("Event: {} (severity: {:?}).", event.title, event.severity);
     let detail = match &event.payload {
         Payload::KubeWorkload(p) => {
-            let container = p.container.as_deref().map(|c| format!(", container {c}")).unwrap_or_default();
+            let container = p
+                .container
+                .as_deref()
+                .map(|c| format!(", container {c}"))
+                .unwrap_or_default();
             let msg = p.message.as_deref().unwrap_or("");
             format!(
                 "Kubernetes workload signal: {} {}/{}{} — reason {}. {}",
-                if p.object_kind.is_empty() { "object" } else { &p.object_kind },
+                if p.object_kind.is_empty() {
+                    "object"
+                } else {
+                    &p.object_kind
+                },
                 p.namespace,
                 p.name,
                 container,
@@ -252,24 +278,34 @@ mod tests {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let client = InferenceClient::new(endpoint, "m".into(), Some("k".into()), Duration::from_secs(5));
+        let client = InferenceClient::new(
+            endpoint,
+            "m".into(),
+            Some("k".into()),
+            Duration::from_secs(5),
+        );
         client.explain(&secret_event()).await.unwrap();
         let body = rx.recv().await.unwrap();
         let leaked: Vec<&str> = SECRETS.into_iter().filter(|s| body.contains(s)).collect();
-        assert!(leaked.is_empty() && body.contains("[REDACTED]"), "left the control plane: {leaked:?}");
+        assert!(
+            leaked.is_empty() && body.contains("[REDACTED]"),
+            "left the control plane: {leaked:?}"
+        );
     }
 
     #[test]
     fn parses_bare_json() {
-        let (text, check) = parse_explanation(r#"{"explanation":"It crashed.","suggested_check":"kubectl logs"}"#);
+        let (text, check) =
+            parse_explanation(r#"{"explanation":"It crashed.","suggested_check":"kubectl logs"}"#);
         assert_eq!(text, "It crashed.");
         assert_eq!(check.as_deref(), Some("kubectl logs"));
     }
 
     #[test]
     fn parses_json_embedded_in_prose() {
-        let (text, check) =
-            parse_explanation("Sure!\n{\"explanation\": \"OOM.\", \"suggested_check\": \"free -m\"} hope that helps");
+        let (text, check) = parse_explanation(
+            "Sure!\n{\"explanation\": \"OOM.\", \"suggested_check\": \"free -m\"} hope that helps",
+        );
         assert_eq!(text, "OOM.");
         assert_eq!(check.as_deref(), Some("free -m"));
     }
@@ -278,12 +314,17 @@ mod tests {
     fn recovers_explanation_from_truncated_json() {
         // A verbose model hit max_tokens mid-object: the explanation closed but
         // suggested_check was cut off. We must still show the sentence.
-        let content =
-            r#"{"explanation": "The pod is crash-looping because the container keeps exiting.", "s"#;
+        let content = r#"{"explanation": "The pod is crash-looping because the container keeps exiting.", "s"#;
         let (text, check) = parse_explanation(content);
-        assert_eq!(text, "The pod is crash-looping because the container keeps exiting.");
+        assert_eq!(
+            text,
+            "The pod is crash-looping because the container keeps exiting."
+        );
         assert!(check.is_none());
-        assert!(!text.starts_with('{'), "must not leak raw JSON into the text");
+        assert!(
+            !text.starts_with('{'),
+            "must not leak raw JSON into the text"
+        );
     }
 
     #[test]

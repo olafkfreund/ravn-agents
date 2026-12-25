@@ -135,7 +135,11 @@ impl Buffer {
              CREATE INDEX IF NOT EXISTS outbox_age ON outbox (enqueued_at);",
         )
         .context("initializing buffer schema")?;
-        Ok(Self { conn: Mutex::new(conn), max: max.max(1), dropped: AtomicU64::new(0) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+            max: max.max(1),
+            dropped: AtomicU64::new(0),
+        })
     }
 
     /// Store a message; a second one with the same event id replaces the body.
@@ -255,7 +259,8 @@ pub struct Cursor {
 fn backoff(overloaded: u32, retry_after: Option<Duration>) -> Duration {
     let wait = retry_after.unwrap_or_else(|| {
         let full = OVERLOAD_BASE.saturating_mul(1 << (overloaded.max(1) - 1).min(16));
-        full.min(OVERLOAD_MAX).mul_f64(rand::Rng::gen_range(&mut rand::thread_rng(), 0.5..=1.0))
+        full.min(OVERLOAD_MAX)
+            .mul_f64(rand::Rng::gen_range(&mut rand::thread_rng(), 0.5..=1.0))
     });
     wait.clamp(RETRY, OVERLOAD_MAX)
 }
@@ -295,7 +300,10 @@ where
                 };
                 cursor.overloaded = cursor.overloaded.saturating_add(1);
                 let wait = backoff(cursor.overloaded, *retry_after);
-                tracing::warn!(retry_in_secs = wait.as_secs(), "control plane overloaded; backing off");
+                tracing::warn!(
+                    retry_in_secs = wait.as_secs(),
+                    "control plane overloaded; backing off"
+                );
                 return Some(wait);
             }
             delivered = true;
@@ -311,8 +319,12 @@ where
 
 /// The only publish path: drain on every wake-up; the tick retries the skipped
 /// entries.
-pub async fn drain_loop<F, Fut>(buffer: &Buffer, wake: &Notify, retry_every: Duration, mut publish: F)
-where
+pub async fn drain_loop<F, Fut>(
+    buffer: &Buffer,
+    wake: &Notify,
+    retry_every: Duration,
+    mut publish: F,
+) where
     F: FnMut(Message) -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
 {
@@ -363,7 +375,10 @@ mod tests {
             severity: Severity::Warning,
             title: "t".into(),
             category_hints: vec![],
-            payload: Payload::Journald(JournaldPayload { message: "m".into(), ..Default::default() }),
+            payload: Payload::Journald(JournaldPayload {
+                message: "m".into(),
+                ..Default::default()
+            }),
         })
     }
 
@@ -446,7 +461,10 @@ mod tests {
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
-            assert!(!plan.iter().any(|row| row.contains("TEMP B-TREE")), "{sql}: {plan:?}");
+            assert!(
+                !plan.iter().any(|row| row.contains("TEMP B-TREE")),
+                "{sql}: {plan:?}"
+            );
         }
     }
 
@@ -469,7 +487,10 @@ mod tests {
             })
             .await
             .expect("an overloaded pass asks for a wait");
-            assert!(full / 2 <= wait && wait <= full, "{wait:?} is not half to all of {full:?}");
+            assert!(
+                full / 2 <= wait && wait <= full,
+                "{wait:?} is not half to all of {full:?}"
+            );
         }
         assert_eq!(attempts, 7);
         assert_eq!(b.len().unwrap(), 8);
@@ -484,7 +505,11 @@ mod tests {
         let mut cursor = Cursor::default();
         for (asked, wait) in [(7, 7), (3600, 60), (0, 1)] {
             let pass = drain(&b, &mut cursor, |_| async move { Err(busy(Some(asked))) }).await;
-            assert_eq!(pass, Some(Duration::from_secs(wait)), "Retry-After: {asked}");
+            assert_eq!(
+                pass,
+                Some(Duration::from_secs(wait)),
+                "Retry-After: {asked}"
+            );
         }
     }
 
@@ -497,14 +522,29 @@ mod tests {
         b.enqueue(&stuck).unwrap();
         let publish = |m: Message| {
             let ok = m.event.id != stuck.event.id;
-            async move { if ok { Ok(()) } else { Err(busy(None)) } }
+            async move {
+                if ok {
+                    Ok(())
+                } else {
+                    Err(busy(None))
+                }
+            }
         };
         let mut cursor = Cursor::default();
         for _ in 0..4 {
             b.enqueue(&msg()).unwrap();
-            let wait = drain(&b, &mut cursor, publish).await.expect("the stuck entry is answered 503");
-            assert!(wait <= OVERLOAD_BASE, "{wait:?}: the delivery did not reset the wait");
-            assert_eq!(drain(&b, &mut cursor, publish).await, None, "the stuck entry blocks the next");
+            let wait = drain(&b, &mut cursor, publish)
+                .await
+                .expect("the stuck entry is answered 503");
+            assert!(
+                wait <= OVERLOAD_BASE,
+                "{wait:?}: the delivery did not reset the wait"
+            );
+            assert_eq!(
+                drain(&b, &mut cursor, publish).await,
+                None,
+                "the stuck entry blocks the next"
+            );
             assert_eq!(b.len().unwrap(), 1);
             cursor.skip = 0; // the retry tick
         }

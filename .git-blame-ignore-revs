@@ -1,0 +1,3 @@
+# Formatting-only commits, skipped by git blame (GitHub reads this file).
+# cargo fmt --all (#237)
+966cfe277fdecea466675e7e78ed5720849a696a

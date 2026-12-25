@@ -91,22 +91,25 @@ impl Capability {
     /// Whether this capability only observes (never mutates) host state. Used to
     /// constrain which capabilities may appear in pre/post-condition checks.
     pub fn is_read_only(&self) -> bool {
-        matches!(self, Capability::UnitState { .. } | Capability::PodState { .. })
+        matches!(
+            self,
+            Capability::UnitState { .. } | Capability::PodState { .. }
+        )
     }
 
     /// Resolve `{{param}}` placeholders in this capability's string fields against
     /// `values`, returning a concrete capability with no placeholders left.
     pub fn resolve(&self, values: &BTreeMap<String, String>) -> Result<Capability, RenderError> {
         Ok(match self {
-            Capability::ResetFailed { unit } => {
-                Capability::ResetFailed { unit: resolve_str(unit, values)? }
-            }
-            Capability::RestartUnit { unit } => {
-                Capability::RestartUnit { unit: resolve_str(unit, values)? }
-            }
-            Capability::UnitState { unit } => {
-                Capability::UnitState { unit: resolve_str(unit, values)? }
-            }
+            Capability::ResetFailed { unit } => Capability::ResetFailed {
+                unit: resolve_str(unit, values)?,
+            },
+            Capability::RestartUnit { unit } => Capability::RestartUnit {
+                unit: resolve_str(unit, values)?,
+            },
+            Capability::UnitState { unit } => Capability::UnitState {
+                unit: resolve_str(unit, values)?,
+            },
             // No string fields to resolve.
             Capability::NixRollback => Capability::NixRollback,
             // K8s identifiers are validated at resolve time (#145): a hostile or
@@ -120,9 +123,15 @@ impl Capability {
                 if !is_valid_k8s_label(&pd) {
                     return Err(RenderError::InvalidKubeIdentifier("pod".into(), pd));
                 }
-                Capability::DeletePod { namespace: ns, pod: pd }
+                Capability::DeletePod {
+                    namespace: ns,
+                    pod: pd,
+                }
             }
-            Capability::RestartDeployment { namespace, deployment } => {
+            Capability::RestartDeployment {
+                namespace,
+                deployment,
+            } => {
                 let ns = resolve_str(namespace, values)?;
                 let dep = resolve_str(deployment, values)?;
                 if !is_valid_k8s_label(&ns) {
@@ -131,9 +140,15 @@ impl Capability {
                 if !is_valid_k8s_label(&dep) {
                     return Err(RenderError::InvalidKubeIdentifier("deployment".into(), dep));
                 }
-                Capability::RestartDeployment { namespace: ns, deployment: dep }
+                Capability::RestartDeployment {
+                    namespace: ns,
+                    deployment: dep,
+                }
             }
-            Capability::PodState { namespace, pod_prefix } => {
+            Capability::PodState {
+                namespace,
+                pod_prefix,
+            } => {
                 let ns = resolve_str(namespace, values)?;
                 let pp = resolve_str(pod_prefix, values)?;
                 if !is_valid_k8s_label(&ns) {
@@ -142,7 +157,10 @@ impl Capability {
                 if !is_valid_k8s_label(&pp) {
                     return Err(RenderError::InvalidKubeIdentifier("pod_prefix".into(), pp));
                 }
-                Capability::PodState { namespace: ns, pod_prefix: pp }
+                Capability::PodState {
+                    namespace: ns,
+                    pod_prefix: pp,
+                }
             }
         })
     }
@@ -292,7 +310,10 @@ impl std::fmt::Display for TemplateError {
                 write!(f, "template uses undeclared parameter {{{{{p}}}}}")
             }
             TemplateError::NonReadOnlyCheck => {
-                write!(f, "preconditions and verify must use read-only check capabilities")
+                write!(
+                    f,
+                    "preconditions and verify must use read-only check capabilities"
+                )
             }
             TemplateError::NoSteps => write!(f, "template declares no steps"),
         }
@@ -328,7 +349,10 @@ pub fn is_valid_k8s_label(s: &str) -> bool {
     }
     let mut chars = s.chars().peekable();
     // Must start with lowercase alphanumeric.
-    if !chars.peek().is_some_and(|c| matches!(c, 'a'..='z' | '0'..='9')) {
+    if !chars
+        .peek()
+        .is_some_and(|c| matches!(c, 'a'..='z' | '0'..='9'))
+    {
         return false;
     }
     let chars_vec: Vec<char> = s.chars().collect();
@@ -337,7 +361,9 @@ pub fn is_valid_k8s_label(s: &str) -> bool {
         return false;
     }
     // Interior characters: lowercase alphanumeric or `-`.
-    chars_vec.iter().all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-'))
+    chars_vec
+        .iter()
+        .all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-'))
 }
 
 /// Validate a Kubernetes DNS subdomain name (RFC 1123 §2.1 as applied by K8s).
@@ -379,7 +405,9 @@ pub enum RenderError {
 impl std::fmt::Display for RenderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RenderError::MissingValue(p) => write!(f, "no value supplied for parameter {{{{{p}}}}}"),
+            RenderError::MissingValue(p) => {
+                write!(f, "no value supplied for parameter {{{{{p}}}}}")
+            }
             RenderError::InvalidKubeIdentifier(field, val) => write!(
                 f,
                 "invalid Kubernetes identifier for {field}: {val:?} \
@@ -406,7 +434,9 @@ pub fn resolve_str(raw: &str, values: &BTreeMap<String, String>) -> Result<Strin
             return Ok(out);
         };
         let name = after[..end].trim();
-        let value = values.get(name).ok_or_else(|| RenderError::MissingValue(name.to_string()))?;
+        let value = values
+            .get(name)
+            .ok_or_else(|| RenderError::MissingValue(name.to_string()))?;
         out.push_str(value);
         rest = &after[end + 2..];
     }
@@ -428,12 +458,18 @@ fn placeholders_in_capability(cap: &Capability) -> Vec<String> {
             v.extend(placeholders_in_str(pod));
             v
         }
-        Capability::RestartDeployment { namespace, deployment } => {
+        Capability::RestartDeployment {
+            namespace,
+            deployment,
+        } => {
             let mut v = placeholders_in_str(namespace);
             v.extend(placeholders_in_str(deployment));
             v
         }
-        Capability::PodState { namespace, pod_prefix } => {
+        Capability::PodState {
+            namespace,
+            pod_prefix,
+        } => {
             let mut v = placeholders_in_str(namespace);
             v.extend(placeholders_in_str(pod_prefix));
             v
@@ -460,7 +496,10 @@ pub enum ApprovalRef {
     /// Approved automatically by a signed policy (#116, P2).
     PolicyAuto,
     /// Approved by a named operator (the OIDC identity) at a time.
-    Human { user: String, approved_at: DateTime<Utc> },
+    Human {
+        user: String,
+        approved_at: DateTime<Utc>,
+    },
 }
 
 /// A signed, ready-to-execute command pulled by the agent (#114 fills `sig`).
@@ -716,7 +755,10 @@ mod tests {
         assert_eq!(tpl.risk_tier, RiskTier::Safe);
         assert_eq!(tpl.match_.source, Source::FailedUnit);
         assert_eq!(
-            tpl.match_.conditions.get("payload.result").map(String::as_str),
+            tpl.match_
+                .conditions
+                .get("payload.result")
+                .map(String::as_str),
             Some("exit-code")
         );
         assert_eq!(tpl.steps.len(), 2);
@@ -779,9 +821,16 @@ mod tests {
 
     #[test]
     fn capability_resolves_placeholders() {
-        let cap = Capability::RestartUnit { unit: "{{unit}}".into() };
+        let cap = Capability::RestartUnit {
+            unit: "{{unit}}".into(),
+        };
         let resolved = cap.resolve(&values("nginx.service")).unwrap();
-        assert_eq!(resolved, Capability::RestartUnit { unit: "nginx.service".into() });
+        assert_eq!(
+            resolved,
+            Capability::RestartUnit {
+                unit: "nginx.service".into()
+            }
+        );
     }
 
     #[test]
@@ -794,7 +843,9 @@ mod tests {
 
     #[test]
     fn capability_is_internally_tagged() {
-        let cap = Capability::RestartUnit { unit: "nginx.service".into() };
+        let cap = Capability::RestartUnit {
+            unit: "nginx.service".into(),
+        };
         let json = serde_json::to_value(&cap).unwrap();
         assert_eq!(json["capability"], "restart_unit");
         assert_eq!(json["unit"], "nginx.service");
@@ -812,7 +863,9 @@ mod tests {
             template_version: 3,
             risk_tier: RiskTier::Safe,
             preconditions: vec![],
-            steps: vec![Capability::RestartUnit { unit: "nginx.service".into() }],
+            steps: vec![Capability::RestartUnit {
+                unit: "nginx.service".into(),
+            }],
             verify: None,
             rollback: Rollback::None,
             approval_ref: ApprovalRef::PolicyAuto,
@@ -840,20 +893,31 @@ mod tests {
             template_version: 1,
             risk_tier: RiskTier::Guarded,
             preconditions: vec![Condition {
-                check: Capability::UnitState { unit: "a.service".into() },
+                check: Capability::UnitState {
+                    unit: "a.service".into(),
+                },
                 equals: "failed".into(),
             }],
             steps: vec![
-                Capability::ResetFailed { unit: "a.service".into() },
-                Capability::RestartUnit { unit: "a.service".into() },
+                Capability::ResetFailed {
+                    unit: "a.service".into(),
+                },
+                Capability::RestartUnit {
+                    unit: "a.service".into(),
+                },
             ],
             verify: Some(Verify {
-                check: Capability::UnitState { unit: "a.service".into() },
+                check: Capability::UnitState {
+                    unit: "a.service".into(),
+                },
                 equals: "active".into(),
                 timeout_s: 15,
             }),
             rollback: Rollback::NixGeneration,
-            approval_ref: ApprovalRef::Human { user: "olaf".into(), approved_at: now },
+            approval_ref: ApprovalRef::Human {
+                user: "olaf".into(),
+                approved_at: now,
+            },
             nonce: "n".into(),
             issued_at: now,
             expires_at: now,
@@ -890,7 +954,10 @@ mod tests {
     fn nix_rollback_capability_is_mutating_and_resolves_to_itself() {
         let cap = Capability::NixRollback;
         assert!(!cap.is_read_only());
-        assert_eq!(cap.resolve(&BTreeMap::new()).unwrap(), Capability::NixRollback);
+        assert_eq!(
+            cap.resolve(&BTreeMap::new()).unwrap(),
+            Capability::NixRollback
+        );
         let json = serde_json::to_value(&cap).unwrap();
         assert_eq!(json["capability"], "nix_rollback");
     }
@@ -929,8 +996,10 @@ mod tests {
         assert_eq!(back2, cap2);
 
         // pod_state
-        let cap3 =
-            Capability::PodState { namespace: "ravn-test".into(), pod_prefix: "crasher".into() };
+        let cap3 = Capability::PodState {
+            namespace: "ravn-test".into(),
+            pod_prefix: "crasher".into(),
+        };
         let json3 = serde_json::to_value(&cap3).unwrap();
         assert_eq!(json3["capability"], "pod_state");
         let back3: Capability = serde_json::from_value(json3).unwrap();
@@ -944,7 +1013,11 @@ mod tests {
             pod_prefix: "p".into()
         }
         .is_read_only());
-        assert!(!Capability::DeletePod { namespace: "ns".into(), pod: "p".into() }.is_read_only());
+        assert!(!Capability::DeletePod {
+            namespace: "ns".into(),
+            pod: "p".into()
+        }
+        .is_read_only());
         assert!(!Capability::RestartDeployment {
             namespace: "ns".into(),
             deployment: "d".into()
@@ -965,7 +1038,10 @@ mod tests {
         let resolved = cap.resolve(&params).unwrap();
         assert_eq!(
             resolved,
-            Capability::DeletePod { namespace: "ravn-test".into(), pod: "crasher-abc".into() }
+            Capability::DeletePod {
+                namespace: "ravn-test".into(),
+                pod: "crasher-abc".into()
+            }
         );
     }
 

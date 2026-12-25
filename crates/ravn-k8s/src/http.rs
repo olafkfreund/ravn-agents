@@ -27,7 +27,11 @@ impl HttpPublisher {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("building HTTP client")?;
-        Ok(Self { client, ingest_url, token_file })
+        Ok(Self {
+            client,
+            ingest_url,
+            token_file,
+        })
     }
 
     /// POST a message with the current ServiceAccount token. `Ok` means the

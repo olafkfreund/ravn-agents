@@ -66,7 +66,8 @@ impl CommandSigner {
             }
             Some(p) => {
                 let key = generate_signing_key();
-                persist_key(p, &key).with_context(|| format!("persisting command signing key to {p}"))?;
+                persist_key(p, &key)
+                    .with_context(|| format!("persisting command signing key to {p}"))?;
                 tracing::info!(path = %p, "generated new command signing key");
                 key
             }
@@ -106,7 +107,12 @@ impl CommandSigner {
         let keyring_json = ring.to_signed_json(&key, chrono::Utc::now().timestamp());
         let kids = ring.kids();
 
-        Ok(Self { key, pubkey_b64, keyring_json, kids })
+        Ok(Self {
+            key,
+            pubkey_b64,
+            keyring_json,
+            kids,
+        })
     }
 
     /// Sign an envelope in place. Called by the orchestrator (#115) when a
@@ -144,7 +150,9 @@ fn read_previous_pubkeys(dir: &str) -> anyhow::Result<Vec<(String, String)>> {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(path).with_context(|| format!("reading previous keys dir {dir}"))? {
+    for entry in
+        std::fs::read_dir(path).with_context(|| format!("reading previous keys dir {dir}"))?
+    {
         let entry = entry?;
         if entry.file_type()?.is_file() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -205,7 +213,9 @@ mod tests {
             template_version: 3,
             risk_tier: RiskTier::Safe,
             preconditions: vec![],
-            steps: vec![Capability::RestartUnit { unit: "nginx.service".into() }],
+            steps: vec![Capability::RestartUnit {
+                unit: "nginx.service".into(),
+            }],
             verify: None,
             rollback: ravn_core::Rollback::None,
             approval_ref: ApprovalRef::PolicyAuto,
@@ -260,7 +270,11 @@ mod tests {
 
         // An "old" key to retire, written into the previous-keys dir as a pubkey.
         let old = generate_signing_key();
-        std::fs::write(prev_dir.join("old.b64"), verifying_key_to_b64(&old.verifying_key())).unwrap();
+        std::fs::write(
+            prev_dir.join("old.b64"),
+            verifying_key_to_b64(&old.verifying_key()),
+        )
+        .unwrap();
 
         // A fresh active signing key persisted at its own path (outside prev_dir).
         let active = generate_signing_key();
@@ -275,14 +289,23 @@ mod tests {
 
         let ring = Keyring::from_json(signer.keyring_json()).unwrap();
         assert_eq!(ring.len(), 2, "ring holds active + previous");
-        assert_eq!(ring.default_kid(), Some(key_id(&active.verifying_key()).as_str()));
-        assert!(ring.get(&key_id(&old.verifying_key())).is_some(), "old key still trusted");
+        assert_eq!(
+            ring.default_kid(),
+            Some(key_id(&active.verifying_key()).as_str())
+        );
+        assert!(
+            ring.get(&key_id(&old.verifying_key())).is_some(),
+            "old key still trusted"
+        );
 
         // A command signed by the active key carries the active kid and verifies
         // against the advertised ring.
         let mut env = envelope(Uuid::now_v7());
         signer.sign(&mut env);
-        assert_eq!(env.kid.as_deref(), Some(key_id(&active.verifying_key()).as_str()));
+        assert_eq!(
+            env.kid.as_deref(),
+            Some(key_id(&active.verifying_key()).as_str())
+        );
         ravn_crypto::verify_envelope_with(&ring, &env, chrono::Utc::now()).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -299,7 +322,11 @@ mod tests {
         std::fs::create_dir_all(&prev_dir).unwrap();
         let current = generate_signing_key();
         let next = generate_signing_key();
-        std::fs::write(prev_dir.join("next.b64"), verifying_key_to_b64(&next.verifying_key())).unwrap();
+        std::fs::write(
+            prev_dir.join("next.b64"),
+            verifying_key_to_b64(&next.verifying_key()),
+        )
+        .unwrap();
         let keypath = dir.join("active.key");
         std::fs::write(&keypath, signing_key_to_b64(&current)).unwrap();
 
@@ -311,7 +338,10 @@ mod tests {
 
         let pinned = Keyring::single(current.verifying_key());
         let updated = pinned.verify_update(signer.keyring_json()).unwrap();
-        assert!(updated.get(&key_id(&next.verifying_key())).is_some(), "next key is pinned");
+        assert!(
+            updated.get(&key_id(&next.verifying_key())).is_some(),
+            "next key is pinned"
+        );
         assert!(updated.issued_at() > 0);
 
         let _ = std::fs::remove_dir_all(&dir);

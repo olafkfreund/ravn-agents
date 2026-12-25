@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 206
 author: olafkfreund
 spec: spec/2026-12-25-206-outbox-backoff.md

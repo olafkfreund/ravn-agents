@@ -6,6 +6,26 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Host taps ([#249](https://github.com/olafkfreund/ravn-agents/issues/249))
+
+Agents gain five taps and two event kinds: `host_check` (disk and inode
+usage, TLS certificate expiry, clock sync, DNS/TCP probes) and `oom_kill`
+(kernel OOM kills, which used to arrive as generic `journald` lines).
+
+- Upgrade the control plane first, then the agents. An older server cannot
+  decode the new kinds and drops those messages.
+- New events appear on upgrade: disk, clock and OOM detection are on by
+  default. A filesystem already over 90 % raises once when the agent starts.
+  Certificates and probes stay idle until you list files, endpoints or
+  targets.
+- Turn a tap off in the agent's TOML (on NixOS, under
+  `services.ravn.agent.settings.detection`): `disk.enable = false`,
+  `clock.enable = false`, `oom.enable = false`; empty `certs.files`,
+  `certs.endpoints` and `probes.targets` keep those idle. See
+  [Host checks](./host-quickstart.md#host-checks-249) for every setting and
+  the sandbox limits.
+- No change to the `ravnd` unit or the NixOS module.
+
 ## Silences and maintenance windows ([#233](https://github.com/olafkfreund/ravn-agents/issues/233))
 
 No configuration change. See [Silences and maintenance windows](silences.md).

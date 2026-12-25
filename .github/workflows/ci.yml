@@ -26,6 +26,17 @@ jobs:
       - name: Build, clippy, tests, NixOS toplevels, OCI images
         run: nix flake check -L
 
+  fmt:
+    name: cargo fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Rust code is formatted (#237)
+        run: cargo fmt --all -- --check
+
   e2e-smoke:
     name: e2e smoke (docker compose)
     runs-on: ubuntu-latest

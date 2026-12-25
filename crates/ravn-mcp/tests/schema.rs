@@ -220,7 +220,7 @@ fn tool_input_schemas_are_well_formed_json_schema() {
 }
 
 #[test]
-fn exactly_six_read_only_and_two_gated_tools() {
-    assert_eq!(tools::read_only_tools().len(), 6);
+fn exactly_seven_read_only_and_two_gated_tools() {
+    assert_eq!(tools::read_only_tools().len(), 7);
     assert_eq!(tools::mutating_tools().len(), 2);
 }

@@ -18,8 +18,11 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "
 tracing.workspace = true
 tracing-subscriber.workspace = true
 serde_json.workspace = true
-# Official MCP SDK: protocol versions, lifecycle and stdio transport (#182).
-rmcp = { version = "=3.17.0", default-features = false, features = ["server", "transport-io"] }
+# Official MCP SDK: protocol versions, lifecycle, stdio (#182) and Streamable
+# HTTP (#257) transports.
+rmcp = { version = "=3.17.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+# The HTTP listener and its bearer-token middleware (#257).
+axum = "0.8"
 anyhow.workspace = true
 # HTTP client to the control plane. rustls so we don't pull OpenSSL for an
 # external-facing binary that talks TLS to the API.

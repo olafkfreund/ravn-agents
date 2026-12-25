@@ -1,15 +1,16 @@
 apiVersion: v2
 name: ravn
 description: >-
-  Ravn in-cluster Kubernetes agents — a cluster-wide workload controller
-  (Deployment) and a per-node agent (DaemonSet) that forward workload- and
-  node-health events to the Ravn control plane. Detection-only, read-only RBAC.
-  A gated slot for the executor component (#146) is included and disabled by
-  default.
+  Ravn on Kubernetes — the in-cluster agents (a cluster-wide workload
+  controller and a per-node DaemonSet, detection-only with read-only RBAC)
+  and, opt-in, the whole product: the ravn-server control plane with a
+  loopback NATS sidecar, the web portal, and monitoring objects (a
+  ServiceMonitor, a PrometheusRule and a Grafana dashboard). The executor
+  (#146) is included and disabled by default.
 type: application
 
 # Chart version — bump on every chart change (semver).
-version: 0.2.0
+version: 0.3.0
 
 # Version of the ravn-k8s binaries this chart ships by default.
 # Override with --set image.tag=<sha> for a specific build.

@@ -93,7 +93,7 @@ ships) the executor.
 */}}
 {{- define "ravn.commonEnv" -}}
 - name: RAVN_INGEST_URL
-  value: {{ .Values.controlPlane.ingestUrl | quote }}
+  value: {{ include "ravn.ingestUrl" . | quote }}
 - name: RAVN_SA_TOKEN_FILE
   value: {{ printf "%s/token" .Values.controlPlane.tokenMount | quote }}
 - name: RAVN_CLUSTER
@@ -102,6 +102,49 @@ ships) the executor.
   value: {{ .Values.logLevel | quote }}
 - name: RAVN_BUFFER_PATH
   value: "/var/lib/ravn/outbox.db"
+{{- end }}
+
+{{/*
+Where the agents send events: the in-cluster server when this release runs
+it, otherwise controlPlane.ingestUrl.
+*/}}
+{{- define "ravn.ingestUrl" -}}
+{{- if .Values.server.enabled -}}
+{{- printf "http://ravn-server.%s.svc:8080/ingest" .Release.Namespace -}}
+{{- else -}}
+{{- .Values.controlPlane.ingestUrl -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+"true" when the server and at least one agent run in this release, so the
+server must accept the agents' tokens through TokenReview. Empty otherwise.
+*/}}
+{{- define "ravn.inClusterIngest" -}}
+{{- if and .Values.server.enabled (or .Values.controller.enabled .Values.nodeAgent.enabled) -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
+RAVN_INGEST_ALLOW for the in-cluster agents: <sub>=<host>[,<host>];<sub>=*
+The controller sends host=<cluster> (plus its enrolled id when the executor
+runs); node-agents send their node names, so they get "*".
+*/}}
+{{- define "ravn.ingestAllow" -}}
+{{- $sa := printf "system:serviceaccount:%s" .Release.Namespace -}}
+{{- $entries := list -}}
+{{- if .Values.controller.enabled -}}
+{{- $hosts := .Values.cluster -}}
+{{- if and .Values.executor.enabled .Values.clusterAgentId -}}
+{{- $hosts = printf "%s,id:%s" $hosts .Values.clusterAgentId -}}
+{{- end -}}
+{{- $entries = append $entries (printf "%s:ravn-controller=%s" $sa $hosts) -}}
+{{- end -}}
+{{- if .Values.nodeAgent.enabled -}}
+{{- $entries = append $entries (printf "%s:ravn-node-agent=*" $sa) -}}
+{{- end -}}
+{{- join ";" $entries -}}
 {{- end }}
 
 {{/*

@@ -4,6 +4,7 @@
 //! probes, and a served OpenAPI document. NATS ingestion + Postgres
 //! persistence (#24), the agent registry (#25), and auth (#26) hang off this.
 
+mod alert;
 mod api;
 mod auth;
 mod ca;
@@ -305,6 +306,7 @@ async fn main() -> anyhow::Result<()> {
         metrics,
         ca,
         enroll_token,
+        alert_token: config.alert_token.clone(),
         ingest_auth,
         ingest_token_review,
         ingest_allow: std::sync::Arc::new(config.ingest_allow.clone()),

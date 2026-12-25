@@ -33,6 +33,9 @@ pub enum Payload {
     /// A registered agent stopped reporting, or reported again (#212). Raised
     /// by the control plane, never sent by an agent.
     AgentSilence(AgentSilencePayload),
+    /// An alert from Alertmanager or the generic webhook (#232). Raised by the
+    /// control plane's alert endpoints, never sent by an agent.
+    Alert(AlertPayload),
 }
 
 impl Payload {
@@ -48,6 +51,7 @@ impl Payload {
             Payload::KubeNode(_) => Source::KubeNode,
             Payload::CircuitBreakerTrip(_) => Source::RavnInternal,
             Payload::AgentSilence(_) => Source::RavnInternal,
+            Payload::Alert(_) => Source::Alert,
         }
     }
 }
@@ -193,6 +197,34 @@ pub struct AgentSilencePayload {
     pub last_seen: chrono::DateTime<chrono::Utc>,
     /// The window (seconds) without a report that counts as silent.
     pub window_secs: u64,
+}
+
+/// Whether an alert is firing or resolved (#232).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertStatus {
+    #[default]
+    Firing,
+    Resolved,
+}
+
+/// An alert from Alertmanager or the generic webhook (#232).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AlertPayload {
+    /// The `alertname` label, or `alert` when there is none.
+    pub alertname: String,
+    pub status: AlertStatus,
+    /// Alertmanager's fingerprint, or one derived from the labels.
+    pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub annotations: BTreeMap<String, String>,
+    pub starts_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator_url: Option<String>,
 }
 
 /// Deterministic severity for a Kubernetes event/condition reason (#54).

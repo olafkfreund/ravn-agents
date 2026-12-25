@@ -84,7 +84,9 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
         }
     };
     if !inserted {
-        let Some(explanation) = &message.explanation else { return true };
+        let Some(explanation) = &message.explanation else {
+            return true;
+        };
         match db::update_explanation(&state.pool, &message.event, explanation).await {
             Ok(true) => {
                 let _ = state.events_tx.send(db::message_to_stored(message));
@@ -107,7 +109,11 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_default();
-    state.metrics.events_ingested.with_label_values(&[&severity]).inc();
+    state
+        .metrics
+        .events_ingested
+        .with_label_values(&[&severity])
+        .inc();
     // Fan out to live WebSocket subscribers (#29); ignored if none.
     let _ = state.events_tx.send(db::message_to_stored(message));
 
@@ -127,11 +133,16 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
 pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
     use ravn_core::Source;
 
-    let Some(inference) = state.inference.clone() else { return };
+    let Some(inference) = state.inference.clone() else {
+        return;
+    };
     if message.explanation.is_some() {
         return; // host-agent events already carry their own explanation
     }
-    if !matches!(message.event.source(), Source::KubeWorkload | Source::KubeNode) {
+    if !matches!(
+        message.event.source(),
+        Source::KubeWorkload | Source::KubeNode
+    ) {
         return;
     }
     // Never wait here: ingestion must not stall on the inference model (#193).
@@ -165,7 +176,10 @@ pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
                 }
                 metrics.explanations_generated.inc();
                 // Re-broadcast the now-explained event to live subscribers.
-                let enriched = Message { event, explanation: Some(explanation) };
+                let enriched = Message {
+                    event,
+                    explanation: Some(explanation),
+                };
                 let _ = events_tx.send(db::message_to_stored(&enriched));
             }
             Err(error) => {
@@ -173,7 +187,10 @@ pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
                 // #149: classify timeouts separately so Grafana can distinguish
                 // "inference is slow" from "inference is broken".
                 let error_str = error.to_string();
-                if error_str.contains("timed out") || error_str.contains("deadline") || error_str.contains("timeout") {
+                if error_str.contains("timed out")
+                    || error_str.contains("deadline")
+                    || error_str.contains("timeout")
+                {
                     metrics.inference_timeouts.inc();
                 }
                 tracing::warn!(%error, event_id = %event.id, "K8s event explanation failed");
@@ -196,7 +213,10 @@ pub async fn run_heartbeats(state: AppState) {
         return;
     }
     state.tasks.heartbeats.store(true, Ordering::SeqCst);
-    tracing::info!(subject = HEARTBEAT_SUBJECT, "heartbeat ingestion subscribed");
+    tracing::info!(
+        subject = HEARTBEAT_SUBJECT,
+        "heartbeat ingestion subscribed"
+    );
 
     while let Some(nats_msg) = sub.next().await {
         match decode::<Heartbeat>(&nats_msg.subject, &nats_msg.payload, |h| h.agent_id.0) {
@@ -247,7 +267,11 @@ fn silence_message(change: &db::SilenceChange, window: Duration, recovered: bool
 /// reported again, with its mark, in one transaction (#212). Not through
 /// [`persist_message`]: that would count as a sign of life from the silent
 /// agent and start remediation Prepare.
-pub async fn sweep_silence(state: &AppState, window: Duration, raise: bool) -> anyhow::Result<usize> {
+pub async fn sweep_silence(
+    state: &AppState,
+    window: Duration,
+    raise: bool,
+) -> anyhow::Result<usize> {
     let mut tx = state.pool.begin().await?;
     let mut messages = Vec::new();
     if raise {
@@ -274,9 +298,17 @@ const SILENCE_TICK: Duration = Duration::from_secs(15);
 /// (since when this replica has heard heartbeats without a gap, whether it may
 /// call an agent silent): only after a whole window, so that a restart or an
 /// outage of ours never reads as a silent fleet.
-fn silence_guard(since: Option<Instant>, listening: bool, now: Instant, window: Duration) -> (Option<Instant>, bool) {
+fn silence_guard(
+    since: Option<Instant>,
+    listening: bool,
+    now: Instant,
+    window: Duration,
+) -> (Option<Instant>, bool) {
     let since = listening.then(|| since.unwrap_or(now));
-    (since, since.is_some_and(|s| now.duration_since(s) >= window))
+    (
+        since,
+        since.is_some_and(|s| now.duration_since(s) >= window),
+    )
 }
 
 /// Raise one event when an agent stops reporting and one when it returns (#212).
@@ -286,7 +318,10 @@ pub async fn run_silence_watch(state: AppState, window: Duration) {
     loop {
         tick.tick().await;
         let listening = state.tasks.heartbeats.load(Ordering::SeqCst)
-            && matches!(state.nats.connection_state(), async_nats::connection::State::Connected);
+            && matches!(
+                state.nats.connection_state(),
+                async_nats::connection::State::Connected
+            );
         let (listening_since, raise) = silence_guard(since, listening, Instant::now(), window);
         since = listening_since;
         if let Err(error) = sweep_silence(&state, window, raise).await {
@@ -340,8 +375,14 @@ pub(crate) mod tests {
         let t0 = Instant::now();
         // Listening starts the wait; raising is allowed a whole window later.
         assert_eq!(silence_guard(None, true, t0, window), (Some(t0), false));
-        assert_eq!(silence_guard(Some(t0), true, t0 + Duration::from_secs(59), window), (Some(t0), false));
-        assert_eq!(silence_guard(Some(t0), true, t0 + window, window), (Some(t0), true));
+        assert_eq!(
+            silence_guard(Some(t0), true, t0 + Duration::from_secs(59), window),
+            (Some(t0), false)
+        );
+        assert_eq!(
+            silence_guard(Some(t0), true, t0 + window, window),
+            (Some(t0), true)
+        );
         // A gap starts it over.
         let t1 = t0 + Duration::from_secs(90);
         assert_eq!(silence_guard(Some(t0), false, t1, window), (None, false));
@@ -351,7 +392,10 @@ pub(crate) mod tests {
     fn check<T: DeserializeOwned>(prefix: &str, id: Uuid, payload: &[u8], id_of: fn(&T) -> Uuid) {
         let decoded = |suffix: &str| decode(&format!("{prefix}.{suffix}"), payload, id_of);
         assert_eq!(id_of(&decoded(&id.to_string()).unwrap()), id);
-        assert!(decoded(&Uuid::now_v7().to_string()).is_err(), "another agent's subject");
+        assert!(
+            decoded(&Uuid::now_v7().to_string()).is_err(),
+            "another agent's subject"
+        );
         assert!(decoded("not-a-uuid").is_err());
     }
 

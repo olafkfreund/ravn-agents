@@ -110,11 +110,23 @@ fn capability_kube_ids(cap: &Capability) -> Vec<(&'static str, &str)> {
         Capability::DeletePod { namespace, pod } => {
             vec![("namespace", namespace.as_str()), ("pod", pod.as_str())]
         }
-        Capability::RestartDeployment { namespace, deployment } => {
-            vec![("namespace", namespace.as_str()), ("deployment", deployment.as_str())]
+        Capability::RestartDeployment {
+            namespace,
+            deployment,
+        } => {
+            vec![
+                ("namespace", namespace.as_str()),
+                ("deployment", deployment.as_str()),
+            ]
         }
-        Capability::PodState { namespace, pod_prefix } => {
-            vec![("namespace", namespace.as_str()), ("pod_prefix", pod_prefix.as_str())]
+        Capability::PodState {
+            namespace,
+            pod_prefix,
+        } => {
+            vec![
+                ("namespace", namespace.as_str()),
+                ("pod_prefix", pod_prefix.as_str()),
+            ]
         }
         _ => Vec::new(),
     }
@@ -159,15 +171,14 @@ pub async fn handle_command(
         observed_state: None,
         finished_at: Utc::now(),
     };
-    let make_result = |status: ActionStatus, detail: Option<String>, observed: Option<String>| {
-        ActionResult {
+    let make_result =
+        |status: ActionStatus, detail: Option<String>, observed: Option<String>| ActionResult {
             command_id: env.command_id,
             status,
             detail,
             observed_state: observed,
             finished_at: Utc::now(),
-        }
-    };
+        };
     let fail = |detail: String, observed: Option<String>| {
         make_result(ActionStatus::Failed, Some(detail), observed)
     };
@@ -184,7 +195,10 @@ pub async fn handle_command(
     //    Kubernetes RFC 1123 identifiers; `nix_rollback` targets nothing.
     let precondition_checks = env.preconditions.iter().map(|c| &c.check);
     let verify_check = env.verify.as_ref().map(|v| &v.check);
-    for cap in precondition_checks.chain(env.steps.iter()).chain(verify_check) {
+    for cap in precondition_checks
+        .chain(env.steps.iter())
+        .chain(verify_check)
+    {
         if let Some(unit) = capability_unit(cap) {
             if !is_valid_unit(unit) {
                 return reject(format!("invalid unit name: {unit:?}"));
@@ -192,7 +206,9 @@ pub async fn handle_command(
         }
         for (field, value) in capability_kube_ids(cap) {
             if !is_valid_k8s_label(value) {
-                return reject(format!("invalid Kubernetes identifier for {field}: {value:?}"));
+                return reject(format!(
+                    "invalid Kubernetes identifier for {field}: {value:?}"
+                ));
             }
         }
     }
@@ -229,8 +245,7 @@ pub async fn handle_command(
     //    envelope's `timeout_s` budget with VERIFY_POLL_INTERVAL ticks.
     //    On final failure, perform the declared rollback before reporting (#117).
     if let Some(verify) = &env.verify {
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_secs(verify.timeout_s);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(verify.timeout_s);
 
         loop {
             match executor.run(&verify.check).await {
@@ -350,7 +365,9 @@ fn run_systemctl_sync(cap: &Capability) -> Result<Option<String>, ExecError> {
             let out = systemctl("is-active", unit)
                 .output()
                 .map_err(|e| ExecError(format!("spawning systemctl: {e}")))?;
-            Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+            Ok(Some(
+                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            ))
         }
         // Roll the system back to its previous NixOS generation, then activate
         // it — the universal safety net. Two direct-argv steps, no shell. Not
@@ -358,12 +375,19 @@ fn run_systemctl_sync(cap: &Capability) -> Result<Option<String>, ExecError> {
         // *logic* in `handle_command` is covered via the MockExecutor.
         Capability::NixRollback => {
             const SYSTEM_PROFILE: &str = "/nix/var/nix/profiles/system";
-            run_ok(Command::new("nix-env").arg("--rollback").arg("-p").arg(SYSTEM_PROFILE))?;
-            run_ok(Command::new(concat!(
-                "/nix/var/nix/profiles/system",
-                "/bin/switch-to-configuration"
-            ))
-            .arg("switch"))?;
+            run_ok(
+                Command::new("nix-env")
+                    .arg("--rollback")
+                    .arg("-p")
+                    .arg(SYSTEM_PROFILE),
+            )?;
+            run_ok(
+                Command::new(concat!(
+                    "/nix/var/nix/profiles/system",
+                    "/bin/switch-to-configuration"
+                ))
+                .arg("switch"),
+            )?;
             Ok(None)
         }
         // Kubernetes capabilities require a separate in-cluster executor; they
@@ -372,11 +396,17 @@ fn run_systemctl_sync(cap: &Capability) -> Result<Option<String>, ExecError> {
             "DeletePod ({namespace}/{pod}) reached systemctl executor — \
              K8s capabilities require an in-cluster executor"
         ))),
-        Capability::RestartDeployment { namespace, deployment } => Err(ExecError(format!(
+        Capability::RestartDeployment {
+            namespace,
+            deployment,
+        } => Err(ExecError(format!(
             "RestartDeployment ({namespace}/{deployment}) reached systemctl executor — \
              K8s capabilities require an in-cluster executor"
         ))),
-        Capability::PodState { namespace, pod_prefix } => Err(ExecError(format!(
+        Capability::PodState {
+            namespace,
+            pod_prefix,
+        } => Err(ExecError(format!(
             "PodState ({namespace}/{pod_prefix}) reached systemctl executor — \
              K8s capabilities require an in-cluster executor"
         ))),
@@ -384,7 +414,9 @@ fn run_systemctl_sync(cap: &Capability) -> Result<Option<String>, ExecError> {
 }
 
 fn run_ok(cmd: &mut std::process::Command) -> Result<(), ExecError> {
-    let out = cmd.output().map_err(|e| ExecError(format!("spawning {cmd:?}: {e}")))?;
+    let out = cmd
+        .output()
+        .map_err(|e| ExecError(format!("spawning {cmd:?}: {e}")))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -431,7 +463,10 @@ impl ReplayLedger {
                     format!("unparseable replay ledger {}", path.display()),
                 )
             })?;
-        let ledger = Self { path, seen: Mutex::new(seen) };
+        let ledger = Self {
+            path,
+            seen: Mutex::new(seen),
+        };
         ledger.persist(&ledger.seen.lock().expect("ledger mutex poisoned"))?;
         Ok(ledger)
     }
@@ -555,7 +590,9 @@ pub async fn serve(
         let permit = Arc::clone(&semaphore).acquire_owned().await?;
 
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(stream, &snapshot, executor.as_ref(), agent_id, &ledger).await {
+            if let Err(e) =
+                handle_connection(stream, &snapshot, executor.as_ref(), agent_id, &ledger).await
+            {
                 tracing::warn!(%e, "actuator connection error");
             }
             drop(permit); // release the semaphore slot when done
@@ -625,7 +662,9 @@ fn reload_keyring(path: &Path, ring: &RwLock<Keyring>) {
             }
         }
         Ok(_) => tracing::warn!(path = %path.display(), "keyring file is empty; keeping current"),
-        Err(e) => tracing::warn!(%e, path = %path.display(), "keyring file unparseable; keeping current"),
+        Err(e) => {
+            tracing::warn!(%e, path = %path.display(), "keyring file unparseable; keeping current")
+        }
     }
 }
 
@@ -773,7 +812,13 @@ mod tests {
     }
 
     fn signed_restart_envelope(key: &SigningKey, verify_equals: Option<&str>) -> CommandEnvelope {
-        signed_envelope(key, EnvelopeOpts { verify_equals, ..Default::default() })
+        signed_envelope(
+            key,
+            EnvelopeOpts {
+                verify_equals,
+                ..Default::default()
+            },
+        )
     }
 
     fn signed_envelope(key: &SigningKey, opts: EnvelopeOpts<'_>) -> CommandEnvelope {
@@ -788,17 +833,25 @@ mod tests {
                 .precondition_equals
                 .map(|eq| {
                     vec![Condition {
-                        check: Capability::UnitState { unit: "nginx.service".into() },
+                        check: Capability::UnitState {
+                            unit: "nginx.service".into(),
+                        },
                         equals: eq.into(),
                     }]
                 })
                 .unwrap_or_default(),
             steps: vec![
-                Capability::ResetFailed { unit: "nginx.service".into() },
-                Capability::RestartUnit { unit: "nginx.service".into() },
+                Capability::ResetFailed {
+                    unit: "nginx.service".into(),
+                },
+                Capability::RestartUnit {
+                    unit: "nginx.service".into(),
+                },
             ],
             verify: opts.verify_equals.map(|eq| Verify {
-                check: Capability::UnitState { unit: "nginx.service".into() },
+                check: Capability::UnitState {
+                    unit: "nginx.service".into(),
+                },
                 equals: eq.into(),
                 timeout_s: opts.verify_timeout_s,
             }),
@@ -846,7 +899,9 @@ mod tests {
         assert_eq!(result.status, ActionStatus::Failed);
         // unit_state check must NOT have run after the failed restart.
         let ran = exec.ran.lock().unwrap();
-        assert!(!ran.iter().any(|c| matches!(c, Capability::UnitState { .. })));
+        assert!(!ran
+            .iter()
+            .any(|c| matches!(c, Capability::UnitState { .. })));
     }
 
     #[tokio::test]
@@ -857,7 +912,10 @@ mod tests {
         let exec = MockExecutor::new("active");
         let result = handle_command(&exec, &ring_of(&key), &env).await;
         assert_eq!(result.status, ActionStatus::Rejected);
-        assert!(exec.ran.lock().unwrap().is_empty(), "nothing runs on a bad signature");
+        assert!(
+            exec.ran.lock().unwrap().is_empty(),
+            "nothing runs on a bad signature"
+        );
     }
 
     // #150: during a rotation overlap the actuator's keyring trusts both keys, so
@@ -889,7 +947,10 @@ mod tests {
         let exec = MockExecutor::new("active");
         let result = handle_command(&exec, &ring, &env).await;
         assert_eq!(result.status, ActionStatus::Rejected);
-        assert!(exec.ran.lock().unwrap().is_empty(), "a retired-key command must not run");
+        assert!(
+            exec.ran.lock().unwrap().is_empty(),
+            "a retired-key command must not run"
+        );
     }
 
     #[tokio::test]
@@ -903,7 +964,9 @@ mod tests {
             template_version: 1,
             risk_tier: RiskTier::Safe,
             preconditions: vec![],
-            steps: vec![Capability::RestartUnit { unit: "nginx.service; rm -rf /".into() }],
+            steps: vec![Capability::RestartUnit {
+                unit: "nginx.service; rm -rf /".into(),
+            }],
             verify: None,
             rollback: Rollback::None,
             approval_ref: ApprovalRef::PolicyAuto,
@@ -931,7 +994,10 @@ mod tests {
 
     #[test]
     fn systemctl_separates_unit_with_double_dash() {
-        assert!(is_valid_unit("-.mount"), "leading-dash systemd units like -.mount stay valid");
+        assert!(
+            is_valid_unit("-.mount"),
+            "leading-dash systemd units like -.mount stay valid"
+        );
         for (verb, unit) in [
             ("reset-failed", "nginx.service"),
             ("restart", "-.mount"),
@@ -985,7 +1051,11 @@ mod tests {
         // executor relies on it). The MockExecutor returns Ok(None) for DeletePod,
         // so a well-formed identifier passes validation and is not rejected.
         let result = handle_command(&exec, &ring_of(&key), &env).await;
-        assert_ne!(result.status, ActionStatus::Rejected, "valid K8s identifiers must pass");
+        assert_ne!(
+            result.status,
+            ActionStatus::Rejected,
+            "valid K8s identifiers must pass"
+        );
     }
 
     #[test]
@@ -1005,8 +1075,15 @@ mod tests {
         let env = signed_kube_pod_restart_envelope(&key, "payments; rm -rf /", "api");
         let exec = MockExecutor::new("active");
         let result = handle_command(&exec, &ring_of(&key), &env).await;
-        assert_eq!(result.status, ActionStatus::Rejected, "injection namespace must be rejected");
-        assert!(exec.ran.lock().unwrap().is_empty(), "no step must run on rejection");
+        assert_eq!(
+            result.status,
+            ActionStatus::Rejected,
+            "injection namespace must be rejected"
+        );
+        assert!(
+            exec.ran.lock().unwrap().is_empty(),
+            "no step must run on rejection"
+        );
     }
 
     #[tokio::test]
@@ -1064,7 +1141,10 @@ mod tests {
         // remediation is unnecessary, so nothing should run.
         let env = signed_envelope(
             &key,
-            EnvelopeOpts { precondition_equals: Some("failed"), ..Default::default() },
+            EnvelopeOpts {
+                precondition_equals: Some("failed"),
+                ..Default::default()
+            },
         );
         let exec = MockExecutor::new("active");
         let result = handle_command(&exec, &ring_of(&key), &env).await;
@@ -1088,12 +1168,14 @@ mod tests {
             },
         );
         let exec = MockExecutor::new("failed"); // precondition holds; verify will see this too
-        // Precondition sees "failed" (holds). After restart, verify also reads the
-        // mock's fixed state "failed", so verify fails — but the precondition phase
-        // itself must have let the steps run.
+                                                // Precondition sees "failed" (holds). After restart, verify also reads the
+                                                // mock's fixed state "failed", so verify fails — but the precondition phase
+                                                // itself must have let the steps run.
         let result = handle_command(&exec, &ring_of(&key), &env).await;
         let ran = exec.ran.lock().unwrap();
-        assert!(ran.iter().any(|c| matches!(c, Capability::RestartUnit { .. })));
+        assert!(ran
+            .iter()
+            .any(|c| matches!(c, Capability::RestartUnit { .. })));
         assert_ne!(result.status, ActionStatus::PreconditionFailed);
     }
 
@@ -1297,7 +1379,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        let exec = TransitioningExecutor { check_count: AtomicUsize::new(0) };
+        let exec = TransitioningExecutor {
+            check_count: AtomicUsize::new(0),
+        };
         let result = handle_command(&exec, &ring_of(&key), &env).await;
         assert_eq!(result.status, ActionStatus::Succeeded);
         assert_eq!(result.observed_state.as_deref(), Some("active"));
@@ -1340,7 +1424,8 @@ mod tests {
         let orig_kids = orig_ring.kids();
         let ring = RwLock::new(orig_ring);
 
-        let path = std::env::temp_dir().join(format!("ravn-untrusted-keyring-{}.json", Uuid::now_v7()));
+        let path =
+            std::env::temp_dir().join(format!("ravn-untrusted-keyring-{}.json", Uuid::now_v7()));
         std::fs::write(&path, ring_of(&attacker).to_json()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
 
@@ -1384,7 +1469,9 @@ mod tests {
         let mut line = serde_json::to_vec(env).unwrap();
         line.push(b'\n');
         client.write_all(&line).await.unwrap();
-        handle_connection(server, ring, executor, agent_id, ledger).await.unwrap();
+        handle_connection(server, ring, executor, agent_id, ledger)
+            .await
+            .unwrap();
         let mut out = String::new();
         BufReader::new(client).read_line(&mut out).await.unwrap();
         serde_json::from_str(&out).unwrap()
@@ -1402,7 +1489,9 @@ mod tests {
         assert_eq!(r.status, ActionStatus::Rejected);
         assert!(executor.ran.lock().unwrap().is_empty());
         // It claimed nothing: the addressee may still run it.
-        assert!(ledger.claim(env.command_id, env.expires_at.timestamp()).unwrap());
+        assert!(ledger
+            .claim(env.command_id, env.expires_at.timestamp())
+            .unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1420,10 +1509,18 @@ mod tests {
         let ran = executor.ran.lock().unwrap().len();
 
         let again = submit(&env, &ring_of(&key), &executor, me, &ledger).await;
-        assert_eq!(again.status, ActionStatus::Rejected, "replay on the same process");
+        assert_eq!(
+            again.status,
+            ActionStatus::Rejected,
+            "replay on the same process"
+        );
         let reopened = Arc::new(ReplayLedger::open(&dir).unwrap());
         let after = submit(&env, &ring_of(&key), &executor, me, &reopened).await;
-        assert_eq!(after.status, ActionStatus::Rejected, "replay after a restart");
+        assert_eq!(
+            after.status,
+            ActionStatus::Rejected,
+            "replay after a restart"
+        );
         assert_eq!(executor.ran.lock().unwrap().len(), ran, "nothing ran again");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1439,7 +1536,9 @@ mod tests {
         let r = submit(&env, &ring_of(&key), &executor, env.agent_id.0, &ledger).await;
         assert_eq!(r.status, ActionStatus::Rejected);
         assert!(executor.ran.lock().unwrap().is_empty());
-        assert!(ledger.claim(env.command_id, env.expires_at.timestamp()).unwrap());
+        assert!(ledger
+            .claim(env.command_id, env.expires_at.timestamp())
+            .unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1454,7 +1553,10 @@ mod tests {
         std::fs::write(&path, format!("{old} 1\n{live} {later}\n")).unwrap();
         let ledger = Arc::new(ReplayLedger::open(&dir).unwrap());
 
-        assert!(!ledger.claim(Uuid::now_v7(), 1).unwrap(), "an expired claim is refused");
+        assert!(
+            !ledger.claim(Uuid::now_v7(), 1).unwrap(),
+            "an expired claim is refused"
+        );
         assert!(ledger.claim(fresh, later).unwrap());
         assert!(!ledger.claim(live, later).unwrap(), "a live entry survives");
 
@@ -1470,10 +1572,16 @@ mod tests {
     #[test]
     fn unusable_ledger_is_an_error() {
         let missing = std::env::temp_dir().join(format!("ravn-no-state-{}", Uuid::now_v7()));
-        assert!(ReplayLedger::open(&missing).is_err(), "unwritable state directory");
+        assert!(
+            ReplayLedger::open(&missing).is_err(),
+            "unwritable state directory"
+        );
         let dir = state_dir();
         std::fs::write(dir.join(LEDGER_FILE), "garbage\n").unwrap();
-        assert!(ReplayLedger::open(&dir).is_err(), "unparseable ledger must not be discarded");
+        assert!(
+            ReplayLedger::open(&dir).is_err(),
+            "unparseable ledger must not be discarded"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -51,7 +51,10 @@ pub fn fault_signature(event: &Event) -> String {
     let source = format!("{:?}", event.source());
     let (key, state) = match &event.payload {
         Payload::FailedUnit(p) => (p.unit.clone(), p.result.clone()),
-        Payload::Journald(p) => (p.unit.clone().unwrap_or_else(|| "-".into()), "journal".into()),
+        Payload::Journald(p) => (
+            p.unit.clone().unwrap_or_else(|| "-".into()),
+            "journal".into(),
+        ),
         Payload::ConfigDrift(p) => (p.path.clone(), "drift".into()),
         Payload::Auth(p) => (
             p.user.clone().unwrap_or_else(|| "-".into()),
@@ -70,9 +73,10 @@ pub fn fault_signature(event: &Event) -> String {
         // Self-observability events (#149): keyed by host + template.
         Payload::CircuitBreakerTrip(p) => (p.host.clone(), p.template_id.clone()),
         // Agent silence (#212): keyed by host + direction.
-        Payload::AgentSilence(p) => {
-            (event.host.clone(), if p.recovered { "recovered" } else { "silent" }.into())
-        }
+        Payload::AgentSilence(p) => (
+            event.host.clone(),
+            if p.recovered { "recovered" } else { "silent" }.into(),
+        ),
     };
     format!("{source}:{key}:{state}")
 }
@@ -136,7 +140,10 @@ impl Entry {
         } else {
             s.push_str("outcomes:\n");
             for o in &self.outcomes {
-                let ttr = o.ttr_s.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+                let ttr = o
+                    .ttr_s
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".into());
                 s.push_str(&format!(
                     "  - {{ ts: {}, result: {}, ttr_s: {}, approver: \"{}\" }}\n",
                     o.ts.to_rfc3339(),
@@ -231,7 +238,11 @@ fn render_params(params: &std::collections::BTreeMap<String, String>) -> String 
 
 /// Parse the inline `{ k: v, k: v }` params form back into a map.
 fn parse_params(raw: &str) -> std::collections::BTreeMap<String, String> {
-    let inner = raw.trim().trim_start_matches('{').trim_end_matches('}').trim();
+    let inner = raw
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .trim();
     let mut map = std::collections::BTreeMap::new();
     if inner.is_empty() {
         return map;
@@ -246,7 +257,11 @@ fn parse_params(raw: &str) -> std::collections::BTreeMap<String, String> {
 
 /// Parse one `{ ts: ..., result: ..., ttr_s: ..., approver: "..." }` outcome.
 fn parse_outcome(raw: &str) -> Option<Outcome> {
-    let inner = raw.trim().trim_start_matches('{').trim_end_matches('}').trim();
+    let inner = raw
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .trim();
     let mut ts = None;
     let mut result = None;
     let mut ttr_s = None;
@@ -255,14 +270,23 @@ fn parse_outcome(raw: &str) -> Option<Outcome> {
         let (k, v) = pair.split_once(':')?;
         let (k, v) = (k.trim(), v.trim());
         match k {
-            "ts" => ts = DateTime::parse_from_rfc3339(v).ok().map(|t| t.with_timezone(&Utc)),
+            "ts" => {
+                ts = DateTime::parse_from_rfc3339(v)
+                    .ok()
+                    .map(|t| t.with_timezone(&Utc))
+            }
             "result" => result = Some(v.to_string()),
             "ttr_s" => ttr_s = if v == "null" { None } else { v.parse().ok() },
             "approver" => approver = unquote(v),
             _ => {}
         }
     }
-    Some(Outcome { ts: ts?, result: result?, ttr_s, approver })
+    Some(Outcome {
+        ts: ts?,
+        result: result?,
+        ttr_s,
+        approver,
+    })
 }
 
 /// Split on top-level commas (the RFC3339 timestamp itself contains none, but
@@ -322,7 +346,9 @@ impl KnowledgeBase {
 
     /// Path of the entry file for a fault signature.
     fn entry_path(&self, signature: &str) -> Option<PathBuf> {
-        self.dir.as_ref().map(|d| d.join(format!("{}.md", slug(signature))))
+        self.dir
+            .as_ref()
+            .map(|d| d.join(format!("{}.md", slug(signature))))
     }
 
     /// Read the entry for a signature, if one exists.
@@ -340,7 +366,9 @@ impl KnowledgeBase {
 
     /// Atomically write an entry (temp file + rename).
     fn store(&self, entry: &Entry) -> anyhow::Result<()> {
-        let Some(path) = self.entry_path(&entry.fault_signature) else { return Ok(()) };
+        let Some(path) = self.entry_path(&entry.fault_signature) else {
+            return Ok(());
+        };
         let tmp = path.with_extension("md.tmp");
         std::fs::write(&tmp, entry.to_markdown())?;
         std::fs::rename(&tmp, &path)?;
@@ -420,7 +448,11 @@ impl KnowledgeBase {
         if let Err(e) = self.store(&entry) {
             tracing::warn!(%e, signature, "failed to write KB entry");
         } else {
-            tracing::info!(signature, occurrences = entry.occurrences, "knowledge base updated");
+            tracing::info!(
+                signature,
+                occurrences = entry.occurrences,
+                "knowledge base updated"
+            );
         }
     }
 
@@ -455,14 +487,21 @@ impl KnowledgeBase {
         if let Err(e) = self.store(&entry) {
             tracing::warn!(%e, signature, "failed to write KB gap entry");
         } else {
-            tracing::info!(signature, "knowledge base gap recorded (no matching template)");
+            tracing::info!(
+                signature,
+                "knowledge base gap recorded (no matching template)"
+            );
         }
     }
 }
 
 /// Deterministic, templated retrospective body for a resolved fault. (No LLM.)
 fn retrospective_body(signature: &str, entry: &Entry) -> String {
-    let succeeded = entry.outcomes.iter().filter(|o| o.result == "succeeded").count();
+    let succeeded = entry
+        .outcomes
+        .iter()
+        .filter(|o| o.result == "succeeded")
+        .count();
     format!(
         "# {signature}\n\n\
          **Reflect:** template `{}` has been applied {} time(s) to this fault, \
@@ -552,7 +591,10 @@ mod tests {
     #[test]
     fn fault_signature_is_source_key_state() {
         let event = failed_unit_event("nginx.service");
-        assert_eq!(fault_signature(&event), "FailedUnit:nginx.service:exit-code");
+        assert_eq!(
+            fault_signature(&event),
+            "FailedUnit:nginx.service:exit-code"
+        );
     }
 
     #[test]
@@ -615,7 +657,13 @@ mod tests {
         assert!(kb.recall(&sig).is_none());
 
         kb.record_outcome(&sig, &proposal, ActionStatus::Succeeded, Some(8), "olaf");
-        kb.record_outcome(&sig, &proposal, ActionStatus::Succeeded, Some(12), "policy:auto");
+        kb.record_outcome(
+            &sig,
+            &proposal,
+            ActionStatus::Succeeded,
+            Some(12),
+            "policy:auto",
+        );
 
         let note = kb.recall(&sig).expect("recall after outcomes");
         assert!(note.contains("failed-unit-restart@3"), "note: {note}");

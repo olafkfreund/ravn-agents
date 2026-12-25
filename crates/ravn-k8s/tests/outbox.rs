@@ -42,7 +42,9 @@ impl Stub {
                 if !is_up.load(Ordering::SeqCst) {
                     continue;
                 }
-                let Some(body) = read_body(&mut sock).await else { continue };
+                let Some(body) = read_body(&mut sock).await else {
+                    continue;
+                };
                 if is_overloaded.load(Ordering::SeqCst) {
                     count.fetch_add(1, Ordering::SeqCst);
                     let _ = sock
@@ -61,11 +63,18 @@ impl Stub {
                         "202 Accepted"
                     }
                 };
-                let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                let answer =
+                    format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
                 let _ = sock.write_all(answer.as_bytes()).await;
             }
         });
-        Self { url, up, stored, overloaded, turned_away }
+        Self {
+            url,
+            up,
+            stored,
+            overloaded,
+            turned_away,
+        }
     }
 
     fn stored(&self) -> Vec<String> {
@@ -80,7 +89,9 @@ async fn read_body(sock: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
     loop {
         let n = sock.read(&mut chunk).await.ok().filter(|n| *n > 0)?;
         request.extend_from_slice(&chunk[..n]);
-        let Some(head_end) = request.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+        let Some(head_end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
         let head = String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
         let length: usize = head
             .lines()
@@ -104,7 +115,10 @@ impl Files {
         let id = Uuid::now_v7();
         let token = std::env::temp_dir().join(format!("ravn-k8s-outbox-{id}.token"));
         std::fs::write(&token, "sa-token\n").unwrap();
-        Self { token, outbox: std::env::temp_dir().join(format!("ravn-k8s-outbox-{id}.db")) }
+        Self {
+            token,
+            outbox: std::env::temp_dir().join(format!("ravn-k8s-outbox-{id}.db")),
+        }
     }
 
     fn outbox(&self) -> String {
@@ -113,7 +127,10 @@ impl Files {
 
     /// Event ids in the outbox file. The drain may hold the file: `None` is "not yet".
     fn queued(&self) -> Option<Vec<String>> {
-        let entries = Buffer::open(&self.outbox(), 100).ok()?.drain_batch(0, 100).ok()?;
+        let entries = Buffer::open(&self.outbox(), 100)
+            .ok()?
+            .drain_batch(0, 100)
+            .ok()?;
         Some(entries.into_iter().map(|(id, _, _)| id).collect())
     }
 }
@@ -150,7 +167,10 @@ fn message(agent_id: AgentId) -> Message {
         severity: Severity::Warning,
         title: "BackOff".into(),
         category_hints: vec![],
-        payload: Payload::Journald(JournaldPayload { message: "m".into(), ..Default::default() }),
+        payload: Payload::Journald(JournaldPayload {
+            message: "m".into(),
+            ..Default::default()
+        }),
     })
 }
 
@@ -184,11 +204,17 @@ async fn outage_then_recovery_delivers_everything() {
         publisher.publish(m).await;
     }
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(stub.stored().is_empty(), "nothing is stored while the control plane is down");
+    assert!(
+        stub.stored().is_empty(),
+        "nothing is stored while the control plane is down"
+    );
 
     stub.up.store(true, Ordering::SeqCst);
     // Not in order: an entry tried during the outage waits for the retry tick.
-    eventually("the three events stored", || sorted(stub.stored()) == sorted(ids(&messages))).await;
+    eventually("the three events stored", || {
+        sorted(stub.stored()) == sorted(ids(&messages))
+    })
+    .await;
     eventually("an empty outbox", || files.queued() == Some(vec![])).await;
 }
 
@@ -205,7 +231,9 @@ async fn entries_left_by_a_previous_container_are_sent() {
     }
 
     let stub = Stub::start(true, None).await;
-    let _publisher = Publisher::connect(&config(&stub, &files, files.outbox(), 100)).await.unwrap();
+    let _publisher = Publisher::connect(&config(&stub, &files, files.outbox(), 100))
+        .await
+        .unwrap();
     eventually("both queued events stored", || stub.stored() == ids(&left)).await;
 }
 
@@ -213,22 +241,30 @@ async fn entries_left_by_a_previous_container_are_sent() {
 /// followed, would end in the stub's 202) leave it queued.
 #[tokio::test]
 async fn refused_entry_does_not_block_the_next() {
-    for answer in ["403 Forbidden", "200 OK", "301 Moved Permanently\r\nlocation: /moved"] {
+    for answer in [
+        "403 Forbidden",
+        "200 OK",
+        "301 Moved Permanently\r\nlocation: /moved",
+    ] {
         let files = Files::new();
         let agent_id = AgentId(Uuid::now_v7());
         let (refused, next) = (message(agent_id), message(agent_id));
         let stub = Stub::start(true, Some((refused.event.id, answer))).await;
-        let publisher =
-            Publisher::connect(&config(&stub, &files, files.outbox(), 100)).await.unwrap();
+        let publisher = Publisher::connect(&config(&stub, &files, files.outbox(), 100))
+            .await
+            .unwrap();
 
         publisher.publish(&refused).await;
         publisher.publish(&next).await;
         let (refused, next) = (ids(&[refused]), ids(&[next]));
-        eventually(&format!("the next event stored after {answer:?}"), || stub.stored() == next)
-            .await;
-        eventually(&format!("only the refused event queued after {answer:?}"), || {
-            files.queued().as_ref() == Some(&refused)
+        eventually(&format!("the next event stored after {answer:?}"), || {
+            stub.stored() == next
         })
+        .await;
+        eventually(
+            &format!("only the refused event queued after {answer:?}"),
+            || files.queued().as_ref() == Some(&refused),
+        )
         .await;
     }
 }
@@ -250,11 +286,17 @@ async fn overloaded_control_plane_is_not_hammered() {
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
     let sent = stub.turned_away.load(Ordering::SeqCst);
-    assert!((1..=2).contains(&sent), "{sent} requests in 2 s of 503 answers");
+    assert!(
+        (1..=2).contains(&sent),
+        "{sent} requests in 2 s of 503 answers"
+    );
 
     stub.overloaded.store(false, Ordering::SeqCst);
     // Entries tried during the overload wait for the retry tick.
-    eventually("the five events stored", || sorted(stub.stored()) == sorted(ids(&messages))).await;
+    eventually("the five events stored", || {
+        sorted(stub.stored()) == sorted(ids(&messages))
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -268,11 +310,16 @@ async fn outbox_is_bounded() {
     for m in &messages {
         publisher.publish(m).await;
     }
-    eventually("three entries queued", || files.queued().map(|q| q.len()) == Some(3)).await;
+    eventually("three entries queued", || {
+        files.queued().map(|q| q.len()) == Some(3)
+    })
+    .await;
 
     stub.up.store(true, Ordering::SeqCst);
-    eventually("the three newest stored", || sorted(stub.stored()) == sorted(ids(&messages[2..])))
-        .await;
+    eventually("the three newest stored", || {
+        sorted(stub.stored()) == sorted(ids(&messages[2..]))
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -286,6 +333,9 @@ async fn missing_volume_falls_back_to_memory() {
 
     let m = message(config.agent_id);
     publisher.publish(&m).await;
-    eventually("the event stored", || stub.stored() == ids(std::slice::from_ref(&m))).await;
+    eventually("the event stored", || {
+        stub.stored() == ids(std::slice::from_ref(&m))
+    })
+    .await;
     assert!(!missing.exists(), "the fall-back creates nothing on disk");
 }

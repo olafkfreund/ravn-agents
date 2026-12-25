@@ -29,12 +29,21 @@ pub struct OidcPublic {
 }
 
 /// Resolves an agent token hash to the agent's id and registered host.
-pub type AgentLookup = fn(&PgPool, [u8; 32]) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<(uuid::Uuid, String)>>>;
+pub type AgentLookup =
+    fn(
+        &PgPool,
+        [u8; 32],
+    ) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<(uuid::Uuid, String)>>>;
 
-pub fn lookup_agent(pool: &PgPool, hash: [u8; 32]) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<(uuid::Uuid, String)>>> {
+pub fn lookup_agent(
+    pool: &PgPool,
+    hash: [u8; 32],
+) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<(uuid::Uuid, String)>>> {
     Box::pin(async move {
-        crate::db::agent_for_token_hash(pool, &hash).await?
-            .map(|(id, host)| Ok((id.parse()?, host))).transpose()
+        crate::db::agent_for_token_hash(pool, &hash)
+            .await?
+            .map(|(id, host)| Ok((id.parse()?, host)))
+            .transpose()
     })
 }
 
@@ -74,7 +83,11 @@ where
 /// (wait before this restart, backoff for the next one): doubles up to 30 s,
 /// and a run of 30 s or more starts over at 1 s.
 fn restart_delay(backoff: Duration, ran: Duration) -> (Duration, Duration) {
-    let delay = if ran >= Duration::from_secs(30) { Duration::from_secs(1) } else { backoff };
+    let delay = if ran >= Duration::from_secs(30) {
+        Duration::from_secs(1)
+    } else {
+        backoff
+    };
     (delay, (delay * 2).min(Duration::from_secs(30)))
 }
 
@@ -94,7 +107,8 @@ pub struct AppState {
     pub cors_origins: Vec<axum::http::HeaderValue>,
     pub agent_lookup: AgentLookup,
     pub legacy_agent_auth: bool,
-    pub legacy_warnings: Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, std::time::Instant>>>,
+    pub legacy_warnings:
+        Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, std::time::Instant>>>,
     /// Prometheus metrics (#40).
     pub metrics: Arc<Metrics>,
     /// Internal CA for agent enrollment (#19). `None` disables `/enroll`.
@@ -160,7 +174,9 @@ impl AppState {
     pub fn apply_control(&self, snapshot: ControlSnapshot) {
         self.policy.apply_if_newer(snapshot);
         let now = self.policy.control();
-        self.metrics.kill_switch_active.set(i64::from(!now.auto_remediation));
+        self.metrics
+            .kill_switch_active
+            .set(i64::from(!now.auto_remediation));
         self.metrics.fleet_frozen.set(i64::from(now.freeze));
     }
 }
@@ -175,7 +191,11 @@ pub struct RateLimiter {
 
 impl RateLimiter {
     pub fn new(capacity: f64, refill_rate: f64) -> Self {
-        Self { capacity, refill_rate, buckets: HashMap::new() }
+        Self {
+            capacity,
+            refill_rate,
+            buckets: HashMap::new(),
+        }
     }
 
     pub fn consume(&mut self, key: &str) -> bool {
@@ -220,7 +240,6 @@ impl TokenBucket {
     }
 }
 
-
 #[cfg(test)]
 mod supervise_tests {
     use super::*;
@@ -253,9 +272,16 @@ mod supervise_tests {
                 }
             }
         });
-        let at = |run, raised| runs.load(Ordering::SeqCst) == run && up.load(Ordering::SeqCst) == raised;
-        assert!(until(|| at(1, false)).await, "flag stayed up after a return");
-        assert!(until(|| at(2, false)).await, "not restarted, or flag stayed up after a panic");
+        let at =
+            |run, raised| runs.load(Ordering::SeqCst) == run && up.load(Ordering::SeqCst) == raised;
+        assert!(
+            until(|| at(1, false)).await,
+            "flag stayed up after a return"
+        );
+        assert!(
+            until(|| at(2, false)).await,
+            "not restarted, or flag stayed up after a panic"
+        );
         assert!(until(|| at(3, true)).await, "not restarted after a panic");
     }
 

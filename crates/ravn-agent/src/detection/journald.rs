@@ -172,11 +172,20 @@ mod tests {
     use ravn_core::Source;
 
     fn tap() -> JournaldTap {
-        JournaldTap { agent_id: Uuid::now_v7(), host: "test".into(), min_priority: 4, auth_enable: false, skip_kernel: false }
+        JournaldTap {
+            agent_id: Uuid::now_v7(),
+            host: "test".into(),
+            min_priority: 4,
+            auth_enable: false,
+            skip_kernel: false,
+        }
     }
 
     fn record(pairs: &[(&str, &str)]) -> Map<String, Value> {
-        pairs.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), Value::from(*v)))
+            .collect()
     }
 
     #[test]

@@ -52,7 +52,9 @@ fn parse_args() -> Args {
             "--models" | "--model" => {
                 if let Some(v) = it.next() {
                     models.extend(
-                        v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                        v.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
                     );
                 }
             }
@@ -70,7 +72,13 @@ fn parse_args() -> Args {
             other => eprintln!("ignoring unknown argument: {other}"),
         }
     }
-    Args { endpoint, models, corpus, out, validate_only }
+    Args {
+        endpoint,
+        models,
+        corpus,
+        out,
+        validate_only,
+    }
 }
 
 fn print_usage() {
@@ -92,7 +100,11 @@ async fn main() -> Result<()> {
     let args = parse_args();
     let corpus = fixtures::load_corpus(&args.corpus)
         .with_context(|| format!("loading corpus from {}", args.corpus.display()))?;
-    println!("loaded {} fixtures from {}", corpus.len(), args.corpus.display());
+    println!(
+        "loaded {} fixtures from {}",
+        corpus.len(),
+        args.corpus.display()
+    );
 
     if args.validate_only {
         for f in &corpus {
@@ -105,10 +117,18 @@ async fn main() -> Result<()> {
     let rows = if let Some(endpoint) = args.endpoint {
         // Live mode: benchmark each requested model against the server.
         let endpoint = endpoint.trim_end_matches('/').to_string();
-        let models = if args.models.is_empty() { vec![String::new()] } else { args.models };
+        let models = if args.models.is_empty() {
+            vec![String::new()]
+        } else {
+            args.models
+        };
         let mut rows = Vec::new();
         for model in &models {
-            let label = if model.is_empty() { "<server default>" } else { model };
+            let label = if model.is_empty() {
+                "<server default>"
+            } else {
+                model
+            };
             println!("\nbenchmarking {label} @ {endpoint} (live)");
             let backend = LlamaServerBackend::new(
                 label.to_string(),
@@ -126,7 +146,10 @@ async fn main() -> Result<()> {
         // Default mode: replay the committed recorded runs. This is what makes
         // the harness reproducible in CI and as a published page.
         let root = RecordedBackend::recordings_dir();
-        println!("\nscoring committed recorded runs from {} (recorded)", root.display());
+        println!(
+            "\nscoring committed recorded runs from {} (recorded)",
+            root.display()
+        );
         runner::run_all_recorded(&root, &corpus)
             .await
             .with_context(|| format!("replaying recorded runs from {}", root.display()))?
@@ -143,7 +166,8 @@ async fn main() -> Result<()> {
 
     if let Some(out) = args.out {
         let page = report::render_site_page(&rows, &corpus);
-        std::fs::write(&out, page).with_context(|| format!("writing site page {}", out.display()))?;
+        std::fs::write(&out, page)
+            .with_context(|| format!("writing site page {}", out.display()))?;
         println!("\nwrote site page to {}", out.display());
     }
 

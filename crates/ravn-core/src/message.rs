@@ -41,6 +41,9 @@ pub struct Message {
 impl Message {
     /// Wrap a bare detection event with no explanation yet.
     pub fn new(event: Event) -> Self {
-        Self { event, explanation: None }
+        Self {
+            event,
+            explanation: None,
+        }
     }
 }

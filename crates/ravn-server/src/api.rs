@@ -56,7 +56,10 @@ pub struct Readiness {
     responses((status = 200, description = "Service is live", body = Health))
 )]
 async fn health() -> Json<Health> {
-    Json(Health { status: "ok".to_string(), version: VERSION.to_string() })
+    Json(Health {
+        status: "ok".to_string(),
+        version: VERSION.to_string(),
+    })
 }
 
 /// Readiness probe — the process can serve real traffic.
@@ -84,7 +87,10 @@ async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Readiness>) {
         ("heartbeats", &state.tasks.heartbeats),
         ("control_refresh", &state.tasks.control_refresh),
     ] {
-        checks.insert(name.to_string(), up.load(std::sync::atomic::Ordering::SeqCst));
+        checks.insert(
+            name.to_string(),
+            up.load(std::sync::atomic::Ordering::SeqCst),
+        );
     }
 
     readiness(checks)
@@ -93,7 +99,11 @@ async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Readiness>) {
 /// Ready only when every check passes.
 fn readiness(checks: BTreeMap<String, bool>) -> (StatusCode, Json<Readiness>) {
     let ready = checks.values().all(|ok| *ok);
-    let status = if ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
     (status, Json(Readiness { ready, checks }))
 }
 
@@ -204,7 +214,9 @@ async fn delete_agent(State(state): State<AppState>, Path(id): Path<Uuid>) -> Re
 /// List grouping dimensions (label keys, values, and agent counts).
 #[utoipa::path(get, path = "/api/categories", tag = "agents",
     responses((status = 200, description = "Grouping dimensions", body = [CategoryDimension])))]
-async fn list_categories(State(state): State<AppState>) -> Result<Json<Vec<CategoryDimension>>, ApiError> {
+async fn list_categories(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<CategoryDimension>>, ApiError> {
     Ok(Json(db::list_categories(&state.pool).await?))
 }
 
@@ -223,7 +235,9 @@ async fn topology(
     State(state): State<AppState>,
     Query(params): Query<TopologyParams>,
 ) -> Result<Json<Topology>, ApiError> {
-    Ok(Json(db::topology(&state.pool, params.group_by.as_deref()).await?))
+    Ok(Json(
+        db::topology(&state.pool, params.group_by.as_deref()).await?,
+    ))
 }
 
 /// Live event stream (#29). Upgrades to a WebSocket that emits each newly
@@ -348,7 +362,10 @@ async fn metrics(State(state): State<AppState>) -> Response {
         state.metrics.set_agent_counts(online, stale, offline);
     }
     (
-        [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
         state.metrics.encode(),
     )
         .into_response()
@@ -386,7 +403,9 @@ async fn enroll_agent(
     let next = match headers.get("X-Ravn-Next-Agent-Token") {
         None => None,
         Some(value) => match value.to_str() {
-            Ok(token) if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) => Some(token),
+            Ok(token) if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Some(token)
+            }
             _ => return Ok((StatusCode::BAD_REQUEST, "invalid next agent token").into_response()),
         },
     };
@@ -394,8 +413,12 @@ async fn enroll_agent(
     // The upsert locks even a newly created row until token issuance commits.
     db::touch_agent(&mut *tx, id, &req.host).await?;
     if let Some(expected) = db::agent_token_hash_for(&mut *tx, id).await? {
-        let current = headers.get("X-Ravn-Agent-Token").and_then(|value| value.to_str().ok());
-        let matches = [current, next].into_iter().flatten()
+        let current = headers
+            .get("X-Ravn-Agent-Token")
+            .and_then(|value| value.to_str().ok());
+        let matches = [current, next]
+            .into_iter()
+            .flatten()
             .any(|token| constant_time_eq(&ravn_crypto::agent_token_hash(token), &expected));
         if !matches {
             return Ok((StatusCode::UNAUTHORIZED, "invalid agent token").into_response());
@@ -462,10 +485,15 @@ async fn get_commands(
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Vec<ravn_core::CommandEnvelope>>, StatusCode> {
     principal.require_agent(&state, agent_id)?;
-    state.command_queue.pending_for(agent_id).await.map(Json).map_err(|error| {
-        tracing::error!(%error, "command pull failed");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })
+    state
+        .command_queue
+        .pending_for(agent_id)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::error!(%error, "command pull failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
 
 /// Report the outcome of a command (#114): the agent POSTs an [`ActionResult`]
@@ -480,7 +508,10 @@ async fn post_command_result(
         return StatusCode::FORBIDDEN.into_response();
     }
     let actor = principal.actor();
-    let (record, signature) = match state.remediations.record_result(agent_id, &actor, &result).await
+    let (record, signature) = match state
+        .remediations
+        .record_result(agent_id, &actor, &result)
+        .await
     {
         Ok(ResultOutcome::Recorded(record, signature)) => (record, signature),
         Ok(ResultOutcome::Duplicate) => return StatusCode::OK.into_response(),
@@ -535,7 +566,12 @@ async fn list_remediations(
 ) -> Result<Json<Vec<ravn_core::RemediationRecord>>, ApiError> {
     let limit = params.limit.unwrap_or(100).clamp(1, MAX_LIMIT);
     // An error must not read as an empty list: that means "no more pages".
-    Ok(Json(state.remediations.list(limit, params.before, params.pending).await?))
+    Ok(Json(
+        state
+            .remediations
+            .list(limit, params.before, params.pending)
+            .await?,
+    ))
 }
 
 /// Approve a pending remediation (#115): sign a command for the proposal and
@@ -552,7 +588,12 @@ async fn approve_remediation(
         Err(error) => return ApiError(error).into_response(),
     };
     let Some(template) = state.templates.get(&proposal.template_id) else {
-        return template_refusal(&state, id, "template for this proposal is no longer loaded".into()).await;
+        return template_refusal(
+            &state,
+            id,
+            "template for this proposal is no longer loaded".into(),
+        )
+        .await;
     };
     if template.version != proposal.template_version {
         let refusal = format!(
@@ -561,8 +602,10 @@ async fn approve_remediation(
         );
         return template_refusal(&state, id, refusal).await;
     }
-    let approval =
-        ravn_core::ApprovalRef::Human { user: principal.actor(), approved_at: chrono::Utc::now() };
+    let approval = ravn_core::ApprovalRef::Human {
+        user: principal.actor(),
+        approved_at: chrono::Utc::now(),
+    };
     let envelope = match crate::remediation::build_command(
         &proposal,
         template,
@@ -591,7 +634,11 @@ async fn reject_remediation(
     Path(id): Path<Uuid>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    match state.remediations.reject(id, &principal.actor(), None).await {
+    match state
+        .remediations
+        .reject(id, &principal.actor(), None)
+        .await
+    {
         Ok(Decided::Done) => Json(serde_json::json!({ "rejected": true })).into_response(),
         Ok(refused) => decision_error(refused),
         Err(error) => ApiError(error).into_response(),
@@ -725,7 +772,9 @@ async fn ingest(
             let enrolled = if listed && id_listed {
                 Ok(false)
             } else if listed && !agent_id.is_nil() {
-                crate::db::agent_token_hash_for(&state.pool, agent_id).await.map(|h| h.is_some())
+                crate::db::agent_token_hash_for(&state.pool, agent_id)
+                    .await
+                    .map(|h| h.is_some())
             } else {
                 Ok(true)
             };
@@ -805,8 +854,13 @@ async fn post_agent_heartbeat(
     Path(id): Path<Uuid>,
     Json(heartbeat): Json<ravn_core::Heartbeat>,
 ) -> StatusCode {
-    if let Err(refused) = check_publish(&state, &principal, id, heartbeat.agent_id.0, &heartbeat.host)
-    {
+    if let Err(refused) = check_publish(
+        &state,
+        &principal,
+        id,
+        heartbeat.agent_id.0,
+        &heartbeat.host,
+    ) {
         return refused;
     }
     state.metrics.heartbeats.inc();
@@ -909,10 +963,18 @@ impl Principal {
         match self {
             Self::Insecure => Ok(()),
             Self::Agent { id, .. } if *id == agent_id => Ok(()),
-            Self::Token { role: Role::Admin, .. } if state.legacy_agent_auth => {
-                let mut warnings = state.legacy_warnings.lock().expect("legacy warning lock poisoned");
+            Self::Token {
+                role: Role::Admin, ..
+            } if state.legacy_agent_auth => {
+                let mut warnings = state
+                    .legacy_warnings
+                    .lock()
+                    .expect("legacy warning lock poisoned");
                 let hour = std::time::Duration::from_secs(3600);
-                if warnings.get(&agent_id).is_none_or(|last| last.elapsed() >= hour) {
+                if warnings
+                    .get(&agent_id)
+                    .is_none_or(|last| last.elapsed() >= hour)
+                {
                     warnings.retain(|_, last| last.elapsed() < hour);
                     warnings.insert(agent_id, std::time::Instant::now());
                     tracing::warn!(%agent_id, "legacy admin token used for agent request");
@@ -936,7 +998,9 @@ impl Principal {
 
 /// Resolve a static bearer token to a role (dev/bootstrap path).
 fn role_for(token: &str, admin: Option<&str>, viewer: Option<&str>) -> Option<Role> {
-    let is = |expected: Option<&str>| expected.is_some_and(|e| constant_time_eq(token.as_bytes(), e.as_bytes()));
+    let is = |expected: Option<&str>| {
+        expected.is_some_and(|e| constant_time_eq(token.as_bytes(), e.as_bytes()))
+    };
     if is(admin) {
         Some(Role::Admin)
     } else if is(viewer) {
@@ -956,19 +1020,37 @@ async fn auth_mw(State(state): State<AppState>, mut req: Request, next: Next) ->
     if is_public(req.uri().path()) {
         return next.run(req).await;
     }
-    let agent_id = req.uri().path().strip_prefix("/agents/")
-        .and_then(|path| path.split_once('/')).and_then(|(id, _)| id.parse::<Uuid>().ok());
-    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>()
+    let agent_id = req
+        .uri()
+        .path()
+        .strip_prefix("/agents/")
+        .and_then(|path| path.split_once('/'))
+        .and_then(|(id, _)| id.parse::<Uuid>().ok());
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
         .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |info| info.0.ip());
-    let has_bearer = req.headers().get(AUTHORIZATION)
-        .and_then(|h| h.to_str().ok()).is_some_and(|h| h.starts_with("Bearer "));
+    let has_bearer = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|h| h.starts_with("Bearer "));
     let response = match authenticate(&state, req.headers(), req.uri(), peer).await {
         Ok(principal) => {
             let allowed = match principal.role() {
                 Some(role) => authorized(req.method(), role),
-                None => matches!(req.extensions().get::<axum::extract::MatchedPath>().map(|p| p.as_str()),
-                    Some("/agents/{id}/commands" | "/agents/{id}/commands/{cmd}/result" | "/command-keys"
-                        | "/agents/{id}/events" | "/agents/{id}/heartbeat")),
+                None => matches!(
+                    req.extensions()
+                        .get::<axum::extract::MatchedPath>()
+                        .map(|p| p.as_str()),
+                    Some(
+                        "/agents/{id}/commands"
+                            | "/agents/{id}/commands/{cmd}/result"
+                            | "/command-keys"
+                            | "/agents/{id}/events"
+                            | "/agents/{id}/heartbeat"
+                    )
+                ),
             };
             if allowed {
                 req.extensions_mut().insert(principal);
@@ -980,8 +1062,14 @@ async fn auth_mw(State(state): State<AppState>, mut req: Request, next: Next) ->
         Err(status) => status.into_response(),
     };
     if let Some(agent_id) = agent_id {
-        if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-            && state.auth_throttle.lock().expect("auth throttle lock poisoned").warn_denied(agent_id, has_bearer)
+        if matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) && state
+            .auth_throttle
+            .lock()
+            .expect("auth throttle lock poisoned")
+            .warn_denied(agent_id, has_bearer)
         {
             tracing::warn!(%agent_id, status = %response.status(), "agent request denied");
         }
@@ -1005,11 +1093,20 @@ async fn authenticate(
         .get(AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "));
-    let query_token = || query_param(uri.query(), "access_token").filter(|_| uri.path() == "/ws/events");
-    let token = header_token.or_else(query_token)
+    let query_token =
+        || query_param(uri.query(), "access_token").filter(|_| uri.path() == "/ws/events");
+    let token = header_token
+        .or_else(query_token)
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    if let Some(role) = role_for(token, state.admin_token.as_deref(), state.viewer_token.as_deref()) {
-        let name = match role { Role::Admin => "admin-token", Role::Viewer => "viewer-token" };
+    if let Some(role) = role_for(
+        token,
+        state.admin_token.as_deref(),
+        state.viewer_token.as_deref(),
+    ) {
+        let name = match role {
+            Role::Admin => "admin-token",
+            Role::Viewer => "viewer-token",
+        };
         return Ok(Principal::Token { name, role });
     }
     if let Some(auth) = &state.user_auth {
@@ -1020,15 +1117,26 @@ async fn authenticate(
         }
     }
     // Only the database lookup is throttled; a match gives the token back (#174).
-    if !state.auth_throttle.lock().expect("auth throttle lock poisoned").take(peer) {
+    if !state
+        .auth_throttle
+        .lock()
+        .expect("auth throttle lock poisoned")
+        .take(peer)
+    {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    let (id, host) = (state.agent_lookup)(&state.pool, ravn_crypto::agent_token_hash(token)).await
+    let (id, host) = (state.agent_lookup)(&state.pool, ravn_crypto::agent_token_hash(token))
+        .await
         .map_err(|error| {
             tracing::error!(%error, "agent credential lookup failed");
             StatusCode::INTERNAL_SERVER_ERROR
-        })?.ok_or(StatusCode::UNAUTHORIZED)?;
-    state.auth_throttle.lock().expect("auth throttle lock poisoned").refund(peer);
+        })?
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    state
+        .auth_throttle
+        .lock()
+        .expect("auth throttle lock poisoned")
+        .refund(peer);
     Ok(Principal::Agent { id, host })
 }
 
@@ -1075,11 +1183,20 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(post_agent_heartbeat).layer(middleware::map_response(mark_publish)),
         )
         .route("/agents/{id}/commands", get(get_commands))
-        .route("/agents/{id}/commands/{cmd}/result", axum::routing::post(post_command_result))
+        .route(
+            "/agents/{id}/commands/{cmd}/result",
+            axum::routing::post(post_command_result),
+        )
         .route("/command-keys", get(get_command_keys))
         .route("/api/remediations", get(list_remediations))
-        .route("/api/remediations/{id}/approve", axum::routing::post(approve_remediation))
-        .route("/api/remediations/{id}/reject", axum::routing::post(reject_remediation))
+        .route(
+            "/api/remediations/{id}/approve",
+            axum::routing::post(approve_remediation),
+        )
+        .route(
+            "/api/remediations/{id}/reject",
+            axum::routing::post(reject_remediation),
+        )
         .route("/api/remediations/{id}/transitions", get(list_transitions))
         .route("/api/control", get(get_control).put(put_control))
         .route("/auth/config", get(auth_config))
@@ -1091,7 +1208,11 @@ pub fn router(state: AppState) -> Router {
 
     let app = system_router().merge(stateful);
     // No CORS headers unless origins are listed: the portal is same-origin (#210).
-    let app = if cors_origins.is_empty() { app } else { app.layer(cors_layer(cors_origins)) };
+    let app = if cors_origins.is_empty() {
+        app
+    } else {
+        app.layer(cors_layer(cors_origins))
+    };
     app.layer(TraceLayer::new_for_http().make_span_with(|req: &Request| {
         tracing::debug_span!("request", method = %req.method(), path = req.uri().path())
     }))
@@ -1337,43 +1458,78 @@ mod tests {
             legacy_warnings: Default::default(),
             command_queue: Arc::new(crate::command::CommandQueue::new(pool.clone())),
             pool,
-            nats: async_nats::ConnectOptions::new().retry_on_initial_connect()
-                .connect("127.0.0.1:0").await.unwrap(),
+            nats: async_nats::ConnectOptions::new()
+                .retry_on_initial_connect()
+                .connect("127.0.0.1:0")
+                .await
+                .unwrap(),
             events_tx: tokio::sync::broadcast::channel(1).0,
             admin_token: Some("test-admin".into()),
             viewer_token: Some("test-viewer".into()),
             cors_origins: Vec::new(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
-            ca: None, enroll_token: None, ingest_auth: None, ingest_token_review: None,
+            ca: None,
+            enroll_token: None,
+            ingest_auth: None,
+            ingest_token_review: None,
             ingest_allow: Default::default(),
-            inference: None, user_auth: None, oidc_public: None,
-            command_signer: Arc::new(crate::command::CommandSigner::load_or_generate(None).unwrap()),
+            inference: None,
+            user_auth: None,
+            oidc_public: None,
+            command_signer: Arc::new(
+                crate::command::CommandSigner::load_or_generate(None).unwrap(),
+            ),
             templates: Default::default(),
             knowledge: Arc::new(crate::knowledge::KnowledgeBase::open(None).unwrap()),
-            policy: Arc::new(crate::policy::PolicyEngine::new(Default::default(), false, 0, Default::default())),
+            policy: Arc::new(crate::policy::PolicyEngine::new(
+                Default::default(),
+                false,
+                0,
+                Default::default(),
+            )),
             command_ttl_secs: 60,
-            ingest_rate_limiter: Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(1., 1.))),
-            token_review_limiter: Arc::new(std::sync::Mutex::new(crate::state::TokenBucket::new(1., 1.))),
+            ingest_rate_limiter: Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(
+                1., 1.,
+            ))),
+            token_review_limiter: Arc::new(std::sync::Mutex::new(crate::state::TokenBucket::new(
+                1., 1.,
+            ))),
             settings_lock: Default::default(),
             auth_throttle: Default::default(),
-            prepare_slots: Arc::new(tokio::sync::Semaphore::new(crate::state::PREPARE_CONCURRENCY)),
-            explain_slots: Arc::new(tokio::sync::Semaphore::new(crate::state::EXPLAIN_CONCURRENCY)),
+            prepare_slots: Arc::new(tokio::sync::Semaphore::new(
+                crate::state::PREPARE_CONCURRENCY,
+            )),
+            explain_slots: Arc::new(tokio::sync::Semaphore::new(
+                crate::state::EXPLAIN_CONCURRENCY,
+            )),
             tasks: Default::default(),
         }
     }
 
-    async fn call(app: &Router, uri: &str, token: &str, body: Option<serde_json::Value>) -> StatusCode {
-        let request = Request::builder().uri(uri).header(AUTHORIZATION, format!("Bearer {token}"));
+    async fn call(
+        app: &Router,
+        uri: &str,
+        token: &str,
+        body: Option<serde_json::Value>,
+    ) -> StatusCode {
+        let request = Request::builder()
+            .uri(uri)
+            .header(AUTHORIZATION, format!("Bearer {token}"));
         let request = match body {
-            Some(json) => request.method("POST").header("content-type", "application/json")
+            Some(json) => request
+                .method("POST")
+                .header("content-type", "application/json")
                 .body(Body::from(json.to_string())),
             None => request.body(Body::empty()),
-        }.unwrap();
+        }
+        .unwrap();
         app.clone().oneshot(request).await.unwrap().status()
     }
 
     async fn put(app: &Router, uri: &str, token: &str, body: serde_json::Value) -> StatusCode {
-        let request = Request::builder().method("PUT").uri(uri)
+        let request = Request::builder()
+            .method("PUT")
+            .uri(uri)
             .header(AUTHORIZATION, format!("Bearer {token}"))
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
@@ -1383,15 +1539,31 @@ mod tests {
 
     /// Headers of a GET and of a preflight for `PUT /api/control`, both sent from `origin`.
     async fn cors_probe(app: &Router, origin: &str) -> [axum::http::HeaderMap; 2] {
-        let get = Request::get("/api/me").header("origin", origin)
-            .header(AUTHORIZATION, "Bearer test-admin").body(Body::empty()).unwrap();
-        let preflight = Request::builder().method("OPTIONS").uri("/api/control")
+        let get = Request::get("/api/me")
+            .header("origin", origin)
+            .header(AUTHORIZATION, "Bearer test-admin")
+            .body(Body::empty())
+            .unwrap();
+        let preflight = Request::builder()
+            .method("OPTIONS")
+            .uri("/api/control")
             .header("origin", origin)
             .header("access-control-request-method", "PUT")
-            .header("access-control-request-headers", "authorization,content-type")
-            .body(Body::empty()).unwrap();
-        [app.clone().oneshot(get).await.unwrap().headers().clone(),
-         app.clone().oneshot(preflight).await.unwrap().headers().clone()]
+            .header(
+                "access-control-request-headers",
+                "authorization,content-type",
+            )
+            .body(Body::empty())
+            .unwrap();
+        [
+            app.clone().oneshot(get).await.unwrap().headers().clone(),
+            app.clone()
+                .oneshot(preflight)
+                .await
+                .unwrap()
+                .headers()
+                .clone(),
+        ]
     }
 
     #[tokio::test]
@@ -1399,7 +1571,12 @@ mod tests {
         let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/test").unwrap();
         let app = router(test_state(pool).await);
         for headers in cors_probe(&app, "https://evil.example").await {
-            assert!(!headers.keys().any(|name| name.as_str().starts_with("access-control-")), "{headers:?}");
+            assert!(
+                !headers
+                    .keys()
+                    .any(|name| name.as_str().starts_with("access-control-")),
+                "{headers:?}"
+            );
         }
     }
 
@@ -1410,25 +1587,55 @@ mod tests {
         state.cors_origins = vec![HeaderValue::from_static("https://portal.example")];
         let app = router(state);
         let allowed = |headers: &axum::http::HeaderMap, name: &str| {
-            headers.get(name).map(|value| value.to_str().unwrap().to_string())
+            headers
+                .get(name)
+                .map(|value| value.to_str().unwrap().to_string())
         };
         let [get, preflight] = cors_probe(&app, "https://portal.example").await;
-        assert_eq!(allowed(&get, "access-control-allow-origin").as_deref(), Some("https://portal.example"));
-        assert_eq!(allowed(&preflight, "access-control-allow-origin").as_deref(), Some("https://portal.example"));
-        assert_eq!(allowed(&preflight, "access-control-allow-methods").as_deref(), Some("GET,POST,PUT,DELETE"));
-        assert_eq!(allowed(&preflight, "access-control-allow-headers").as_deref(), Some("authorization,content-type"));
+        assert_eq!(
+            allowed(&get, "access-control-allow-origin").as_deref(),
+            Some("https://portal.example")
+        );
+        assert_eq!(
+            allowed(&preflight, "access-control-allow-origin").as_deref(),
+            Some("https://portal.example")
+        );
+        assert_eq!(
+            allowed(&preflight, "access-control-allow-methods").as_deref(),
+            Some("GET,POST,PUT,DELETE")
+        );
+        assert_eq!(
+            allowed(&preflight, "access-control-allow-headers").as_deref(),
+            Some("authorization,content-type")
+        );
         // Exact match only: a longer host, another port or another scheme is another origin.
         let mut refused = Vec::new();
-        for origin in ["https://evil.example", "https://portal.example.evil.example",
-            "https://portal.example:8443", "http://portal.example"] {
+        for origin in [
+            "https://evil.example",
+            "https://portal.example.evil.example",
+            "https://portal.example:8443",
+            "http://portal.example",
+        ] {
             refused.extend(cors_probe(&app, origin).await);
         }
         for headers in &refused {
-            assert_eq!(allowed(headers, "access-control-allow-origin"), None, "{headers:?}");
+            assert_eq!(
+                allowed(headers, "access-control-allow-origin"),
+                None,
+                "{headers:?}"
+            );
         }
         for headers in [get, preflight].iter().chain(&refused) {
-            assert_eq!(allowed(headers, "access-control-allow-credentials"), None, "{headers:?}");
-            assert_ne!(allowed(headers, "access-control-allow-origin").as_deref(), Some("*"), "{headers:?}");
+            assert_eq!(
+                allowed(headers, "access-control-allow-credentials"),
+                None,
+                "{headers:?}"
+            );
+            assert_ne!(
+                allowed(headers, "access-control-allow-origin").as_deref(),
+                Some("*"),
+                "{headers:?}"
+            );
         }
     }
 
@@ -1437,15 +1644,28 @@ mod tests {
         // No database behind this pool: a request that passes the guard ends in 500.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_millis(100))
-            .connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+            .connect_lazy("postgres://127.0.0.1:1/test")
+            .unwrap();
         let app = router(test_state(pool).await);
         let freeze = serde_json::json!({ "freeze": true });
-        assert_eq!(put(&app, "/api/control", "test-viewer", freeze.clone()).await, StatusCode::FORBIDDEN);
-        assert_eq!(put(&app, "/api/control", "test-admin", freeze).await, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(call(&app, "/api/control", "test-viewer", None).await, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            put(&app, "/api/control", "test-viewer", freeze.clone()).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            put(&app, "/api/control", "test-admin", freeze).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            call(&app, "/api/control", "test-viewer", None).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
         // A misspelt field must not pass for a successful no-op.
         let typo = serde_json::json!({ "frozen": true });
-        assert_eq!(put(&app, "/api/control", "test-admin", typo).await, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            put(&app, "/api/control", "test-admin", typo).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
     }
 
     #[tokio::test]
@@ -1454,10 +1674,12 @@ mod tests {
         static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
         let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/test").unwrap();
         let mut state = test_state(pool).await;
-        state.agent_lookup = |_, _| Box::pin(async {
-            LOOKUPS.fetch_add(1, Ordering::SeqCst);
-            Ok(None)
-        });
+        state.agent_lookup = |_, _| {
+            Box::pin(async {
+                LOOKUPS.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            })
+        };
         let app = router(state.clone());
         let mut last = StatusCode::OK;
         for _ in 0..30 {
@@ -1465,15 +1687,22 @@ mod tests {
         }
         assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
         assert!(LOOKUPS.load(Ordering::SeqCst) <= 21);
-        assert_eq!(call(&app, "/api/me", "test-admin", None).await, StatusCode::OK);
+        assert_eq!(
+            call(&app, "/api/me", "test-admin", None).await,
+            StatusCode::OK
+        );
         // Another source address has its own budget, and its denial is logged once.
         let id = Uuid::now_v7();
         let peer: SocketAddr = "192.0.2.1:4000".parse().unwrap();
         let request = Request::get(format!("/agents/{id}/commands"))
             .header(AUTHORIZATION, "Bearer bad")
             .extension(ConnectInfo(peer))
-            .body(Body::empty()).unwrap();
-        assert_eq!(app.clone().oneshot(request).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
         assert!(!state.auth_throttle.lock().unwrap().warn_denied(id, true));
     }
 
@@ -1485,7 +1714,10 @@ mod tests {
         let app = router(state);
         // Past the burst of 20; an agent gets 403 on /api/me, never 429.
         for _ in 0..30 {
-            assert_eq!(call(&app, "/api/me", "agent", None).await, StatusCode::FORBIDDEN);
+            assert_eq!(
+                call(&app, "/api/me", "agent", None).await,
+                StatusCode::FORBIDDEN
+            );
         }
     }
 
@@ -1495,10 +1727,21 @@ mod tests {
         let app = router(test_state(pool).await);
         let status = |uri: &'static str| {
             let app = app.clone();
-            async move { app.oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap().status() }
+            async move {
+                app.oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
         };
-        assert_eq!(status("/api/me?access_token=test-admin").await, StatusCode::UNAUTHORIZED);
-        assert_ne!(status("/ws/events?access_token=test-admin").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            status("/api/me?access_token=test-admin").await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_ne!(
+            status("/ws/events?access_token=test-admin").await,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
@@ -1515,30 +1758,52 @@ mod tests {
         let app = router(state.clone());
 
         let (waiting, queued) = (rem::fault(), rem::fault());
-        state.remediations.insert(waiting.clone(), String::new()).await.unwrap();
+        state
+            .remediations
+            .insert(waiting.clone(), String::new())
+            .await
+            .unwrap();
         let env = rem::envelope(&queued, &rem::signer(), ravn_core::ApprovalRef::PolicyAuto);
-        state.remediations.insert_auto_approved(queued.clone(), &env, String::new()).await.unwrap();
+        state
+            .remediations
+            .insert_auto_approved(queued.clone(), &env, String::new())
+            .await
+            .unwrap();
         crate::db::seed_control_state(&pool, false).await.unwrap();
         let pull = format!("/agents/{}/commands", queued.agent_id.0);
         let pulled = || async {
-            let request = Request::builder().uri(&pull)
-                .header(AUTHORIZATION, "Bearer test-admin").body(Body::empty()).unwrap();
+            let request = Request::builder()
+                .uri(&pull)
+                .header(AUTHORIZATION, "Bearer test-admin")
+                .body(Body::empty())
+                .unwrap();
             let body = app.clone().oneshot(request).await.unwrap().into_body();
             let body = body.collect().await.unwrap().to_bytes();
-            serde_json::from_slice::<Vec<serde_json::Value>>(&body).unwrap().len()
+            serde_json::from_slice::<Vec<serde_json::Value>>(&body)
+                .unwrap()
+                .len()
         };
 
         // Flip both controls: visible here, stored, and audited.
         let on = serde_json::json!({ "auto_remediation": true, "freeze": true });
-        assert_eq!(put(&app, "/api/control", "test-admin", on).await, StatusCode::OK);
-        assert_eq!(call(&app, "/api/control", "test-viewer", None).await, StatusCode::OK);
+        assert_eq!(
+            put(&app, "/api/control", "test-admin", on).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "/api/control", "test-viewer", None).await,
+            StatusCode::OK
+        );
         assert!(state.policy.control().freeze);
         assert_eq!(state.metrics.fleet_frozen.get(), 1);
         assert_eq!(state.metrics.kill_switch_active.get(), 0);
 
         // Repeating the current values writes nothing (version and audit below).
         for same in [serde_json::json!({}), serde_json::json!({ "freeze": true })] {
-            assert_eq!(put(&app, "/api/control", "test-admin", same).await, StatusCode::OK);
+            assert_eq!(
+                put(&app, "/api/control", "test-admin", same).await,
+                StatusCode::OK
+            );
         }
 
         // A restarted server or another replica: the database wins over the env.
@@ -1547,42 +1812,84 @@ mod tests {
         let stored = crate::db::load_control_state(&pool).await.unwrap();
         replica.apply_control(stored.snapshot());
         assert_eq!(replica.policy.control(), state.policy.control());
-        assert_eq!((stored.version, stored.updated_by.as_str()), (2, "token:admin-token"));
+        assert_eq!(
+            (stored.version, stored.updated_by.as_str()),
+            (2, "token:admin-token")
+        );
 
         let (actor, old, new): (String, serde_json::Value, serde_json::Value) =
             sqlx::query_as("SELECT actor, old, new FROM control_state_audit")
-                .fetch_one(&pool).await.unwrap();
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(actor, "token:admin-token");
-        assert_eq!((&old["auto_remediation"], &old["freeze"]), (&false.into(), &false.into()));
-        assert_eq!((&new["auto_remediation"], &new["freeze"]), (&true.into(), &true.into()));
+        assert_eq!(
+            (&old["auto_remediation"], &old["freeze"]),
+            (&false.into(), &false.into())
+        );
+        assert_eq!(
+            (&new["auto_remediation"], &new["freeze"]),
+            (&true.into(), &true.into())
+        );
 
         // Frozen: no approval, no delivery. Unfrozen: the held command arrives.
         let approve = format!("/api/remediations/{}/approve", waiting.id);
-        assert_eq!(call(&app, &approve, "test-admin", Some(serde_json::json!({}))).await, StatusCode::LOCKED);
+        assert_eq!(
+            call(&app, &approve, "test-admin", Some(serde_json::json!({}))).await,
+            StatusCode::LOCKED
+        );
         assert_eq!(pulled().await, 0);
         let thaw = serde_json::json!({ "freeze": false });
-        assert_eq!(put(&app, "/api/control", "test-admin", thaw).await, StatusCode::OK);
-        assert!(state.policy.control().auto_remediation, "an absent field keeps its value");
+        assert_eq!(
+            put(&app, "/api/control", "test-admin", thaw).await,
+            StatusCode::OK
+        );
+        assert!(
+            state.policy.control().auto_remediation,
+            "an absent field keeps its value"
+        );
         assert_eq!(pulled().await, 1);
 
         // Transitions are for viewers, not agents; a rejected proposal stays so.
         let history = format!("/api/remediations/{}/transitions", waiting.id);
-        assert_eq!(call(&app, &history, "test-viewer", None).await, StatusCode::OK);
+        assert_eq!(
+            call(&app, &history, "test-viewer", None).await,
+            StatusCode::OK
+        );
         state.agent_lookup = |_, _| Box::pin(async { Ok(Some((Uuid::nil(), "h".into()))) });
-        assert_eq!(call(&router(state.clone()), &history, "an-agent", None).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            call(&router(state.clone()), &history, "an-agent", None).await,
+            StatusCode::FORBIDDEN
+        );
         let gone = rem::fault();
-        let gone = ravn_core::RemediationProposal { params: [("unit".into(), "gone.service".into())].into(), ..gone };
-        state.remediations.insert(gone.clone(), String::new()).await.unwrap();
-        for (verb, want) in [("reject", StatusCode::OK), ("approve", StatusCode::CONFLICT)] {
+        let gone = ravn_core::RemediationProposal {
+            params: [("unit".into(), "gone.service".into())].into(),
+            ..gone
+        };
+        state
+            .remediations
+            .insert(gone.clone(), String::new())
+            .await
+            .unwrap();
+        for (verb, want) in [
+            ("reject", StatusCode::OK),
+            ("approve", StatusCode::CONFLICT),
+        ] {
             let uri = format!("/api/remediations/{}/{verb}", gone.id);
-            assert_eq!(call(&app, &uri, "test-admin", Some(serde_json::json!({}))).await, want);
+            assert_eq!(
+                call(&app, &uri, "test-admin", Some(serde_json::json!({}))).await,
+                want
+            );
         }
 
         // An approval that already read `freeze = false` holds a freeze back
         // until it commits. Stall one on its record row.
         let mut stall = pool.begin().await.unwrap();
         sqlx::query("SELECT 1 FROM remediation_records WHERE proposal_id = $1 FOR UPDATE")
-            .bind(waiting.id).execute(&mut *stall).await.unwrap();
+            .bind(waiting.id)
+            .execute(&mut *stall)
+            .await
+            .unwrap();
         let blocked = |n: i64| {
             let pool = pool.clone();
             async move {
@@ -1591,7 +1898,9 @@ mod tests {
                         "SELECT count(*) FROM pg_stat_activity
                          WHERE datname = current_database() AND wait_event_type = 'Lock'",
                     )
-                    .fetch_one(&pool).await.unwrap();
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
                     if waiting >= n {
                         return;
                     }
@@ -1608,7 +1917,10 @@ mod tests {
         let freezing = tokio::spawn({
             let pool = pool.clone();
             async move {
-                let patch = crate::db::ControlPatch { freeze: Some(true), ..Default::default() };
+                let patch = crate::db::ControlPatch {
+                    freeze: Some(true),
+                    ..Default::default()
+                };
                 crate::db::update_control_state(&pool, "test", patch).await
             }
         });
@@ -1637,11 +1949,20 @@ mod tests {
 
         // A and B heartbeat; K (like ravn-k8s) only ever published events.
         let (a, b, k) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
-        db::record_heartbeat(&pool, &ing::heartbeat(a, "web-01")).await.unwrap();
-        db::record_heartbeat(&pool, &ing::heartbeat(b, "web-02")).await.unwrap();
+        db::record_heartbeat(&pool, &ing::heartbeat(a, "web-01"))
+            .await
+            .unwrap();
+        db::record_heartbeat(&pool, &ing::heartbeat(b, "web-02"))
+            .await
+            .unwrap();
         db::touch_agent(&pool, k, "cluster-1").await.unwrap();
-        sqlx::query("UPDATE agents SET last_seen = now() - interval '10 minutes' WHERE agent_id = ANY($1)")
-            .bind(vec![a, k]).execute(&pool).await.unwrap();
+        sqlx::query(
+            "UPDATE agents SET last_seen = now() - interval '10 minutes' WHERE agent_id = ANY($1)",
+        )
+        .bind(vec![a, k])
+        .execute(&pool)
+        .await
+        .unwrap();
         // (agent, host, source, severity, title, payload kind, payload recovered), oldest first.
         type Row = (Uuid, String, String, String, String, String, String);
         let rows = || async {
@@ -1651,16 +1972,25 @@ mod tests {
             ).fetch_all(&pool).await.unwrap()
         };
         let row = |severity: &str, title: &str, recovered: &str| -> Row {
-            (a, "web-01".into(), "ravn_internal".into(), severity.into(), title.into(),
-             "agent_silence".into(), recovered.into())
+            (
+                a,
+                "web-01".into(),
+                "ravn_internal".into(),
+                severity.into(),
+                title.into(),
+                "agent_silence".into(),
+                recovered.into(),
+            )
         };
 
         // 1. A replica that may not raise yet stores nothing.
         assert_eq!(sweep_silence(&state, window, false).await.unwrap(), 0);
         // 2. Two sweeps started together, then a third: one event in total.
         // (`overlapping_sweeps_raise_one_event` forces the two to overlap.)
-        let (first, second) =
-            tokio::join!(sweep_silence(&state, window, true), sweep_silence(&state, window, true));
+        let (first, second) = tokio::join!(
+            sweep_silence(&state, window, true),
+            sweep_silence(&state, window, true)
+        );
         assert_eq!(first.unwrap() + second.unwrap(), 1);
         assert_eq!(sweep_silence(&state, window, true).await.unwrap(), 0);
         // 3. It is A's: not B (reporting), not K (never sent a heartbeat).
@@ -1669,32 +1999,63 @@ mod tests {
         // 4. The event is not a sign of life from the agent.
         let aged: bool = sqlx::query_scalar(
             "SELECT last_seen < now() - interval '9 minutes' FROM agents WHERE agent_id = $1",
-        ).bind(a).fetch_one(&pool).await.unwrap();
+        )
+        .bind(a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert!(aged);
         // 5. A heartbeat brings one recovery event, whatever `raise` says, and no more.
-        db::record_heartbeat(&pool, &ing::heartbeat(a, "web-01")).await.unwrap();
+        db::record_heartbeat(&pool, &ing::heartbeat(a, "web-01"))
+            .await
+            .unwrap();
         assert_eq!(sweep_silence(&state, window, false).await.unwrap(), 1);
         assert_eq!(sweep_silence(&state, window, true).await.unwrap(), 0);
         let back = row("notice", "agent is back: web-01", "true");
         assert_eq!(rows().await, [silent, back]);
         // 6. Both went to the live stream.
-        let titles = [live.try_recv().unwrap().title, live.try_recv().unwrap().title];
-        assert_eq!(titles, ["agent went silent: web-01", "agent is back: web-01"]);
+        let titles = [
+            live.try_recv().unwrap().title,
+            live.try_recv().unwrap().title,
+        ];
+        assert_eq!(
+            titles,
+            ["agent went silent: web-01", "agent is back: web-01"]
+        );
         assert!(live.try_recv().is_err());
         // 7. Both are in the API the portal and the MCP tools read.
-        let request = Request::builder().uri("/api/events?limit=50")
-            .header(AUTHORIZATION, "Bearer test-viewer").body(Body::empty()).unwrap();
+        let request = Request::builder()
+            .uri("/api/events?limit=50")
+            .header(AUTHORIZATION, "Bearer test-viewer")
+            .body(Body::empty())
+            .unwrap();
         let response = router(state.clone()).oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
-        let mut listed: Vec<String> = serde_json::from_slice::<Vec<serde_json::Value>>(&body).unwrap()
-            .iter().map(|e| format!("{} {}", e["source"].as_str().unwrap(), e["title"].as_str().unwrap()))
+        let mut listed: Vec<String> = serde_json::from_slice::<Vec<serde_json::Value>>(&body)
+            .unwrap()
+            .iter()
+            .map(|e| {
+                format!(
+                    "{} {}",
+                    e["source"].as_str().unwrap(),
+                    e["title"].as_str().unwrap()
+                )
+            })
             .collect();
         listed.sort();
-        assert_eq!(listed, ["ravn_internal agent is back: web-01", "ravn_internal agent went silent: web-01"]);
+        assert_eq!(
+            listed,
+            [
+                "ravn_internal agent is back: web-01",
+                "ravn_internal agent went silent: web-01"
+            ]
+        );
         // 8. Nothing was proposed for either event.
         let proposed: i64 = sqlx::query_scalar("SELECT count(*) FROM remediation_records")
-            .fetch_one(&pool).await.unwrap();
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(proposed, 0);
 
         rem::drop_scratch_db(admin, pool, name).await;
@@ -1712,14 +2073,21 @@ mod tests {
         let state = test_state(pool.clone()).await;
         let window = std::time::Duration::from_secs(300);
         let a = Uuid::now_v7();
-        db::record_heartbeat(&pool, &ing::heartbeat(a, "web-01")).await.unwrap();
+        db::record_heartbeat(&pool, &ing::heartbeat(a, "web-01"))
+            .await
+            .unwrap();
         sqlx::query("UPDATE agents SET last_seen = now() - interval '10 minutes'")
-            .execute(&pool).await.unwrap();
+            .execute(&pool)
+            .await
+            .unwrap();
 
         // Hold A's row until both sweeps wait for it, then let them go.
         let mut hold = pool.begin().await.unwrap();
         sqlx::query("SELECT 1 FROM agents WHERE agent_id = $1 FOR UPDATE")
-            .bind(a).execute(&mut *hold).await.unwrap();
+            .bind(a)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
         let sweep = || {
             let state = state.clone();
             tokio::spawn(async move { sweep_silence(&state, window, true).await.unwrap() })
@@ -1729,16 +2097,25 @@ mod tests {
             while sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM pg_stat_activity \
                  WHERE datname = current_database() AND wait_event_type = 'Lock'",
-            ).fetch_one(&pool).await.unwrap() < 2 {
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+                < 2
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         };
         tokio::time::timeout(std::time::Duration::from_secs(10), both_wait)
-            .await.expect("both sweeps wait for the held row");
+            .await
+            .expect("both sweeps wait for the held row");
         hold.rollback().await.unwrap();
 
         assert_eq!(first.await.unwrap() + second.await.unwrap(), 1);
-        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM events").fetch_one(&pool).await.unwrap();
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(stored, 1);
 
         rem::drop_scratch_db(admin, pool, name).await;
@@ -1748,7 +2125,8 @@ mod tests {
     fn dead_pool() -> sqlx::PgPool {
         sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_millis(100))
-            .connect_lazy("postgres://127.0.0.1:1/test").unwrap()
+            .connect_lazy("postgres://127.0.0.1:1/test")
+            .unwrap()
     }
 
     /// A signed ServiceAccount token for `sub`.
@@ -1767,10 +2145,12 @@ mod tests {
     async fn ingest_rate_limit_is_per_sender_and_after_auth() {
         let mut state = test_state(dead_pool()).await;
         state.ingest_auth = Some(std::sync::Arc::new(crate::auth::tests::auth()));
-        state.ingest_rate_limiter =
-            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(1., 0.)));
-        state.token_review_limiter =
-            std::sync::Arc::new(std::sync::Mutex::new(crate::state::TokenBucket::new(1., 0.)));
+        state.ingest_rate_limiter = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::state::RateLimiter::new(1., 0.),
+        ));
+        state.token_review_limiter = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::state::TokenBucket::new(1., 0.),
+        ));
         let allow = ["a", "b", "c"].map(|sub| (sub.to_string(), ["*".to_string()].into()));
         state.ingest_allow = std::sync::Arc::new(allow.into());
         let limited = StatusCode::TOO_MANY_REQUESTS;
@@ -1780,28 +2160,49 @@ mod tests {
         let app = router(state.clone());
         assert_ne!(call(&app, "/ingest", &a, body.clone()).await, limited);
         assert_eq!(call(&app, "/ingest", &a, body.clone()).await, limited);
-        assert_ne!(call(&app, "/ingest", &b, body.clone()).await, limited, "sub B has its own bucket");
+        assert_ne!(
+            call(&app, "/ingest", &b, body.clone()).await,
+            limited,
+            "sub B has its own bucket"
+        );
         let unlisted = sa_token("d");
         for _ in 0..2 {
             let got = call(&app, "/ingest", &unlisted, body.clone()).await;
             assert_eq!(got, StatusCode::FORBIDDEN, "an unlisted sub gets no bucket");
         }
 
-        state.ingest_token_review = Some(std::sync::Arc::new(crate::auth::TokenReviewValidator::new(
-            "http://127.0.0.1:1", "reviewer".into(), None, "ravn".into(),
-        ).unwrap()));
+        state.ingest_token_review = Some(std::sync::Arc::new(
+            crate::auth::TokenReviewValidator::new(
+                "http://127.0.0.1:1",
+                "reviewer".into(),
+                None,
+                "ravn".into(),
+            )
+            .unwrap(),
+        ));
         let app = router(state);
-        assert_eq!(call(&app, "/ingest", "garbage", body.clone()).await, StatusCode::UNAUTHORIZED);
-        assert_eq!(call(&app, "/ingest", "garbage", body.clone()).await, limited);
-        assert_ne!(call(&app, "/ingest", &c, body).await, limited, "JWKS tokens bypass TokenReview");
+        assert_eq!(
+            call(&app, "/ingest", "garbage", body.clone()).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(&app, "/ingest", "garbage", body.clone()).await,
+            limited
+        );
+        assert_ne!(
+            call(&app, "/ingest", &c, body).await,
+            limited,
+            "JWKS tokens bypass TokenReview"
+        );
     }
 
     /// Ingest auth on, `sa-prod` bound to host `prod`, `sa-any` to any host.
     async fn ingest_state(pool: sqlx::PgPool) -> AppState {
         let mut state = test_state(pool).await;
         state.ingest_auth = Some(std::sync::Arc::new(crate::auth::tests::auth()));
-        state.ingest_rate_limiter =
-            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(100., 0.)));
+        state.ingest_rate_limiter = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::state::RateLimiter::new(100., 0.),
+        ));
         let allow = [("sa-prod", "prod"), ("sa-any", "*")]
             .map(|(sub, host)| (sub.to_string(), [host.to_string()].into()));
         state.ingest_allow = std::sync::Arc::new(allow.into());
@@ -1832,15 +2233,23 @@ mod tests {
         let app = router(ingest_state(pool.clone()).await);
         let enrolled = Uuid::now_v7();
         db::touch_agent(&pool, enrolled, "prod").await.unwrap();
-        db::set_agent_token_hash(&pool, enrolled, &ravn_crypto::agent_token_hash(&enrolled.to_string()))
-            .await.unwrap();
+        db::set_agent_token_hash(
+            &pool,
+            enrolled,
+            &ravn_crypto::agent_token_hash(&enrolled.to_string()),
+        )
+        .await
+        .unwrap();
         let token = sa_token("sa-prod");
         let post = |id| call(&app, "/ingest", &token, ingest_body(id, "prod"));
         assert_eq!(post(enrolled).await, StatusCode::FORBIDDEN);
         let fresh = Uuid::now_v7();
         assert_eq!(post(fresh).await, StatusCode::ACCEPTED);
         sqlx::query("DELETE FROM agents WHERE agent_id = ANY($1)")
-            .bind(vec![enrolled, fresh]).execute(&pool).await.unwrap();
+            .bind(vec![enrolled, fresh])
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 
     /// #178/#179: the executor enrolls under the cluster id the controller
@@ -1853,11 +2262,15 @@ mod tests {
         for id in [cluster, other] {
             db::touch_agent(&pool, id, "prod").await.unwrap();
             db::set_agent_token_hash(&pool, id, &ravn_crypto::agent_token_hash(&id.to_string()))
-                .await.unwrap();
+                .await
+                .unwrap();
         }
         let mut state = ingest_state(pool.clone()).await;
-        let allow = [("sa-prod", vec!["prod".to_string(), format!("id:{cluster}")]), ("sa-any", vec!["*".into()])]
-            .map(|(sub, items)| (sub.to_string(), items.into_iter().collect()));
+        let allow = [
+            ("sa-prod", vec!["prod".to_string(), format!("id:{cluster}")]),
+            ("sa-any", vec!["*".into()]),
+        ]
+        .map(|(sub, items)| (sub.to_string(), items.into_iter().collect()));
         state.ingest_allow = std::sync::Arc::new(allow.into());
         let app = router(state);
         for (sub, id, host, want) in [
@@ -1870,13 +2283,18 @@ mod tests {
             assert_eq!(got, want, "{sub} {id} {host}");
         }
         sqlx::query("DELETE FROM agents WHERE agent_id = ANY($1)")
-            .bind(vec![cluster, other]).execute(&pool).await.unwrap();
+            .bind(vec![cluster, other])
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 
     fn publish_body(route: &str, agent_id: Uuid, host: &str) -> Option<serde_json::Value> {
         match route {
             "events" => ingest_body(agent_id, host),
-            _ => Some(serde_json::to_value(crate::ingest::tests::heartbeat(agent_id, host)).unwrap()),
+            _ => {
+                Some(serde_json::to_value(crate::ingest::tests::heartbeat(agent_id, host)).unwrap())
+            }
         }
     }
 
@@ -1888,7 +2306,9 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            sock.write_all(b"INFO {\"max_payload\":1048576}\r\n").await.unwrap();
+            sock.write_all(b"INFO {\"max_payload\":1048576}\r\n")
+                .await
+                .unwrap();
             let (read, mut write) = sock.into_split();
             let mut lines = tokio::io::BufReader::new(read).lines();
             while let Some(line) = lines.next_line().await.unwrap() {
@@ -1932,7 +2352,9 @@ mod tests {
         let stored = || async {
             sqlx::query_scalar::<_, Uuid>("SELECT agent_id FROM agents WHERE agent_id = ANY($1)")
                 .bind(vec![bad_msg, good_msg, bad_hb, good_hb])
-                .fetch_all(&pool).await.unwrap()
+                .fetch_all(&pool)
+                .await
+                .unwrap()
         };
         // Frames are handled in order: once the good ones are in, the bad ones are done.
         for _ in 0..100 {
@@ -1945,7 +2367,10 @@ mod tests {
         let got = stored().await;
         loops.iter().for_each(|task| task.abort());
         sqlx::query("DELETE FROM agents WHERE agent_id = ANY($1)")
-            .bind(vec![bad_msg, good_msg, bad_hb, good_hb]).execute(&pool).await.unwrap();
+            .bind(vec![bad_msg, good_msg, bad_hb, good_hb])
+            .execute(&pool)
+            .await
+            .unwrap();
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(got.contains(&good_msg) && got.contains(&good_hb));
     }
@@ -1954,7 +2379,8 @@ mod tests {
     async fn publish_rejections_are_marked_as_ravns() {
         let app = router(test_state(dead_pool()).await);
         for route in ["events", "heartbeat"] {
-            let request = Request::builder().method("POST")
+            let request = Request::builder()
+                .method("POST")
                 .uri(format!("/agents/{}/{route}", Uuid::now_v7()))
                 .header(AUTHORIZATION, "Bearer test-admin")
                 .header("content-type", "application/json")
@@ -1963,7 +2389,8 @@ mod tests {
             let response = app.clone().oneshot(request).await.unwrap();
             assert!(response.headers().contains_key("x-ravn-publish"), "{route}");
         }
-        let request = Request::builder().method("POST")
+        let request = Request::builder()
+            .method("POST")
             .uri("/ingest")
             .header("content-type", "application/json")
             .body(Body::from("{}"))
@@ -1976,11 +2403,15 @@ mod tests {
     async fn agent_publish_is_bound_to_the_token_and_host() {
         // No database: a publish that passes the checks ends in 503.
         let mut state = test_state(dead_pool()).await;
-        state.ingest_rate_limiter =
-            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(100., 0.)));
-        state.agent_lookup = |_, hash| Box::pin(async move {
-            Ok((hash == ravn_crypto::agent_token_hash("test-agent")).then(|| (Uuid::nil(), "h".into())))
-        });
+        state.ingest_rate_limiter = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::state::RateLimiter::new(100., 0.),
+        ));
+        state.agent_lookup = |_, hash| {
+            Box::pin(async move {
+                Ok((hash == ravn_crypto::agent_token_hash("test-agent"))
+                    .then(|| (Uuid::nil(), "h".into())))
+            })
+        };
         let (own, other) = (Uuid::nil(), Uuid::now_v7());
         let (forbidden, stored) = (StatusCode::FORBIDDEN, StatusCode::SERVICE_UNAVAILABLE);
         for legacy in [false, true] {
@@ -1998,29 +2429,43 @@ mod tests {
                 ] {
                     let uri = format!("/agents/{path}/{route}");
                     let got = call(&app, &uri, token, publish_body(route, body_id, host)).await;
-                    assert_eq!(got, want, "{route} {token} {path} {body_id} {host} legacy={legacy}");
+                    assert_eq!(
+                        got, want,
+                        "{route} {token} {path} {body_id} {host} legacy={legacy}"
+                    );
                 }
             }
         }
 
         // One bucket per agent, shared by both routes.
-        state.ingest_rate_limiter =
-            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(1., 0.)));
+        state.ingest_rate_limiter = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::state::RateLimiter::new(1., 0.),
+        ));
         let app = router(state.clone());
-        for (route, want) in [("events", stored), ("heartbeat", StatusCode::TOO_MANY_REQUESTS)] {
+        for (route, want) in [
+            ("events", stored),
+            ("heartbeat", StatusCode::TOO_MANY_REQUESTS),
+        ] {
             let uri = format!("/agents/{own}/{route}");
-            assert_eq!(call(&app, &uri, "test-agent", publish_body(route, own, "h")).await, want);
+            assert_eq!(
+                call(&app, &uri, "test-agent", publish_body(route, own, "h")).await,
+                want
+            );
         }
 
         // Development mode (no auth configured) is accepted.
         state.admin_token = None;
         state.viewer_token = None;
-        state.ingest_rate_limiter =
-            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(100., 0.)));
+        state.ingest_rate_limiter = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::state::RateLimiter::new(100., 0.),
+        ));
         let app = router(state);
         for route in ["events", "heartbeat"] {
             let uri = format!("/agents/{other}/{route}");
-            assert_eq!(call(&app, &uri, "", publish_body(route, other, "any")).await, stored);
+            assert_eq!(
+                call(&app, &uri, "", publish_body(route, other, "any")).await,
+                stored
+            );
         }
     }
 
@@ -2029,27 +2474,55 @@ mod tests {
         // No database behind this pool: a command pull that passes the guard ends in 500.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_millis(100))
-            .connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+            .connect_lazy("postgres://127.0.0.1:1/test")
+            .unwrap();
         let mut state = test_state(pool).await;
         let id = Uuid::nil();
-        state.agent_lookup = |_, hash| Box::pin(async move {
-            Ok((hash == ravn_crypto::agent_token_hash("test-agent")).then(|| (Uuid::nil(), "h".into())))
-        });
+        state.agent_lookup = |_, hash| {
+            Box::pin(async move {
+                Ok((hash == ravn_crypto::agent_token_hash("test-agent"))
+                    .then(|| (Uuid::nil(), "h".into())))
+            })
+        };
         let uri = format!("/agents/{id}/commands");
         let app = router(state.clone());
         for bearer in ["test-viewer", "test-admin"] {
             assert_eq!(call(&app, &uri, bearer, None).await, StatusCode::FORBIDDEN);
-            assert_eq!(call(&app, "/command-keys", bearer, None).await, StatusCode::OK);
+            assert_eq!(
+                call(&app, "/command-keys", bearer, None).await,
+                StatusCode::OK
+            );
         }
         let other = Uuid::now_v7();
-        assert_eq!(call(&app, &format!("/agents/{other}/commands"), "test-agent", None).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            call(
+                &app,
+                &format!("/agents/{other}/commands"),
+                "test-agent",
+                None
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
         let allowed = StatusCode::INTERNAL_SERVER_ERROR;
         assert_eq!(call(&app, &uri, "test-agent", None).await, allowed);
-        assert_eq!(call(&app, "/api/me", "test-agent", None).await, StatusCode::FORBIDDEN);
-        assert_eq!(call(&app, "/command-keys", "test-agent", None).await, StatusCode::OK);
-        assert_eq!(call(&app, &uri, "unknown", None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            call(&app, "/api/me", "test-agent", None).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "/command-keys", "test-agent", None).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, &uri, "unknown", None).await,
+            StatusCode::UNAUTHORIZED
+        );
         let result_uri = format!("{uri}/{other}/result");
-        assert_eq!(call(&app, &result_uri, "test-agent", Some(result_body(id))).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            call(&app, &result_uri, "test-agent", Some(result_body(id))).await,
+            StatusCode::FORBIDDEN
+        );
 
         state.legacy_agent_auth = true;
         let legacy = router(state.clone());
@@ -2057,7 +2530,10 @@ mod tests {
             assert_eq!(call(&legacy, &uri, "test-admin", None).await, allowed);
         }
         assert_eq!(state.legacy_warnings.lock().unwrap().len(), 1);
-        assert_eq!(call(&legacy, &uri, "test-viewer", None).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            call(&legacy, &uri, "test-viewer", None).await,
+            StatusCode::FORBIDDEN
+        );
         state.admin_token = None;
         state.viewer_token = None;
         let insecure = router(state);
@@ -2068,10 +2544,14 @@ mod tests {
     #[tokio::test]
     async fn auth_config_reports_static_token_requirement() {
         let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+            .connect_lazy("postgres://127.0.0.1:1/test")
+            .unwrap();
         let mut state = test_state(pool).await;
         async fn get_config(state: AppState) -> String {
-            let request = Request::builder().uri("/auth/config").body(Body::empty()).unwrap();
+            let request = Request::builder()
+                .uri("/auth/config")
+                .body(Body::empty())
+                .unwrap();
             let response = router(state).oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let body = response.into_body().collect().await.unwrap().to_bytes();
@@ -2082,7 +2562,10 @@ mod tests {
 
         let body = get_config(state.clone()).await;
         assert_eq!(parse(&body), required);
-        assert!(!body.contains("test-admin") && !body.contains("test-viewer"), "{body}");
+        assert!(
+            !body.contains("test-admin") && !body.contains("test-viewer"),
+            "{body}"
+        );
 
         state.admin_token = None;
         assert_eq!(parse(&get_config(state.clone()).await), required);
@@ -2106,15 +2589,28 @@ mod tests {
     async fn event_by_id_route_exists() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_millis(100))
-            .connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+            .connect_lazy("postgres://127.0.0.1:1/test")
+            .unwrap();
         let mut state = test_state(pool).await;
-        state.agent_lookup = |_, hash| Box::pin(async move {
-            Ok((hash == ravn_crypto::agent_token_hash("test-agent")).then_some((Uuid::nil(), "h".into())))
-        });
+        state.agent_lookup = |_, hash| {
+            Box::pin(async move {
+                Ok((hash == ravn_crypto::agent_token_hash("test-agent"))
+                    .then_some((Uuid::nil(), "h".into())))
+            })
+        };
         let app = router(state);
-        assert_eq!(call(&app, "/api/events/not-a-uuid", "test-viewer", None).await, StatusCode::BAD_REQUEST);
-        assert_eq!(call(&app, "/api/events/not-a-uuid", "unknown", None).await, StatusCode::UNAUTHORIZED);
-        assert_eq!(call(&app, "/api/events/not-a-uuid", "test-agent", None).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            call(&app, "/api/events/not-a-uuid", "test-viewer", None).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(&app, "/api/events/not-a-uuid", "unknown", None).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(&app, "/api/events/not-a-uuid", "test-agent", None).await,
+            StatusCode::FORBIDDEN
+        );
 
         let (status, body) = get_json("/openapi.json").await;
         assert_eq!(status, StatusCode::OK);
@@ -2148,14 +2644,24 @@ mod tests {
         db::insert_message(&pool, &msg).await.unwrap();
         let app = router(test_state(pool).await);
         let get = |id: Uuid| {
-            app.clone().oneshot(Request::get(format!("/api/events/{id}"))
-                .header(AUTHORIZATION, "Bearer test-viewer").body(Body::empty()).unwrap())
+            app.clone().oneshot(
+                Request::get(format!("/api/events/{id}"))
+                    .header(AUTHORIZATION, "Bearer test-viewer")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
         };
         let found = get(msg.event.id).await.unwrap();
         assert_eq!(found.status(), StatusCode::OK);
         let body = found.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["title"], "stored");
-        assert_eq!(get(Uuid::now_v7()).await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["title"],
+            "stored"
+        );
+        assert_eq!(
+            get(Uuid::now_v7()).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
@@ -2207,15 +2713,30 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(text, "owner");
-        assert_eq!(state.metrics.events_ingested.with_label_values(&["error"]).get(), 1);
+        assert_eq!(
+            state
+                .metrics
+                .events_ingested
+                .with_label_values(&["error"])
+                .get(),
+            1
+        );
         // `prepare` is spawned; the metric counts every call, deduped rows would not.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        assert_eq!(state.metrics.remediation_proposed.with_label_values(&["approve"]).get(), 1);
+        assert_eq!(
+            state
+                .metrics
+                .remediation_proposed
+                .with_label_values(&["approve"])
+                .get(),
+            1
+        );
     }
 
     async fn live_pool() -> sqlx::PgPool {
         let pool = db::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL required"))
-            .await.unwrap();
+            .await
+            .unwrap();
         db::migrate(&pool).await.unwrap();
         pool
     }
@@ -2223,7 +2744,10 @@ mod tests {
     async fn issued_token(response: Response) -> String {
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
-        serde_json::from_slice::<ravn_core::EnrollResponse>(&body).unwrap().agent_token.unwrap()
+        serde_json::from_slice::<ravn_core::EnrollResponse>(&body)
+            .unwrap()
+            .agent_token
+            .unwrap()
     }
 
     fn test_ca() -> crate::ca::Ca {
@@ -2241,8 +2765,11 @@ mod tests {
             agent_id: ravn_core::AgentId(Uuid::now_v7()),
             host: "agent-token-test".into(),
             bootstrap_token: "test".into(),
-            csr_pem: CertificateParams::default().serialize_request(&KeyPair::generate().unwrap())
-                .unwrap().pem().unwrap(),
+            csr_pem: CertificateParams::default()
+                .serialize_request(&KeyPair::generate().unwrap())
+                .unwrap()
+                .pem()
+                .unwrap(),
         }
     }
 
@@ -2255,55 +2782,109 @@ mod tests {
         issuer.enroll_token = Some("test".into());
         let issuer = router(issuer);
         let mut handler = test_state(pool.clone()).await;
-        handler.ingest_rate_limiter =
-            std::sync::Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(100., 0.)));
+        handler.ingest_rate_limiter = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::state::RateLimiter::new(100., 0.),
+        ));
         let req = enroll_request();
         let enroll = |req: &ravn_core::EnrollRequest, current: Option<&str>| {
             let mut request = Request::post("/enroll").header("content-type", "application/json");
             if let Some(token) = current {
                 request = request.header("X-Ravn-Agent-Token", token);
             }
-            issuer.clone().oneshot(request.body(Body::from(serde_json::to_vec(req).unwrap())).unwrap())
+            issuer.clone().oneshot(
+                request
+                    .body(Body::from(serde_json::to_vec(req).unwrap()))
+                    .unwrap(),
+            )
         };
         let old = issued_token(enroll(&req, None).await.unwrap()).await;
         let other = enroll_request();
         let other_token = issued_token(enroll(&other, None).await.unwrap()).await;
         let proposal = ravn_core::RemediationProposal {
-            id: Uuid::now_v7(), event_id: Uuid::now_v7(), agent_id: req.agent_id,
-            host: req.host.clone(), template_id: "failed-unit-restart".into(), template_version: 1,
-            risk_tier: ravn_core::RiskTier::Safe, params: [("unit".into(), "test.service".into())].into(),
-            rationale: "agent ownership test".into(), created_at: chrono::Utc::now(),
+            id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            agent_id: req.agent_id,
+            host: req.host.clone(),
+            template_id: "failed-unit-restart".into(),
+            template_version: 1,
+            risk_tier: ravn_core::RiskTier::Safe,
+            params: [("unit".into(), "test.service".into())].into(),
+            rationale: "agent ownership test".into(),
+            created_at: chrono::Utc::now(),
         };
         let registry = crate::remediation::TemplateRegistry::load_dir(std::path::Path::new(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates")
-        )).unwrap();
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates"),
+        ))
+        .unwrap();
         let approval = ravn_core::ApprovalRef::PolicyAuto;
-        let env = crate::remediation::build_command(&proposal, registry.get(&proposal.template_id).unwrap(),
-            &handler.command_signer, approval, 60).unwrap();
+        let env = crate::remediation::build_command(
+            &proposal,
+            registry.get(&proposal.template_id).unwrap(),
+            &handler.command_signer,
+            approval,
+            60,
+        )
+        .unwrap();
         let cmd = env.command_id;
-        assert!(handler.remediations.insert_auto_approved(proposal, &env, String::new()).await.is_some());
+        assert!(handler
+            .remediations
+            .insert_auto_approved(proposal, &env, String::new())
+            .await
+            .is_some());
         let handler = router(handler);
         let uri = format!("/agents/{}/commands", req.agent_id.0);
-        let pulled = handler.clone().oneshot(Request::get(&uri)
-            .header(AUTHORIZATION, format!("Bearer {old}")).body(Body::empty()).unwrap()).await.unwrap();
+        let pulled = handler
+            .clone()
+            .oneshot(
+                Request::get(&uri)
+                    .header(AUTHORIZATION, format!("Bearer {old}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(pulled.status(), StatusCode::OK);
         let bytes = pulled.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(serde_json::from_slice::<Vec<ravn_core::CommandEnvelope>>(&bytes).unwrap()[0].command_id, cmd);
+        assert_eq!(
+            serde_json::from_slice::<Vec<ravn_core::CommandEnvelope>>(&bytes).unwrap()[0]
+                .command_id,
+            cmd
+        );
 
         let result = format!("{uri}/{cmd}/result");
         // The other agent presents its own valid path and token but a foreign command ID.
         let foreign = format!("/agents/{}/commands/{cmd}/result", other.agent_id.0);
-        assert_eq!(call(&handler, &foreign, &other_token, Some(result_body(cmd))).await, StatusCode::FORBIDDEN);
-        assert_eq!(call(&handler, &result, &other_token, Some(result_body(cmd))).await, StatusCode::FORBIDDEN);
-        assert_eq!(call(&handler, &result, &old, Some(result_body(cmd))).await, StatusCode::ACCEPTED);
+        assert_eq!(
+            call(&handler, &foreign, &other_token, Some(result_body(cmd))).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&handler, &result, &other_token, Some(result_body(cmd))).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&handler, &result, &old, Some(result_body(cmd))).await,
+            StatusCode::ACCEPTED
+        );
         let new = issued_token(enroll(&req, Some(&old)).await.unwrap()).await;
-        assert_eq!(call(&handler, &uri, &old, None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            call(&handler, &uri, &old, None).await,
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(call(&handler, &uri, &new, None).await, StatusCode::OK);
         for route in ["events", "heartbeat"] {
             let publish = format!("/agents/{}/{route}", req.agent_id.0);
             let body = publish_body(route, req.agent_id.0, &req.host);
-            assert_eq!(call(&handler, &publish, &new, body.clone()).await, StatusCode::ACCEPTED, "{route}");
-            assert_eq!(call(&handler, &publish, &other_token, body).await, StatusCode::FORBIDDEN, "{route}");
+            assert_eq!(
+                call(&handler, &publish, &new, body.clone()).await,
+                StatusCode::ACCEPTED,
+                "{route}"
+            );
+            assert_eq!(
+                call(&handler, &publish, &other_token, body).await,
+                StatusCode::FORBIDDEN,
+                "{route}"
+            );
         }
         for id in [req.agent_id, other.agent_id] {
             assert!(db::delete_agent(&pool, id.0).await.unwrap());
@@ -2322,25 +2903,41 @@ mod tests {
         let empty = axum::http::HeaderMap::new();
         let old = issued_token(enroll(&empty).await.into_response()).await;
         let old_hash = ravn_crypto::agent_token_hash(&old);
-        assert_eq!(db::agent_token_hash_for(&pool, id).await.unwrap(), Some(old_hash.to_vec()));
-        assert_eq!(enroll(&empty).await.into_response().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            db::agent_token_hash_for(&pool, id).await.unwrap(),
+            Some(old_hash.to_vec())
+        );
+        assert_eq!(
+            enroll(&empty).await.into_response().status(),
+            StatusCode::UNAUTHORIZED
+        );
 
         let mut current = axum::http::HeaderMap::new();
         current.insert("X-Ravn-Agent-Token", old.parse().unwrap());
         let (a, b) = tokio::join!(enroll(&current), enroll(&current));
         let (a, b) = (a.into_response(), b.into_response());
-        let (winner, stale) = if a.status() == StatusCode::OK { (a, b) } else { (b, a) };
+        let (winner, stale) = if a.status() == StatusCode::OK {
+            (a, b)
+        } else {
+            (b, a)
+        };
         assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
         let new = issued_token(winner).await;
         assert!(old != new);
-        assert!(db::agent_for_token_hash(&pool, &old_hash).await.unwrap().is_none());
+        assert!(db::agent_for_token_hash(&pool, &old_hash)
+            .await
+            .unwrap()
+            .is_none());
         let new_hash = ravn_crypto::agent_token_hash(&new);
         assert_eq!(
             db::agent_for_token_hash(&pool, &new_hash).await.unwrap(),
             Some((id.to_string(), req.host.clone()))
         );
         assert!(db::delete_agent(&pool, id).await.unwrap());
-        assert!(db::agent_for_token_hash(&pool, &new_hash).await.unwrap().is_none());
+        assert!(db::agent_for_token_hash(&pool, &new_hash)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -2359,23 +2956,41 @@ mod tests {
                 headers.insert("X-Ravn-Next-Agent-Token", token.parse().unwrap());
             }
             let (pool, ca, signer, req) = (&pool, &ca, &signer, req.clone());
-            async move { enroll_agent(pool, ca, signer, &headers, req).await.into_response() }
+            async move {
+                enroll_agent(pool, ca, signer, &headers, req)
+                    .await
+                    .into_response()
+            }
         };
-        let (n, m) = (ravn_crypto::new_agent_token(), ravn_crypto::new_agent_token());
+        let (n, m) = (
+            ravn_crypto::new_agent_token(),
+            ravn_crypto::new_agent_token(),
+        );
 
         // A first enrollment whose response was lost, then retried.
         assert_eq!(issued_token(enroll(None, Some(&n)).await).await, n);
         assert_eq!(issued_token(enroll(None, Some(&n)).await).await, n);
         // The bootstrap token alone, or with a next token of the caller's choice, is not enough.
         assert_eq!(enroll(None, None).await.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(enroll(None, Some(&m)).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            enroll(None, Some(&m)).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
         // A rotation whose response was lost, then retried.
         assert_eq!(issued_token(enroll(Some(&n), Some(&m)).await).await, m);
         assert_eq!(issued_token(enroll(Some(&n), Some(&m)).await).await, m);
-        assert_eq!(enroll(Some(&m), Some("abc")).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            enroll(Some(&m), Some("abc")).await.status(),
+            StatusCode::BAD_REQUEST
+        );
         let mut headers = axum::http::HeaderMap::new();
-        headers.insert("X-Ravn-Next-Agent-Token", axum::http::HeaderValue::from_bytes(&[0xff; 64]).unwrap());
-        let response = enroll_agent(&pool, &ca, &signer, &headers, req.clone()).await.into_response();
+        headers.insert(
+            "X-Ravn-Next-Agent-Token",
+            axum::http::HeaderValue::from_bytes(&[0xff; 64]).unwrap(),
+        );
+        let response = enroll_agent(&pool, &ca, &signer, &headers, req.clone())
+            .await
+            .into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(db::delete_agent(&pool, req.agent_id.0).await.unwrap());
     }
@@ -2404,31 +3019,56 @@ mod tests {
             rationale: "store test".into(),
             created_at: chrono::Utc::now(),
         };
-        assert!(state.remediations.insert(proposal.clone(), String::new()).await.is_some());
+        assert!(state
+            .remediations
+            .insert(proposal.clone(), String::new())
+            .await
+            .is_some());
         (state, proposal)
     }
 
     fn alice() -> Principal {
-        Principal::User { subject: "alice@example.com".into(), role: Role::Admin }
+        Principal::User {
+            subject: "alice@example.com".into(),
+            role: Role::Admin,
+        }
     }
 
     async fn approve(state: &AppState, id: Uuid) -> StatusCode {
-        approve_remediation(State(state.clone()), Path(id), Extension(alice())).await.status()
+        approve_remediation(State(state.clone()), Path(id), Extension(alice()))
+            .await
+            .status()
     }
 
     async fn reject(state: &AppState, id: Uuid) -> StatusCode {
-        reject_remediation(State(state.clone()), Path(id), Extension(alice())).await.status()
+        reject_remediation(State(state.clone()), Path(id), Extension(alice()))
+            .await
+            .status()
     }
 
     async fn pull(state: &AppState, agent: Uuid) -> Vec<ravn_core::CommandEnvelope> {
-        get_commands(State(state.clone()), Path(agent), Extension(Principal::Agent { id: agent, host: String::new() }))
-            .await
-            .expect("pull commands")
-            .0
+        get_commands(
+            State(state.clone()),
+            Path(agent),
+            Extension(Principal::Agent {
+                id: agent,
+                host: String::new(),
+            }),
+        )
+        .await
+        .expect("pull commands")
+        .0
     }
 
     async fn record_of(state: &AppState, id: Uuid) -> ravn_core::RemediationRecord {
-        state.remediations.list(MAX_LIMIT, None, false).await.expect("list").into_iter().find(|r| r.proposal.id == id).expect("record")
+        state
+            .remediations
+            .list(MAX_LIMIT, None, false)
+            .await
+            .expect("list")
+            .into_iter()
+            .find(|r| r.proposal.id == id)
+            .expect("record")
     }
 
     /// `(kind, actor)` in append order.
@@ -2443,7 +3083,9 @@ mod tests {
     }
 
     fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
-        rows.iter().map(|(k, a)| (k.to_string(), a.to_string())).collect()
+        rows.iter()
+            .map(|(k, a)| (k.to_string(), a.to_string()))
+            .collect()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2461,7 +3103,11 @@ mod tests {
             got.push(task.await.unwrap());
         }
         got.sort();
-        assert_eq!(pull(&state, p.agent_id.0).await.len(), 1, "one approval yields one command: {got:?}");
+        assert_eq!(
+            pull(&state, p.agent_id.0).await.len(),
+            1,
+            "one approval yields one command: {got:?}"
+        );
         assert_eq!(got, [200, 409, 409, 409, 409, 409, 409, 409]);
         assert_eq!(approve(&state, Uuid::now_v7()).await, StatusCode::NOT_FOUND);
     }
@@ -2474,7 +3120,10 @@ mod tests {
         let before = record_of(&state, p.id).await;
         assert_eq!(reject(&state, p.id).await, StatusCode::CONFLICT);
         let after = record_of(&state, p.id).await;
-        assert_eq!(after.decision, before.decision, "a decided record never changes");
+        assert_eq!(
+            after.decision, before.decision,
+            "a decided record never changes"
+        );
         assert!(matches!(
             after.decision,
             ravn_core::Decision::Approved { by: ravn_core::ApprovalRef::Human { ref user, .. } }
@@ -2494,7 +3143,10 @@ mod tests {
     // ── Proposal expiry and approval-time checks (#208) ─────────────────────
 
     /// A proposal like `p` from another agent, proposed `age` ago.
-    fn aged(p: &ravn_core::RemediationProposal, age: chrono::Duration) -> ravn_core::RemediationProposal {
+    fn aged(
+        p: &ravn_core::RemediationProposal,
+        age: chrono::Duration,
+    ) -> ravn_core::RemediationProposal {
         ravn_core::RemediationProposal {
             id: Uuid::now_v7(),
             event_id: Uuid::now_v7(),
@@ -2506,7 +3158,8 @@ mod tests {
 
     /// Status and body of an approval attempt.
     async fn approval(state: &AppState, id: Uuid) -> (StatusCode, String) {
-        let response = approve_remediation(State(state.clone()), Path(id), Extension(alice())).await;
+        let response =
+            approve_remediation(State(state.clone()), Path(id), Extension(alice())).await;
         let status = response.status();
         let body = response.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8_lossy(&body).into_owned())
@@ -2517,12 +3170,23 @@ mod tests {
     async fn stale_proposal_expires_instead_of_running() {
         let (state, fresh) = pending_remediation().await;
         let stale = aged(&fresh, chrono::Duration::hours(2));
-        assert!(state.remediations.insert(stale.clone(), String::new()).await.is_some());
+        assert!(state
+            .remediations
+            .insert(stale.clone(), String::new())
+            .await
+            .is_some());
 
         let (status, body) = approval(&state, stale.id).await;
-        assert_eq!(status, StatusCode::CONFLICT, "a proposal older than the TTL was approved");
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "a proposal older than the TTL was approved"
+        );
         assert!(body.contains("expired"), "{body}");
-        assert!(pull(&state, stale.agent_id.0).await.is_empty(), "no command for an expired proposal");
+        assert!(
+            pull(&state, stale.agent_id.0).await.is_empty(),
+            "no command for an expired proposal"
+        );
         let stored: (String, String) = sqlx::query_as(
             "SELECT decision_state, decision_json ->> 'decision' FROM remediation_records WHERE proposal_id = $1",
         )
@@ -2542,7 +3206,11 @@ mod tests {
             template_version: 0,
             ..aged(&fresh, chrono::Duration::hours(2))
         };
-        assert!(state.remediations.insert(both.clone(), String::new()).await.is_some());
+        assert!(state
+            .remediations
+            .insert(both.clone(), String::new())
+            .await
+            .is_some());
         assert!(approval(&state, both.id).await.1.contains("expired"));
         assert_eq!(history(&state, both.id).await, expired);
         // The fault is free again, and a young proposal is approved as before.
@@ -2552,7 +3220,11 @@ mod tests {
             created_at: chrono::Utc::now(),
             ..stale.clone()
         };
-        assert!(state.remediations.insert(next, String::new()).await.is_some());
+        assert!(state
+            .remediations
+            .insert(next, String::new())
+            .await
+            .is_some());
         assert_eq!(approve(&state, fresh.id).await, StatusCode::OK);
     }
 
@@ -2564,18 +3236,33 @@ mod tests {
             template_version: 0,
             ..aged(&fresh, chrono::Duration::zero())
         };
-        assert!(state.remediations.insert(old.clone(), String::new()).await.is_some());
+        assert!(state
+            .remediations
+            .insert(old.clone(), String::new())
+            .await
+            .is_some());
         let (status, body) = approval(&state, old.id).await;
-        assert_eq!(status, StatusCode::CONFLICT, "approved with a template other than the proposed one");
-        assert!(body.contains("changed since this was proposed (version 0 then, 1 now)"), "{body}");
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "approved with a template other than the proposed one"
+        );
+        assert!(
+            body.contains("changed since this was proposed (version 0 then, 1 now)"),
+            "{body}"
+        );
         assert!(pull(&state, old.agent_id.0).await.is_empty());
-        assert_eq!(history(&state, old.id).await, pairs(&[("proposed", "system")]));
-        let stored: String =
-            sqlx::query_scalar("SELECT decision_state FROM remediation_records WHERE proposal_id = $1")
-                .bind(old.id)
-                .fetch_one(&state.pool)
-                .await
-                .unwrap();
+        assert_eq!(
+            history(&state, old.id).await,
+            pairs(&[("proposed", "system")])
+        );
+        let stored: String = sqlx::query_scalar(
+            "SELECT decision_state FROM remediation_records WHERE proposal_id = $1",
+        )
+        .bind(old.id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
         assert_eq!(stored, "pending");
         // Once it is decided, that is the answer, not the template.
         assert_eq!(reject(&state, old.id).await, StatusCode::OK);
@@ -2589,7 +3276,10 @@ mod tests {
         .unwrap();
         post_command_result(
             State(state.clone()),
-            Extension(Principal::Agent { id: agent, host: String::new() }),
+            Extension(Principal::Agent {
+                id: agent,
+                host: String::new(),
+            }),
             Path((agent, command)),
             Json(result),
         )
@@ -2604,18 +3294,30 @@ mod tests {
         let agent = p.agent_id.0;
         assert_eq!(approve(&state, p.id).await, StatusCode::OK);
         let command = pull(&state, agent).await[0].command_id;
-        assert_eq!(report(&state, Uuid::now_v7(), command, "failed").await, StatusCode::FORBIDDEN);
-        assert_eq!(report(&state, agent, command, "succeeded").await, StatusCode::ACCEPTED);
+        assert_eq!(
+            report(&state, Uuid::now_v7(), command, "failed").await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            report(&state, agent, command, "succeeded").await,
+            StatusCode::ACCEPTED
+        );
         // Any number of repeats leaves one `duplicate_result` (rows cannot be pruned).
         for _ in 0..2 {
-            assert_eq!(report(&state, agent, command, "failed").await, StatusCode::OK);
+            assert_eq!(
+                report(&state, agent, command, "failed").await,
+                StatusCode::OK
+            );
         }
         let result = record_of(&state, p.id).await.result.unwrap();
         assert_eq!(result.status, ravn_core::ActionStatus::Succeeded);
         let actor = format!("agent:{agent}");
         assert_eq!(
             history(&state, p.id).await[3..],
-            pairs(&[("result", actor.as_str()), ("duplicate_result", actor.as_str())])
+            pairs(&[
+                ("result", actor.as_str()),
+                ("duplicate_result", actor.as_str())
+            ])
         );
         assert!(pull(&state, agent).await.is_empty());
         let listed = list_transitions(State(state), Path(p.id)).await;
@@ -2653,19 +3355,26 @@ mod tests {
         let mut state = test_state(live_pool().await).await;
         state.command_signer = signer();
         let agent = p.agent_id.0;
-        assert!(pull(&state, late.agent_id.0).await.is_empty(), "expired commands are not delivered");
+        assert!(
+            pull(&state, late.agent_id.0).await.is_empty(),
+            "expired commands are not delivered"
+        );
         let first = pull(&state, agent).await;
         let ring = ravn_crypto::Keyring::from_json(state.command_signer.keyring_json()).unwrap();
         ravn_crypto::verify_envelope_with(&ring, &first[0], chrono::Utc::now()).unwrap();
         assert_eq!(pull(&state, agent).await[0].command_id, first[0].command_id);
-        let delivered: i32 =
-            sqlx::query_scalar("SELECT delivery_count FROM remediation_commands WHERE command_id = $1")
-                .bind(first[0].command_id)
-                .fetch_one(&state.pool)
-                .await
-                .unwrap();
+        let delivered: i32 = sqlx::query_scalar(
+            "SELECT delivery_count FROM remediation_commands WHERE command_id = $1",
+        )
+        .bind(first[0].command_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
         assert_eq!(delivered, 2);
-        assert_eq!(report(&state, agent, first[0].command_id, "succeeded").await, StatusCode::ACCEPTED);
+        assert_eq!(
+            report(&state, agent, first[0].command_id, "succeeded").await,
+            StatusCode::ACCEPTED
+        );
         assert!(pull(&state, agent).await.is_empty());
     }
 
@@ -2674,8 +3383,14 @@ mod tests {
     // `ready_*` tests below; the healthy case needs a live database.
     #[test]
     fn query_param_extracts_access_token() {
-        assert_eq!(query_param(Some("a=1&access_token=abc.def.ghi&b=2"), "access_token"), Some("abc.def.ghi"));
-        assert_eq!(query_param(Some("access_token=xyz"), "access_token"), Some("xyz"));
+        assert_eq!(
+            query_param(Some("a=1&access_token=abc.def.ghi&b=2"), "access_token"),
+            Some("abc.def.ghi")
+        );
+        assert_eq!(
+            query_param(Some("access_token=xyz"), "access_token"),
+            Some("xyz")
+        );
         assert_eq!(query_param(Some("foo=bar"), "access_token"), None);
         assert_eq!(query_param(None, "access_token"), None);
     }
@@ -2714,7 +3429,13 @@ mod tests {
 
     #[test]
     fn ready_needs_every_check() {
-        let names = ["database", "nats", "ingest", "heartbeats", "control_refresh"];
+        let names = [
+            "database",
+            "nats",
+            "ingest",
+            "heartbeats",
+            "control_refresh",
+        ];
         let checks: BTreeMap<String, bool> = names.map(|n| (n.to_string(), true)).into();
         assert_eq!(readiness(checks.clone()).0, StatusCode::OK);
         for name in names {
@@ -2752,10 +3473,13 @@ mod tests {
         tasks.ingest.store(false, SeqCst);
         let (status, body) = json_from(app, "/ready").await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-        assert_eq!(body["checks"], serde_json::json!({
-            "database": true, "nats": true,
-            "ingest": false, "heartbeats": true, "control_refresh": true,
-        }));
+        assert_eq!(
+            body["checks"],
+            serde_json::json!({
+                "database": true, "nats": true,
+                "ingest": false, "heartbeats": true, "control_refresh": true,
+            })
+        );
     }
 
     #[tokio::test]
@@ -2992,19 +3716,30 @@ mod tests {
         let mut state = test_state(pool).await;
         let message = bare_kube_message();
         state.prepare_slots = Arc::new(Semaphore::new(0));
-        assert!(timeout(Duration::from_millis(50), crate::remediation::prepare(&state, &message)).await.is_err());
+        assert!(timeout(
+            Duration::from_millis(50),
+            crate::remediation::prepare(&state, &message)
+        )
+        .await
+        .is_err());
         // The spawned task holds the permit until it ends (no template matches).
         state.prepare_slots = Arc::new(Semaphore::new(1));
         crate::remediation::prepare(&state, &message).await;
         assert_eq!(state.prepare_slots.available_permits(), 0);
-        drop(timeout(Duration::from_secs(5), state.prepare_slots.acquire()).await.unwrap().unwrap());
+        drop(
+            timeout(Duration::from_secs(5), state.prepare_slots.acquire())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
     }
 
     /// Fails fast, for tests that reach the database.
     fn unreachable_pool() -> sqlx::PgPool {
         sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_millis(100))
-            .connect_lazy("postgres://127.0.0.1:1/test").unwrap()
+            .connect_lazy("postgres://127.0.0.1:1/test")
+            .unwrap()
     }
 
     #[tokio::test]
@@ -3014,7 +3749,12 @@ mod tests {
         let mut state = test_state(pool).await;
         state.templates = Arc::new(crate::remediation::tests::registry());
         let policy = toml::from_str("[[rule]]\ntier = \"safe\"\ndecision = \"auto\"").unwrap();
-        state.policy = Arc::new(crate::policy::PolicyEngine::new(policy, true, 5, Duration::from_secs(60)));
+        state.policy = Arc::new(crate::policy::PolicyEngine::new(
+            policy,
+            true,
+            5,
+            Duration::from_secs(60),
+        ));
         let mut message = bare_kube_message();
         message.event.host = "h".repeat(254);
         message.event.payload = ravn_core::Payload::FailedUnit(ravn_core::FailedUnitPayload {
@@ -3025,7 +3765,15 @@ mod tests {
         crate::remediation::prepare(&state, &message).await;
         // Every permit back means the spawned task has finished.
         let all = crate::state::PREPARE_CONCURRENCY as u32;
-        drop(tokio::time::timeout(Duration::from_secs(60), state.prepare_slots.acquire_many(all)).await.unwrap().unwrap());
+        drop(
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                state.prepare_slots.acquire_many(all),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
         assert_eq!(state.metrics.circuit_breaker_overflow.get(), 1);
     }
 
@@ -3035,8 +3783,12 @@ mod tests {
         let app = router(test_state(pool).await);
         let request = Request::get("/api/remediations")
             .header(AUTHORIZATION, "Bearer test-viewer")
-            .body(Body::empty()).unwrap();
-        assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::INTERNAL_SERVER_ERROR);
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(request).await.unwrap().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 
     #[tokio::test]
@@ -3046,7 +3798,11 @@ mod tests {
         let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/test").unwrap();
         let mut state = test_state(pool).await;
         state.inference = Some(Arc::new(crate::inference::InferenceClient::new(
-            "http://127.0.0.1:1".into(), "m".into(), None, Duration::from_secs(1))));
+            "http://127.0.0.1:1".into(),
+            "m".into(),
+            None,
+            Duration::from_secs(1),
+        )));
         let message = bare_kube_message();
         state.explain_slots = Arc::new(Semaphore::new(0));
         crate::ingest::maybe_explain(&state, &message);
@@ -3054,7 +3810,12 @@ mod tests {
         state.explain_slots = Arc::new(Semaphore::new(1));
         crate::ingest::maybe_explain(&state, &message);
         assert_eq!(state.explain_slots.available_permits(), 0);
-        drop(timeout(Duration::from_secs(5), state.explain_slots.acquire()).await.unwrap().unwrap());
+        drop(
+            timeout(Duration::from_secs(5), state.explain_slots.acquire())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
     }
 
     #[tokio::test]
@@ -3062,10 +3823,15 @@ mod tests {
     async fn remediation_list_pages() {
         // Own schema: the assertions read the whole table, which other live tests share.
         let schema = format!("list_pages_{}", Uuid::now_v7().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}")).execute(&live_pool().await).await.unwrap();
+        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(&live_pool().await)
+            .await
+            .unwrap();
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL required");
         let separator = if url.contains('?') { '&' } else { '?' };
-        let pool = db::connect(&format!("{url}{separator}options[search_path]={schema}")).await.unwrap();
+        let pool = db::connect(&format!("{url}{separator}options[search_path]={schema}"))
+            .await
+            .unwrap();
         db::migrate(&pool).await.unwrap();
         let state = test_state(pool).await;
         let now = chrono::Utc::now();
@@ -3086,7 +3852,11 @@ mod tests {
                 rationale: "list test".into(),
                 created_at,
             };
-            assert!(state.remediations.insert(proposal, String::new()).await.is_some());
+            assert!(state
+                .remediations
+                .insert(proposal, String::new())
+                .await
+                .is_some());
             ids.push(id);
         }
         // Within the tie the larger id comes first.
@@ -3097,17 +3867,24 @@ mod tests {
             async move {
                 let request = Request::get(format!("/api/remediations?{query}"))
                     .header(AUTHORIZATION, "Bearer test-viewer")
-                    .body(Body::empty()).unwrap();
+                    .body(Body::empty())
+                    .unwrap();
                 let response = app.oneshot(request).await.unwrap();
                 assert_eq!(response.status(), StatusCode::OK);
                 let body = response.into_body().collect().await.unwrap().to_bytes();
-                serde_json::from_slice::<Vec<ravn_core::RemediationRecord>>(&body).unwrap()
-                    .into_iter().map(|r| r.proposal.id).collect::<Vec<_>>()
+                serde_json::from_slice::<Vec<ravn_core::RemediationRecord>>(&body)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.proposal.id)
+                    .collect::<Vec<_>>()
             }
         };
         assert_eq!(list("limit=2".into()).await, ids[..2]);
         assert_eq!(list(format!("limit=2&before={}", ids[0])).await, ids[1..]);
-        assert_eq!(list(format!("limit=2&before={}", ids[1])).await.first(), Some(&ids[2]));
+        assert_eq!(
+            list(format!("limit=2&before={}", ids[1])).await.first(),
+            Some(&ids[2])
+        );
         assert_eq!(list("limit=0".into()).await, ids[..1]);
         assert_eq!(reject(&state, ids[1]).await, StatusCode::OK);
         let pending = list("pending=true&limit=500".into()).await;
@@ -3132,7 +3909,11 @@ mod tests {
                 rationale: "list test".into(),
                 created_at: older,
             };
-            assert!(state.remediations.insert(proposal, String::new()).await.is_some());
+            assert!(state
+                .remediations
+                .insert(proposal, String::new())
+                .await
+                .is_some());
         }
         assert_eq!(list("limit=1000".into()).await.len(), 500);
     }

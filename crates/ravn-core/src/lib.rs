@@ -20,9 +20,8 @@ pub use heartbeat::Heartbeat;
 pub use message::{Explanation, Message};
 pub use payload::{
     kube_severity_for_reason, AgentSilencePayload, AuthPayload, CircuitBreakerTripPayload,
-    ConfigDriftPayload, Extra,
-    FailedUnitPayload, JournaldPayload, KubeNodePayload, KubeWorkloadPayload, Payload,
-    UpdatePayload,
+    ConfigDriftPayload, Extra, FailedUnitPayload, JournaldPayload, KubeNodePayload,
+    KubeWorkloadPayload, Payload, UpdatePayload,
 };
 pub use redact::redact;
 pub use remediation::{
@@ -167,7 +166,10 @@ mod tests {
                 assert_eq!(p.count, Some(7));
                 // The object kind is absent here, so it defaults.
                 assert!(p.object_kind.is_empty());
-                assert_eq!(p.extra.get("restart_total").and_then(|v| v.as_i64()), Some(21));
+                assert_eq!(
+                    p.extra.get("restart_total").and_then(|v| v.as_i64()),
+                    Some(21)
+                );
             }
             other => panic!("expected kube_workload, got {other:?}"),
         }
@@ -190,8 +192,14 @@ mod tests {
     #[test]
     fn kube_severity_mapping_is_deterministic() {
         assert_eq!(kube_severity_for_reason("OOMKilled"), Severity::Critical);
-        assert_eq!(kube_severity_for_reason("CrashLoopBackOff"), Severity::Error);
-        assert_eq!(kube_severity_for_reason("FailedScheduling"), Severity::Warning);
+        assert_eq!(
+            kube_severity_for_reason("CrashLoopBackOff"),
+            Severity::Error
+        );
+        assert_eq!(
+            kube_severity_for_reason("FailedScheduling"),
+            Severity::Warning
+        );
         assert_eq!(kube_severity_for_reason("Started"), Severity::Info);
         // Unknown reasons are visible but not alarming.
         assert_eq!(kube_severity_for_reason("SomethingNew"), Severity::Warning);

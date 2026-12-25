@@ -229,7 +229,13 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .collect(),
-            None => file.detection.config_drift.paths.into_iter().map(PathBuf::from).collect(),
+            None => file
+                .detection
+                .config_drift
+                .paths
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
         };
 
         let failed_units_enable = env_bool("RAVN_FAILED_UNITS")
@@ -362,7 +368,10 @@ fn bootstrap_token() -> Option<String> {
     }
     let dir = env_var("CREDENTIALS_DIRECTORY")?;
     let path = PathBuf::from(dir).join("bootstrap-token");
-    std::fs::read_to_string(path).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Read `--config <path>` (or `--config=<path>`) from an argument iterator.
@@ -380,8 +389,8 @@ fn config_path_from_args(args: impl Iterator<Item = String>) -> Option<String> {
 }
 
 fn read_file_config(path: &str) -> anyhow::Result<FileConfig> {
-    let contents = std::fs::read_to_string(path)
-        .with_context(|| format!("reading config file {path}"))?;
+    let contents =
+        std::fs::read_to_string(path).with_context(|| format!("reading config file {path}"))?;
     toml::from_str(&contents).with_context(|| format!("parsing config file {path}"))
 }
 
@@ -418,13 +427,19 @@ mod tests {
     #[test]
     fn parses_config_flag_spaced() {
         let args = ["ravnd", "--config", "/etc/ravn.toml"].map(String::from);
-        assert_eq!(config_path_from_args(args.into_iter()).as_deref(), Some("/etc/ravn.toml"));
+        assert_eq!(
+            config_path_from_args(args.into_iter()).as_deref(),
+            Some("/etc/ravn.toml")
+        );
     }
 
     #[test]
     fn parses_config_flag_equals() {
         let args = ["ravnd", "--config=/etc/ravn.toml"].map(String::from);
-        assert_eq!(config_path_from_args(args.into_iter()).as_deref(), Some("/etc/ravn.toml"));
+        assert_eq!(
+            config_path_from_args(args.into_iter()).as_deref(),
+            Some("/etc/ravn.toml")
+        );
     }
 
     #[test]

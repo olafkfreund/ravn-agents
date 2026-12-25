@@ -30,7 +30,10 @@ pub fn event_to_message(ev: &KubeEvent, agent_id: AgentId, host: &str) -> Option
     let namespace = obj.namespace.clone().unwrap_or_default();
     let object_kind = obj.kind.clone().unwrap_or_default();
     let name = obj.name.clone().unwrap_or_default();
-    let container = obj.field_path.as_deref().and_then(container_from_field_path);
+    let container = obj
+        .field_path
+        .as_deref()
+        .and_then(container_from_field_path);
     let count = ev.count.map(|c| c.max(0) as u32);
 
     let occurred_at = ev
@@ -149,7 +152,10 @@ mod tests {
 
     #[test]
     fn field_path_without_container_yields_none() {
-        assert_eq!(container_from_field_path("spec.containers{web}").as_deref(), Some("web"));
+        assert_eq!(
+            container_from_field_path("spec.containers{web}").as_deref(),
+            Some("web")
+        );
         assert_eq!(container_from_field_path("status"), None);
         assert_eq!(container_from_field_path("spec.containers{}"), None);
     }

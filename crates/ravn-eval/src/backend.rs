@@ -231,7 +231,10 @@ impl RecordedBackend {
             .with_context(|| format!("reading {}", manifest_path.display()))?;
         let manifest: RecordingManifest = serde_json::from_str(&json)
             .with_context(|| format!("parsing {}", manifest_path.display()))?;
-        Ok(Self { dir: dir.to_path_buf(), manifest })
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            manifest,
+        })
     }
 
     /// The default recordings root shipped with the crate.

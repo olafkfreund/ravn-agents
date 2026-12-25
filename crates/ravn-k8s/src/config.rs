@@ -55,11 +55,15 @@ impl Config {
             .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()))
             .unwrap_or_else(|| "kubernetes".into());
 
-        let namespace = std::env::var("RAVN_K8S_NAMESPACE").ok().filter(|s| !s.is_empty());
+        let namespace = std::env::var("RAVN_K8S_NAMESPACE")
+            .ok()
+            .filter(|s| !s.is_empty());
 
         let node_name = std::env::var("NODE_NAME").ok().filter(|s| !s.is_empty());
 
-        let ingest_url = std::env::var("RAVN_INGEST_URL").ok().filter(|s| !s.is_empty());
+        let ingest_url = std::env::var("RAVN_INGEST_URL")
+            .ok()
+            .filter(|s| !s.is_empty());
         let sa_token_file = std::env::var("RAVN_SA_TOKEN_FILE")
             .ok()
             .filter(|s| !s.is_empty())
@@ -69,7 +73,10 @@ impl Config {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/var/lib/ravn/outbox.db".to_string());
-        let buffer_max = match std::env::var("RAVN_BUFFER_MAX").ok().filter(|s| !s.is_empty()) {
+        let buffer_max = match std::env::var("RAVN_BUFFER_MAX")
+            .ok()
+            .filter(|s| !s.is_empty())
+        {
             Some(s) => s.parse().context("RAVN_BUFFER_MAX must be a number")?,
             None => 10_000,
         };

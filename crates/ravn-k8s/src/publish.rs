@@ -44,12 +44,18 @@ impl Publisher {
     /// the transport implied by the config (HTTP ingest when `ingest_url` is
     /// set, otherwise NATS) and start the drain.
     pub async fn connect(config: &Config) -> anyhow::Result<Self> {
-        let outbox = Arc::new(Buffer::open_or_memory(&config.buffer_path, config.buffer_max)?);
+        let outbox = Arc::new(Buffer::open_or_memory(
+            &config.buffer_path,
+            config.buffer_max,
+        )?);
         let wake = Arc::new(Notify::new());
         let transport = Arc::new(match &config.ingest_url {
             Some(url) => {
                 tracing::info!(url, "publishing via authenticated HTTP ingest");
-                Transport::Http(HttpPublisher::new(url.clone(), config.sa_token_file.clone())?)
+                Transport::Http(HttpPublisher::new(
+                    url.clone(),
+                    config.sa_token_file.clone(),
+                )?)
             }
             None => {
                 tracing::info!(url = %config.nats_url, "publishing via NATS");
@@ -61,11 +67,18 @@ impl Publisher {
             let transport = drain_transport.clone();
             async move { transport.publish(&message).await }
         });
-        Ok(Self { outbox, wake, transport })
+        Ok(Self {
+            outbox,
+            wake,
+            transport,
+        })
     }
 
     /// Queue a message for delivery; see [`buffer::queue`].
     pub async fn publish(&self, message: &Message) {
-        buffer::queue(&self.outbox, &self.wake, message, || self.transport.publish(message)).await;
+        buffer::queue(&self.outbox, &self.wake, message, || {
+            self.transport.publish(message)
+        })
+        .await;
     }
 }

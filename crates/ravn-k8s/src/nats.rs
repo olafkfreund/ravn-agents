@@ -13,8 +13,7 @@ fn nats_auth(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<(St
         Some(p) => Some(p),
         None => match var("NATS_PASSWORD_FILE") {
             Some(path) => {
-                let raw =
-                    std::fs::read_to_string(&path).context("reading NATS_PASSWORD_FILE")?;
+                let raw = std::fs::read_to_string(&path).context("reading NATS_PASSWORD_FILE")?;
                 let trimmed = raw.trim();
                 anyhow::ensure!(!trimmed.is_empty(), "NATS_PASSWORD_FILE is empty");
                 Some(trimmed.to_owned())
@@ -100,19 +99,29 @@ mod tests {
     }
 
     fn lookup<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        move |k| vars.iter().find(|(name, _)| *name == k).map(|(_, v)| (*v).to_string())
+        move |k| {
+            vars.iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| (*v).to_string())
+        }
     }
 
     #[test]
     fn nats_auth_none_when_unset() {
         assert_eq!(nats_auth(&lookup(&[])).unwrap(), None);
-        assert_eq!(nats_auth(&lookup(&[("NATS_USER", ""), ("NATS_PASSWORD", "")])).unwrap(), None);
+        assert_eq!(
+            nats_auth(&lookup(&[("NATS_USER", ""), ("NATS_PASSWORD", "")])).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn nats_auth_user_and_plain_password() {
-        let creds = nats_auth(&lookup(&[("NATS_USER", "ravn"), ("NATS_PASSWORD", "s3cr3t")]))
-            .unwrap();
+        let creds = nats_auth(&lookup(&[
+            ("NATS_USER", "ravn"),
+            ("NATS_PASSWORD", "s3cr3t"),
+        ]))
+        .unwrap();
         assert_eq!(creds, Some(("ravn".into(), "s3cr3t".into())));
     }
 
@@ -120,8 +129,11 @@ mod tests {
     fn nats_auth_user_and_password_file() {
         let file = TempFile::write("  from-file\n");
         let path = file.as_str();
-        let creds =
-            nats_auth(&lookup(&[("NATS_USER", "ravn"), ("NATS_PASSWORD_FILE", &path)])).unwrap();
+        let creds = nats_auth(&lookup(&[
+            ("NATS_USER", "ravn"),
+            ("NATS_PASSWORD_FILE", &path),
+        ]))
+        .unwrap();
         assert_eq!(creds, Some(("ravn".into(), "from-file".into())));
 
         // Plain NATS_PASSWORD takes precedence over NATS_PASSWORD_FILE.
@@ -136,20 +148,22 @@ mod tests {
         // Empty / whitespace-only password file fails.
         let empty = TempFile::write(" \n ");
         let empty_path = empty.as_str();
-        assert!(
-            nats_auth(&lookup(&[("NATS_USER", "ravn"), ("NATS_PASSWORD_FILE", &empty_path)]))
-                .is_err()
-        );
+        assert!(nats_auth(&lookup(&[
+            ("NATS_USER", "ravn"),
+            ("NATS_PASSWORD_FILE", &empty_path)
+        ]))
+        .is_err());
 
         // Missing password file fails.
         let missing = std::env::temp_dir()
             .join(format!("ravn-k8s-missing-{}.txt", uuid::Uuid::now_v7()))
             .display()
             .to_string();
-        assert!(
-            nats_auth(&lookup(&[("NATS_USER", "ravn"), ("NATS_PASSWORD_FILE", &missing)]))
-                .is_err()
-        );
+        assert!(nats_auth(&lookup(&[
+            ("NATS_USER", "ravn"),
+            ("NATS_PASSWORD_FILE", &missing)
+        ]))
+        .is_err());
     }
 
     #[test]
@@ -164,8 +178,14 @@ mod tests {
         ] {
             let err = nats_auth(&lookup(&[single])).unwrap_err();
             let msg = format!("{err:#}");
-            assert!(!msg.contains("super-secret-value"), "error must not leak password");
-            assert!(!msg.contains("file-secret"), "error must not leak password from file");
+            assert!(
+                !msg.contains("super-secret-value"),
+                "error must not leak password"
+            );
+            assert!(
+                !msg.contains("file-secret"),
+                "error must not leak password from file"
+            );
         }
     }
 
@@ -179,7 +199,9 @@ mod tests {
         // Ignores the client's CONNECT line; returns the subject of the first PUB.
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
-            sock.write_all(b"INFO {\"max_payload\":1048576}\r\n").await.unwrap();
+            sock.write_all(b"INFO {\"max_payload\":1048576}\r\n")
+                .await
+                .unwrap();
             let (read, mut write) = sock.into_split();
             let mut lines = tokio::io::BufReader::new(read).lines();
             while let Some(line) = lines.next_line().await.unwrap() {
@@ -203,7 +225,10 @@ mod tests {
             severity: Severity::Warning,
             title: "t".into(),
             category_hints: vec![],
-            payload: Payload::Journald(JournaldPayload { message: "m".into(), ..Default::default() }),
+            payload: Payload::Journald(JournaldPayload {
+                message: "m".into(),
+                ..Default::default()
+            }),
         });
         let publisher = NatsPublisher::connect(&url).await.unwrap();
         publisher.publish(&message).await.unwrap();

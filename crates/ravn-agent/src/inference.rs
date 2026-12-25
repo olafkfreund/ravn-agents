@@ -48,12 +48,17 @@ impl InferenceClient {
             .timeout(timeout)
             .build()
             .unwrap_or_default();
-        Self { endpoint: endpoint.trim_end_matches('/').to_string(), model, http }
+        Self {
+            endpoint: endpoint.trim_end_matches('/').to_string(),
+            model,
+            http,
+        }
     }
 
     /// Best-effort explanation for a single event (#16). `None` on any failure.
     pub async fn explain(&self, event: &Event) -> Option<Explanation> {
-        self.chat(SYSTEM_PROMPT, build_user_prompt(event), 320).await
+        self.chat(SYSTEM_PROMPT, build_user_prompt(event), 320)
+            .await
     }
 
     /// Best-effort batched digest over a window of events (#17). A single
@@ -63,7 +68,8 @@ impl InferenceClient {
         if events.is_empty() {
             return None;
         }
-        self.chat(DIGEST_SYSTEM_PROMPT, build_digest_prompt(events), 512).await
+        self.chat(DIGEST_SYSTEM_PROMPT, build_digest_prompt(events), 512)
+            .await
     }
 
     /// Shared completion path: POST a system+user prompt and parse the reply.
@@ -106,7 +112,12 @@ impl InferenceClient {
         if text.trim().is_empty() {
             return None;
         }
-        Some(Explanation { text, suggested_check, model: self.model.clone(), generated_at: Utc::now() })
+        Some(Explanation {
+            text,
+            suggested_check,
+            model: self.model.clone(),
+            generated_at: Utc::now(),
+        })
     }
 }
 
@@ -124,7 +135,14 @@ pub fn build_digest_prompt(events: &[Event]) -> String {
     use std::fmt::Write;
     let mut s = format!("{} events in this window:\n", events.len());
     for e in events {
-        let _ = writeln!(s, "- [{:?}] {:?} {}: {}", e.severity, e.source(), e.host, e.title);
+        let _ = writeln!(
+            s,
+            "- [{:?}] {:?} {}: {}",
+            e.severity,
+            e.source(),
+            e.host,
+            e.title
+        );
     }
     redact(&s)
 }
@@ -167,7 +185,10 @@ pub fn build_user_prompt(event: &Event) -> String {
             }
         }
         Payload::Auth(p) => {
-            s.push_str(&format!("Action: {} (succeeded: {})\n", p.action, p.succeeded));
+            s.push_str(&format!(
+                "Action: {} (succeeded: {})\n",
+                p.action, p.succeeded
+            ));
             if let Some(u) = &p.user {
                 s.push_str(&format!("User: {u}\n"));
             }
@@ -176,7 +197,10 @@ pub fn build_user_prompt(event: &Event) -> String {
             }
         }
         Payload::Update(p) => {
-            s.push_str(&format!("Update via {}: {:?} -> {:?}\n", p.mechanism, p.from, p.to));
+            s.push_str(&format!(
+                "Update via {}: {:?} -> {:?}\n",
+                p.mechanism, p.from, p.to
+            ));
             if !p.changes.is_empty() {
                 s.push_str("Changes:\n");
                 for line in p.changes.iter().take(20) {
@@ -185,8 +209,15 @@ pub fn build_user_prompt(event: &Event) -> String {
             }
         }
         Payload::KubeWorkload(p) => {
-            let obj = if p.object_kind.is_empty() { String::new() } else { format!("{}/", p.object_kind) };
-            s.push_str(&format!("K8s workload: {}/{obj}{} reason={}\n", p.namespace, p.name, p.reason));
+            let obj = if p.object_kind.is_empty() {
+                String::new()
+            } else {
+                format!("{}/", p.object_kind)
+            };
+            s.push_str(&format!(
+                "K8s workload: {}/{obj}{} reason={}\n",
+                p.namespace, p.name, p.reason
+            ));
             if let Some(container) = &p.container {
                 s.push_str(&format!("Container: {container}\n"));
             }
@@ -324,8 +355,10 @@ mod tests {
             "Fixture-Diff-213",
             "Fixture-Title-213",
         ];
-        let leaked: Vec<&str> =
-            secrets.into_iter().filter(|s| prompts.iter().any(|p| p.contains(s))).collect();
+        let leaked: Vec<&str> = secrets
+            .into_iter()
+            .filter(|s| prompts.iter().any(|p| p.contains(s)))
+            .collect();
         assert!(leaked.is_empty(), "secrets in prompts: {leaked:?}");
         assert!(prompts.iter().all(|p| p.contains("[REDACTED]")));
         assert!(prompts[0].contains("db.internal:5432/app") && prompts[0].contains("app.service"));
@@ -342,7 +375,11 @@ mod tests {
             ..Default::default()
         });
         let prompt = build_user_prompt(&drift);
-        assert!(!prompt.contains("ghp_"), "half a token in the prompt: {}", &prompt[prompt.len() - 40..]);
+        assert!(
+            !prompt.contains("ghp_"),
+            "half a token in the prompt: {}",
+            &prompt[prompt.len() - 40..]
+        );
         assert!(prompt.contains("[REDACTED]"));
     }
 
@@ -367,7 +404,9 @@ mod tests {
 
     #[test]
     fn parses_clean_json() {
-        let (text, check) = parse_explanation(r#"{"explanation":"nginx died","suggested_check":"systemctl status nginx"}"#);
+        let (text, check) = parse_explanation(
+            r#"{"explanation":"nginx died","suggested_check":"systemctl status nginx"}"#,
+        );
         assert_eq!(text, "nginx died");
         assert_eq!(check.as_deref(), Some("systemctl status nginx"));
     }
@@ -415,7 +454,11 @@ mod tests {
         let dir = fixtures_dir().join("prompts");
         let bless = std::env::var_os("RAVN_BLESS").is_some();
         let names = case_names(&dir, ".event.json");
-        assert!(!names.is_empty(), "no prompt fixtures found in {}", dir.display());
+        assert!(
+            !names.is_empty(),
+            "no prompt fixtures found in {}",
+            dir.display()
+        );
 
         for name in names {
             let event_json = std::fs::read_to_string(dir.join(format!("{name}.event.json")))
@@ -445,7 +488,11 @@ mod tests {
     fn fixture_explanations_parse_as_expected() {
         let dir = fixtures_dir().join("explanations");
         let names = case_names(&dir, ".response.txt");
-        assert!(!names.is_empty(), "no explanation fixtures found in {}", dir.display());
+        assert!(
+            !names.is_empty(),
+            "no explanation fixtures found in {}",
+            dir.display()
+        );
 
         for name in names {
             let response = std::fs::read_to_string(dir.join(format!("{name}.response.txt")))

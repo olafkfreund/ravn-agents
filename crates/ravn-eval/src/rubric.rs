@@ -135,7 +135,10 @@ pub fn salient_tokens(event: &Event) -> Vec<String> {
 /// `haystack` is expected to already be lowercased; `needles` are lowercased
 /// here so callers can pass raw anchors.
 fn hits(haystack: &str, needles: &[String]) -> usize {
-    needles.iter().filter(|n| haystack.contains(&n.to_lowercase())).count()
+    needles
+        .iter()
+        .filter(|n| haystack.contains(&n.to_lowercase()))
+        .count()
 }
 
 /// Score an explanation (and optional suggested check) against an event and its
@@ -177,7 +180,9 @@ pub fn score(
         1.0 - (tripped as f64 / reference.forbidden.len() as f64)
     };
 
-    let has_check = suggested_check.map(|c| !c.trim().is_empty()).unwrap_or(false);
+    let has_check = suggested_check
+        .map(|c| !c.trim().is_empty())
+        .unwrap_or(false);
     let check_specificity = if reference.check_keywords.is_empty() {
         f64::from(has_check)
     } else if has_check {

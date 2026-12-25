@@ -184,7 +184,10 @@ fn remediation_records_round_trip_through_core_types() {
     let records: Vec<ravn_core::RemediationRecord> = serde_json::from_value(payload)
         .expect("API remediation payload must parse into core types");
     assert_eq!(records.len(), 3);
-    assert!(matches!(records[2].decision, ravn_core::Decision::Expired { .. }));
+    assert!(matches!(
+        records[2].decision,
+        ravn_core::Decision::Expired { .. }
+    ));
     let pending = records
         .iter()
         .filter(|r| matches!(r.decision, ravn_core::Decision::Pending))

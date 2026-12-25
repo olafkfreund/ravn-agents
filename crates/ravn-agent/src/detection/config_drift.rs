@@ -44,7 +44,12 @@ impl ConfigDriftTap {
     }
 }
 
-fn watch(paths: Vec<PathBuf>, agent_id: Uuid, host: String, tx: Sender<Message>) -> anyhow::Result<()> {
+fn watch(
+    paths: Vec<PathBuf>,
+    agent_id: Uuid,
+    host: String,
+    tx: Sender<Message>,
+) -> anyhow::Result<()> {
     let (raw_tx, raw_rx) = mpsc::channel::<notify::Result<Event>>();
     let mut watcher = notify::recommended_watcher(move |res| {
         let _ = raw_tx.send(res);
@@ -157,7 +162,13 @@ fn evaluate(
         diff,
         extra: Default::default(),
     };
-    Some((payload, FileState { hash: new_hash, text: new_text }))
+    Some((
+        payload,
+        FileState {
+            hash: new_hash,
+            text: new_text,
+        },
+    ))
 }
 
 fn unified_diff(path: &str, old: &str, new: &str) -> String {
@@ -211,7 +222,8 @@ mod tests {
     #[test]
     fn changed_text_produces_a_diff() {
         let (_, old) = evaluate("/etc/sshd_config", None, b"PermitRootLogin yes\n").unwrap();
-        let (p, _) = evaluate("/etc/sshd_config", Some(&old), b"PermitRootLogin no\n").expect("changed");
+        let (p, _) =
+            evaluate("/etc/sshd_config", Some(&old), b"PermitRootLogin no\n").expect("changed");
         assert!(p.old_hash.is_some());
         assert_ne!(p.old_hash.as_deref(), Some(p.new_hash.as_str()));
         let diff = p.diff.expect("diff present");

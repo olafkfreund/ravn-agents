@@ -190,8 +190,9 @@ fn parse_cors_origins(raw: Option<&str>) -> anyhow::Result<Vec<HeaderValue>> {
         .map(str::trim)
         .filter(|origin| !origin.is_empty())
         .map(|origin| {
-            let authority =
-                origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"));
+            let authority = origin
+                .strip_prefix("https://")
+                .or_else(|| origin.strip_prefix("http://"));
             // tower-http compares byte for byte, so an entry a browser never sends is an error.
             anyhow::ensure!(
                 authority.is_some_and(is_host_port),
@@ -223,7 +224,10 @@ fn is_host_port(authority: &str) -> bool {
     };
     // The round trip refuses `+80`, `080` and an empty port; no browser loads a page from port 0.
     host_ok
-        && port.is_none_or(|port| port.parse::<u16>().is_ok_and(|n| n != 0 && n.to_string() == port))
+        && port.is_none_or(|port| {
+            port.parse::<u16>()
+                .is_ok_and(|n| n != 0 && n.to_string() == port)
+        })
 }
 
 /// ServiceAccount `sub` → hosts it may report for; `*` means any host.
@@ -504,19 +508,26 @@ impl Config {
                 ),
             },
         };
-        let ca_pem = match token("RAVN_INGEST_TOKENREVIEW_CA_FILE") {
-            Some(path) => Some(
-                std::fs::read_to_string(&path)
-                    .with_context(|| format!("reading RAVN_INGEST_TOKENREVIEW_CA_FILE at {path}"))?,
-            ),
-            None => None,
-        };
+        let ca_pem =
+            match token("RAVN_INGEST_TOKENREVIEW_CA_FILE") {
+                Some(path) => Some(std::fs::read_to_string(&path).with_context(|| {
+                    format!("reading RAVN_INGEST_TOKENREVIEW_CA_FILE at {path}")
+                })?),
+                None => None,
+            };
         let audience = token("RAVN_INGEST_AUDIENCE").unwrap_or_else(|| "ravn".to_string());
-        Ok(Some(TokenReviewConfig { api_url, bearer, ca_pem, audience }))
+        Ok(Some(TokenReviewConfig {
+            api_url,
+            bearer,
+            ca_pem,
+            audience,
+        }))
     }
 
     /// Assemble portal OIDC config; `None` (disabled) when no issuer is set.
-    fn oidc_from_env(token: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<OidcConfig>> {
+    fn oidc_from_env(
+        token: &impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Option<OidcConfig>> {
         let Some(issuer) = token("RAVN_OIDC_ISSUER") else {
             return Ok(None);
         };
@@ -579,7 +590,12 @@ impl Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(30);
-        Ok(Some(InferenceConfig { endpoint, model, api_key, timeout_secs }))
+        Ok(Some(InferenceConfig {
+            endpoint,
+            model,
+            api_key,
+            timeout_secs,
+        }))
     }
 
     /// Assemble ingest-auth config. Enabled only when the issuer *and* a JWKS
@@ -588,11 +604,16 @@ impl Config {
         token: &impl Fn(&str) -> Option<String>,
     ) -> anyhow::Result<Option<IngestAuthConfig>> {
         let issuer = token("RAVN_INGEST_OIDC_ISSUER");
-        let jwks_source = match (token("RAVN_INGEST_OIDC_JWKS_URL"), token("RAVN_INGEST_OIDC_JWKS_FILE")) {
+        let jwks_source = match (
+            token("RAVN_INGEST_OIDC_JWKS_URL"),
+            token("RAVN_INGEST_OIDC_JWKS_FILE"),
+        ) {
             (Some(url), None) => Some(JwksSource::Url(url)),
             (None, Some(path)) => Some(JwksSource::File(path)),
             (Some(_), Some(_)) => {
-                anyhow::bail!("set only one of RAVN_INGEST_OIDC_JWKS_URL or RAVN_INGEST_OIDC_JWKS_FILE")
+                anyhow::bail!(
+                    "set only one of RAVN_INGEST_OIDC_JWKS_URL or RAVN_INGEST_OIDC_JWKS_FILE"
+                )
             }
             (None, None) => None,
         };
@@ -613,7 +634,9 @@ impl Config {
     /// Assemble enrollment config from the environment. Enrollment is enabled
     /// only when the bootstrap token *and* both CA file paths are set; if some
     /// but not all are present, that's a misconfiguration and we error.
-    fn enroll_from_env(token: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<EnrollConfig>> {
+    fn enroll_from_env(
+        token: &impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Option<EnrollConfig>> {
         // The token may be given inline or, preferably, via a file (a systemd
         // credential) so it never lands in the Nix store or process env.
         let bootstrap = match token("RAVN_ENROLL_TOKEN") {
@@ -671,11 +694,18 @@ mod tests {
     fn event_retention_days_default_zero_and_garbage() {
         assert_eq!(event_retention_days(None).unwrap(), 30);
         for (raw, days) in [("0", 0), ("90", 90), (" 7 ", 7)] {
-            assert_eq!(event_retention_days(Some(raw.into())).unwrap(), days, "{raw:?}");
+            assert_eq!(
+                event_retention_days(Some(raw.into())).unwrap(),
+                days,
+                "{raw:?}"
+            );
         }
         for raw in ["30d", "-1", "1.5"] {
             let error = format!("{:#}", event_retention_days(Some(raw.into())).unwrap_err());
-            assert!(error.contains("RAVN_EVENT_RETENTION_DAYS"), "{raw:?}: {error}");
+            assert!(
+                error.contains("RAVN_EVENT_RETENTION_DAYS"),
+                "{raw:?}: {error}"
+            );
         }
     }
 
@@ -721,10 +751,16 @@ mod tests {
     fn cors_origins_are_validated() {
         assert!(parse_cors_origins(None).unwrap().is_empty());
         assert!(parse_cors_origins(Some("")).unwrap().is_empty());
-        let good = " https://portal.example.com, http://localhost:5173,,http://[::1]:5173,http://[::1] ";
+        let good =
+            " https://portal.example.com, http://localhost:5173,,http://[::1]:5173,http://[::1] ";
         assert_eq!(
             parse_cors_origins(Some(good)).unwrap(),
-            ["https://portal.example.com", "http://localhost:5173", "http://[::1]:5173", "http://[::1]"]
+            [
+                "https://portal.example.com",
+                "http://localhost:5173",
+                "http://[::1]:5173",
+                "http://[::1]"
+            ]
         );
         for bad in [
             "*",
@@ -751,7 +787,9 @@ mod tests {
             let error = parse_cors_origins(Some(bad)).unwrap_err().to_string();
             assert!(error.contains(bad), "{bad}: {error}");
         }
-        let error = parse_cors_origins(Some("https://portal.example.com,*")).unwrap_err().to_string();
+        let error = parse_cors_origins(Some("https://portal.example.com,*"))
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("\"*\""), "{error}");
     }
 
@@ -759,11 +797,17 @@ mod tests {
     fn ingest_allow_parses_and_fails_closed() {
         let parse = |value: &str, enabled| {
             let value = value.to_string();
-            ingest_allow_from_env(&|_: &str| Some(value.clone()).filter(|v| !v.is_empty()), enabled)
+            ingest_allow_from_env(
+                &|_: &str| Some(value.clone()).filter(|v| !v.is_empty()),
+                enabled,
+            )
         };
         let allow = parse("system:serviceaccount:ravn:c=prod, dr ;sa:n=*;", true).unwrap();
         assert_eq!(allow.len(), 2);
-        assert_eq!(allow["system:serviceaccount:ravn:c"], ["prod", "dr"].map(String::from).into());
+        assert_eq!(
+            allow["system:serviceaccount:ravn:c"],
+            ["prod", "dr"].map(String::from).into()
+        );
         assert_eq!(allow["sa:n"], ["*"].map(String::from).into());
         // Split at the first `=` only.
         assert!(parse("a=b=c", true).unwrap()["a"].contains("b=c"));
@@ -775,8 +819,12 @@ mod tests {
         let canonical = format!("id:{}", id.to_lowercase());
         assert_eq!(allow["sa"], ["prod".to_string(), canonical].into());
         // A bad UUID, and an id with no host, would silently do nothing.
-        for bad in ["sa=prod,id:nope", "sa=prod,id:", &format!("sa=id:{id}"),
-            "sa=prod,id:00000000-0000-0000-0000-000000000000"] {
+        for bad in [
+            "sa=prod,id:nope",
+            "sa=prod,id:",
+            &format!("sa=id:{id}"),
+            "sa=prod,id:00000000-0000-0000-0000-000000000000",
+        ] {
             assert!(parse(bad, true).is_err(), "{bad}");
         }
         assert!(parse("", true).is_err(), "required while ingest auth is on");
@@ -791,7 +839,9 @@ mod tests {
         let file = path.display().to_string();
         let auth = |vars: &[(&str, &str)]| {
             nats_auth_from_env(&|k: &str| {
-                vars.iter().find(|(name, _)| *name == k).map(|(_, v)| v.to_string())
+                vars.iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| v.to_string())
             })
         };
         assert_eq!(auth(&[]).unwrap(), None);
@@ -799,7 +849,11 @@ mod tests {
         assert_eq!(plain, Some(("u".into(), "p".into())));
         let from_file = auth(&[("NATS_USER", "u"), ("NATS_PASSWORD_FILE", &file)]).unwrap();
         assert_eq!(from_file, Some(("u".into(), "from-file".into())));
-        for one in [("NATS_USER", "u"), ("NATS_PASSWORD", "p"), ("NATS_PASSWORD_FILE", &file)] {
+        for one in [
+            ("NATS_USER", "u"),
+            ("NATS_PASSWORD", "p"),
+            ("NATS_PASSWORD_FILE", &file),
+        ] {
             assert!(auth(&[one]).is_err(), "{}", one.0);
         }
     }

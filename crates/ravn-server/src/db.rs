@@ -65,7 +65,10 @@ pub async fn migrate(pool: &PgPool) -> anyhow::Result<()> {
 pub async fn ping(pool: &PgPool) -> bool {
     // Bounded: a dead database must not hold a probe for the acquire timeout.
     let query = sqlx::query("SELECT 1").execute(pool);
-    matches!(tokio::time::timeout(std::time::Duration::from_secs(2), query).await, Ok(Ok(_)))
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), query).await,
+        Ok(Ok(_))
+    )
 }
 
 /// Daily partitions kept ready after today.
@@ -96,13 +99,19 @@ pub async fn maintain_event_partitions(
 ) -> anyhow::Result<()> {
     let today = now.date_naive();
     let name = |day: NaiveDate| format!("events_p{}", day.format("%Y%m%d"));
-    let mut tx = pool.begin().await.context("starting event partition maintenance")?;
+    let mut tx = pool
+        .begin()
+        .await
+        .context("starting event partition maintenance")?;
     // A busy table fails this pass; it must not stall ingestion behind waiting DDL.
-    sqlx::query("SET LOCAL lock_timeout = '5s'").execute(&mut *tx).await?;
-    let mine: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1, hashtext(current_schema()))")
-        .bind(EVENT_PARTITION_LOCK)
-        .fetch_one(&mut *tx)
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
         .await?;
+    let mine: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1, hashtext(current_schema()))")
+            .bind(EVENT_PARTITION_LOCK)
+            .fetch_one(&mut *tx)
+            .await?;
     if !mine {
         return Ok(()); // another replica is at it
     }
@@ -117,7 +126,9 @@ pub async fn maintain_event_partitions(
         .map(|ahead| today + Days::new(ahead))
         .filter(|day| !existing.contains(&name(*day)))
         .collect();
-    let cutoff = (retention_days > 0).then(|| today.checked_sub_days(Days::new(retention_days.into()))).flatten();
+    let cutoff = (retention_days > 0)
+        .then(|| today.checked_sub_days(Days::new(retention_days.into())))
+        .flatten();
     // Judged by name only: the catch-all and foreign names are never dropped.
     let expired: Vec<&String> = existing
         .iter()
@@ -170,7 +181,9 @@ pub async fn maintain_event_partitions(
             tracing::info!(removed, "expired events removed from the catch-all");
         }
     }
-    tx.commit().await.context("committing event partition maintenance")
+    tx.commit()
+        .await
+        .context("committing event partition maintenance")
 }
 
 /// Persist a message. Idempotent: a duplicate `(id, occurred_at)` is ignored.
@@ -409,11 +422,13 @@ pub async fn agent_token_hash_for<'e>(
     pool: impl PgExecutor<'e>,
     id: Uuid,
 ) -> anyhow::Result<Option<Vec<u8>>> {
-    Ok(sqlx::query_scalar("SELECT agent_token_hash FROM agents WHERE agent_id = $1")
-        .bind(id)
-        .fetch_optional(pool)
-        .await?
-        .flatten())
+    Ok(
+        sqlx::query_scalar("SELECT agent_token_hash FROM agents WHERE agent_id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?
+            .flatten(),
+    )
 }
 
 pub async fn set_agent_token_hash<'e>(
@@ -434,20 +449,21 @@ pub async fn agent_for_token_hash(
     pool: &PgPool,
     hash: &[u8],
 ) -> anyhow::Result<Option<(String, String)>> {
-    Ok(sqlx::query_as("SELECT agent_id::text, host FROM agents WHERE agent_token_hash = $1")
-        .bind(hash)
-        .fetch_optional(pool)
-        .await?)
+    Ok(
+        sqlx::query_as("SELECT agent_id::text, host FROM agents WHERE agent_token_hash = $1")
+            .bind(hash)
+            .fetch_optional(pool)
+            .await?,
+    )
 }
 
 /// All registered agents with status and labels.
 pub async fn list_agents(pool: &PgPool) -> anyhow::Result<Vec<Agent>> {
-    let rows = sqlx::query_as::<_, AgentRow>(&format!(
-        "SELECT {AGENT_COLUMNS} FROM agents ORDER BY host"
-    ))
-    .fetch_all(pool)
-    .await
-    .context("listing agents")?;
+    let rows =
+        sqlx::query_as::<_, AgentRow>(&format!("SELECT {AGENT_COLUMNS} FROM agents ORDER BY host"))
+            .fetch_all(pool)
+            .await
+            .context("listing agents")?;
 
     let labels = sqlx::query_as::<_, LabelRow>("SELECT agent_id, key, value FROM agent_labels")
         .fetch_all(pool)
@@ -456,7 +472,10 @@ pub async fn list_agents(pool: &PgPool) -> anyhow::Result<Vec<Agent>> {
 
     let mut by_agent: BTreeMap<Uuid, BTreeMap<String, String>> = BTreeMap::new();
     for l in labels {
-        by_agent.entry(l.agent_id).or_default().insert(l.key, l.value);
+        by_agent
+            .entry(l.agent_id)
+            .or_default()
+            .insert(l.key, l.value);
     }
 
     let now = Utc::now();
@@ -637,10 +656,16 @@ pub async fn list_categories(pool: &PgPool) -> anyhow::Result<Vec<CategoryDimens
     let mut dims: Vec<CategoryDimension> = Vec::new();
     for (key, value, count) in rows {
         match dims.last_mut() {
-            Some(d) if d.key == key => d.values.push(CategoryValue { value, agent_count: count }),
+            Some(d) if d.key == key => d.values.push(CategoryValue {
+                value,
+                agent_count: count,
+            }),
             _ => dims.push(CategoryDimension {
                 key,
-                values: vec![CategoryValue { value, agent_count: count }],
+                values: vec![CategoryValue {
+                    value,
+                    agent_count: count,
+                }],
             }),
         }
     }
@@ -718,7 +743,11 @@ pub async fn topology(pool: &PgPool, group_by: Option<&str>) -> anyhow::Result<T
     let mut grouped: BTreeMap<String, Vec<TopologyNode>> = BTreeMap::new();
     for a in &agents {
         let group_key = match group_by {
-            Some(k) => a.labels.get(k).cloned().unwrap_or_else(|| "ungrouped".to_string()),
+            Some(k) => a
+                .labels
+                .get(k)
+                .cloned()
+                .unwrap_or_else(|| "ungrouped".to_string()),
             None => "all".to_string(),
         };
         grouped.entry(group_key).or_default().push(TopologyNode {
@@ -774,10 +803,10 @@ struct RemediationRow {
 impl RemediationRow {
     /// Reconstruct the full [`RemediationRecord`] from stored JSON columns.
     fn into_record(self) -> anyhow::Result<RemediationRecord> {
-        let proposal: RemediationProposal = serde_json::from_value(self.proposal)
-            .context("deserializing proposal JSON")?;
-        let decision: Decision = serde_json::from_value(self.decision_json)
-            .context("deserializing decision JSON")?;
+        let proposal: RemediationProposal =
+            serde_json::from_value(self.proposal).context("deserializing proposal JSON")?;
+        let decision: Decision =
+            serde_json::from_value(self.decision_json).context("deserializing decision JSON")?;
         let result: Option<ActionResult> = self
             .result_json
             .map(serde_json::from_value)
@@ -981,7 +1010,11 @@ pub async fn proposal_closed(
     .fetch_one(pool)
     .await
     .context("reading decision state")?;
-    Ok(if pending { None } else { Some(not_pending(pool, proposal_id).await?) })
+    Ok(if pending {
+        None
+    } else {
+        Some(not_pending(pool, proposal_id).await?)
+    })
 }
 
 /// Insert the record row. `false` if this proposal already has one.
@@ -1090,7 +1123,9 @@ pub async fn insert_auto_approved_remediation(
     envelope: &CommandEnvelope,
     fault_signature: &str,
 ) -> anyhow::Result<bool> {
-    let decision = Decision::Approved { by: envelope.approval_ref.clone() };
+    let decision = Decision::Approved {
+        by: envelope.approval_ref.clone(),
+    };
     let mut tx = pool.begin().await?;
     // `FOR SHARE` holds a concurrent control change back until this commits.
     let allowed: Option<bool> = sqlx::query_scalar(
@@ -1105,7 +1140,14 @@ pub async fn insert_auto_approved_remediation(
         return Ok(false);
     }
     if !claim_fault(&mut tx, dedup_key, proposal).await?
-        || !insert_record(&mut tx, proposal, &decision, Some(envelope), fault_signature).await?
+        || !insert_record(
+            &mut tx,
+            proposal,
+            &decision,
+            Some(envelope),
+            fault_signature,
+        )
+        .await?
     {
         return Ok(false);
     }
@@ -1128,7 +1170,9 @@ pub async fn approve_remediation(
     envelope: &CommandEnvelope,
     proposal_ttl_secs: i64,
 ) -> anyhow::Result<Decided> {
-    let decision = Decision::Approved { by: envelope.approval_ref.clone() };
+    let decision = Decision::Approved {
+        by: envelope.approval_ref.clone(),
+    };
     let mut tx = pool.begin().await?;
     // `FOR SHARE` holds a concurrent freeze back until this approval commits.
     let frozen: Option<bool> =
@@ -1173,8 +1217,14 @@ pub async fn approve_remediation(
     let key = (proposal_id, created_at);
     release_fault(&mut tx, proposal_id).await?;
     let detail = serde_json::to_value(&decision)?;
-    append_transition(&mut tx, key, "approved", approver(&envelope.approval_ref), Some(detail))
-        .await?;
+    append_transition(
+        &mut tx,
+        key,
+        "approved",
+        approver(&envelope.approval_ref),
+        Some(detail),
+    )
+    .await?;
     enqueue_command(&mut tx, key, envelope).await?;
     tx.commit().await?;
     Ok(Decided::Done)
@@ -1187,7 +1237,11 @@ pub async fn reject_remediation(
     actor: &str,
     reason: Option<String>,
 ) -> anyhow::Result<Decided> {
-    let decision = Decision::Rejected { by: actor.to_string(), at: Utc::now(), reason };
+    let decision = Decision::Rejected {
+        by: actor.to_string(),
+        at: Utc::now(),
+        reason,
+    };
     let mut tx = pool.begin().await?;
     let created_at: Option<DateTime<Utc>> = sqlx::query_scalar(
         r#"
@@ -1213,7 +1267,14 @@ pub async fn reject_remediation(
     };
     release_fault(&mut tx, proposal_id).await?;
     let detail = serde_json::to_value(&decision)?;
-    append_transition(&mut tx, (proposal_id, created_at), "rejected", actor, Some(detail)).await?;
+    append_transition(
+        &mut tx,
+        (proposal_id, created_at),
+        "rejected",
+        actor,
+        Some(detail),
+    )
+    .await?;
     tx.commit().await?;
     Ok(Decided::Done)
 }
@@ -1551,14 +1612,23 @@ mod tests {
     fn decision_state_tags_are_correct() {
         assert_eq!(decision_state_tag(&Decision::Pending), "pending");
         assert_eq!(
-            decision_state_tag(&Decision::Approved { by: ApprovalRef::PolicyAuto }),
+            decision_state_tag(&Decision::Approved {
+                by: ApprovalRef::PolicyAuto
+            }),
             "approved"
         );
         assert_eq!(
-            decision_state_tag(&Decision::Rejected { by: "x".into(), at: Utc::now(), reason: None }),
+            decision_state_tag(&Decision::Rejected {
+                by: "x".into(),
+                at: Utc::now(),
+                reason: None
+            }),
             "rejected"
         );
-        assert_eq!(decision_state_tag(&Decision::Expired { at: Utc::now() }), "expired");
+        assert_eq!(
+            decision_state_tag(&Decision::Expired { at: Utc::now() }),
+            "expired"
+        );
     }
 
     /// A pool on a new schema of the live database: these tests replace and
@@ -1571,7 +1641,9 @@ mod tests {
             .await
             .unwrap();
         let separator = if url.contains('?') { '&' } else { '?' };
-        connect(&format!("{url}{separator}options[search_path]={schema}")).await.unwrap()
+        connect(&format!("{url}{separator}options[search_path]={schema}"))
+            .await
+            .unwrap()
     }
 
     /// `at` is an SQL expression, such as `now()` or `'2030-06-17 08:00+00'`.
@@ -1600,7 +1672,10 @@ mod tests {
     /// midnight cannot fail.
     async fn upgraded() -> (PgPool, NaiveDate) {
         let pool = own_schema().await;
-        sqlx::raw_sql(include_str!("../migrations/0001_events.sql")).execute(&pool).await.unwrap();
+        sqlx::raw_sql(include_str!("../migrations/0001_events.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
         event_at(&pool, "old", "now() - interval '400 days'").await;
         event_at(&pool, "today", "now()").await;
         event_at(&pool, "ahead", "now() + interval '40 days'").await;
@@ -1612,11 +1687,23 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(bounds.len(), 2, "the catch-all was not converted: {bounds:?}");
-        assert_eq!(bounds[0], ("events_default".to_string(), "DEFAULT".to_string()));
+        assert_eq!(
+            bounds.len(),
+            2,
+            "the catch-all was not converted: {bounds:?}"
+        );
+        assert_eq!(
+            bounds[0],
+            ("events_default".to_string(), "DEFAULT".to_string())
+        );
         let (legacy, bound) = &bounds[1];
-        assert!(bound.starts_with("FOR VALUES FROM (MINVALUE) TO ("), "{bound}");
-        let day = legacy.strip_prefix("events_p").expect("named like a daily partition");
+        assert!(
+            bound.starts_with("FOR VALUES FROM (MINVALUE) TO ("),
+            "{bound}"
+        );
+        let day = legacy
+            .strip_prefix("events_p")
+            .expect("named like a daily partition");
         (pool, NaiveDate::parse_from_str(day, "%Y%m%d").unwrap())
     }
 
@@ -1664,7 +1751,10 @@ mod tests {
 
     #[test]
     fn event_partitions_are_judged_by_strict_names() {
-        assert_eq!(event_partition_day("events_p20300615"), NaiveDate::from_ymd_opt(2030, 6, 15));
+        assert_eq!(
+            event_partition_day("events_p20300615"),
+            NaiveDate::from_ymd_opt(2030, 6, 15)
+        );
         for name in [
             "events_default",
             "events_p2030615",
@@ -1693,24 +1783,42 @@ mod tests {
             .unwrap()
         };
         let others = other_tables().await;
-        let days = |days: &[&str]| days.iter().map(|day| format!("events_p{day}")).collect::<Vec<_>>();
+        let days = |days: &[&str]| {
+            days.iter()
+                .map(|day| format!("events_p{day}"))
+                .collect::<Vec<_>>()
+        };
 
         event_at(&pool, "expired", "'2030-05-15 23:59:59+00'").await;
         event_at(&pool, "gap", "'2030-06-01 12:00+00'").await;
         event_at(&pool, "ahead", "'2030-06-17 08:00+00'").await;
         event_at(&pool, "far", "'2030-08-01 08:00+00'").await;
-        maintain_event_partitions(&pool, 30, noon("2030-06-15")).await.unwrap();
-        assert_eq!(daily_partitions(&pool).await, days(&["20300615", "20300616", "20300617"]));
+        maintain_event_partitions(&pool, 30, noon("2030-06-15"))
+            .await
+            .unwrap();
+        assert_eq!(
+            daily_partitions(&pool).await,
+            days(&["20300615", "20300616", "20300617"])
+        );
         assert_eq!(
             placement(&pool).await,
-            ["ahead@events_p20300617", "far@events_default", "gap@events_default"]
+            [
+                "ahead@events_p20300617",
+                "far@events_default",
+                "gap@events_default"
+            ]
         );
 
         // A second pass changes nothing; new events go to their day's partition.
         event_at(&pool, "today", "'2030-06-15 13:00+00'").await;
         event_at(&pool, "cutoff", "'2030-06-16 00:00+00'").await;
-        maintain_event_partitions(&pool, 30, noon("2030-06-15")).await.unwrap();
-        assert_eq!(daily_partitions(&pool).await, days(&["20300615", "20300616", "20300617"]));
+        maintain_event_partitions(&pool, 30, noon("2030-06-15"))
+            .await
+            .unwrap();
+        assert_eq!(
+            daily_partitions(&pool).await,
+            days(&["20300615", "20300616", "20300617"])
+        );
         assert_eq!(
             placement(&pool).await,
             [
@@ -1723,29 +1831,42 @@ mod tests {
         );
 
         // A month on: the day before the cutoff goes, the cutoff day stays.
-        maintain_event_partitions(&pool, 30, noon("2030-07-16")).await.unwrap();
+        maintain_event_partitions(&pool, 30, noon("2030-07-16"))
+            .await
+            .unwrap();
         assert_eq!(
             daily_partitions(&pool).await,
             days(&["20300616", "20300617", "20300716", "20300717", "20300718"])
         );
-        let kept = ["ahead@events_p20300617", "cutoff@events_p20300616", "far@events_default"];
+        let kept = [
+            "ahead@events_p20300617",
+            "cutoff@events_p20300616",
+            "far@events_default",
+        ];
         assert_eq!(placement(&pool).await, kept);
 
         // 0 keeps everything, a year later too.
-        maintain_event_partitions(&pool, 0, noon("2031-07-16")).await.unwrap();
+        maintain_event_partitions(&pool, 0, noon("2031-07-16"))
+            .await
+            .unwrap();
         assert_eq!(
             daily_partitions(&pool).await,
-            days(&["20300616", "20300617", "20300716", "20300717", "20300718", "20310716", "20310717", "20310718"])
+            days(&[
+                "20300616", "20300617", "20300716", "20300717", "20300718", "20310716", "20310717",
+                "20310718"
+            ])
         );
         assert_eq!(placement(&pool).await, kept);
 
         // An event that waited in the catch-all moves into its day's partition.
-        maintain_event_partitions(&pool, 30, noon("2030-07-31")).await.unwrap();
+        maintain_event_partitions(&pool, 30, noon("2030-07-31"))
+            .await
+            .unwrap();
         assert_eq!(
             daily_partitions(&pool).await,
             days(&[
-                "20300716", "20300717", "20300718", "20300731", "20300801", "20300802", "20310716", "20310717",
-                "20310718"
+                "20300716", "20300717", "20300718", "20300731", "20300801", "20300802", "20310716",
+                "20310717", "20310718"
             ])
         );
         assert_eq!(placement(&pool).await, ["far@events_p20300801"]);
@@ -1785,10 +1906,15 @@ mod tests {
         // A reader holds the parent: the pass fails at `lock_timeout` (5 s)
         // and leaves nothing behind.
         let mut reader = pool.begin().await.unwrap();
-        sqlx::query("LOCK TABLE ONLY events IN ACCESS SHARE MODE").execute(&mut *reader).await.unwrap();
+        sqlx::query("LOCK TABLE ONLY events IN ACCESS SHARE MODE")
+            .execute(&mut *reader)
+            .await
+            .unwrap();
         let pass = maintain_event_partitions(&pool, 30, now);
         let pass = tokio::time::timeout(std::time::Duration::from_secs(20), pass).await;
-        assert!(pass.expect("the pass waits for the reader without a bound").is_err());
+        assert!(pass
+            .expect("the pass waits for the reader without a bound")
+            .is_err());
         assert!(daily_partitions(&pool).await.is_empty());
         reader.rollback().await.unwrap();
 

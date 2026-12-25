@@ -26,7 +26,9 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt().with_env_filter(EnvFilter::from_default_env()).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env())
+        .init();
 
     let socket =
         std::env::var("RAVN_ACTUATOR_SOCKET").unwrap_or_else(|_| "/run/ravn/actuator.sock".into());
@@ -34,8 +36,10 @@ async fn main() -> anyhow::Result<()> {
 
     // Prefer the pinned keyring file (rotation-aware, #150); fall back to the
     // single advertised pubkey for backward compatibility.
-    let keyring_path: Option<PathBuf> =
-        std::env::var("RAVN_COMMAND_KEYRING").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let keyring_path: Option<PathBuf> = std::env::var("RAVN_COMMAND_KEYRING")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
 
     let pubkey_b64 = std::env::var("RAVN_COMMAND_PUBKEY").ok();
     let initial = load_initial_keyring(keyring_path.as_deref(), pubkey_b64.as_deref())?;
@@ -110,8 +114,14 @@ mod tests {
     #[test]
     fn parse_allowed_uid_handles_unset_valid_and_invalid() {
         assert_eq!(parse_allowed_uid(None).unwrap(), None);
-        assert_eq!(parse_allowed_uid(Some(OsString::from("0"))).unwrap(), Some(0));
-        assert_eq!(parse_allowed_uid(Some(OsString::from("1000"))).unwrap(), Some(1000));
+        assert_eq!(
+            parse_allowed_uid(Some(OsString::from("0"))).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            parse_allowed_uid(Some(OsString::from("1000"))).unwrap(),
+            Some(1000)
+        );
 
         for bad in ["", "ravn", "-1", "4294967296", " 1000"] {
             assert!(
@@ -140,17 +150,27 @@ mod tests {
 
         // Missing file falls back to RAVN_COMMAND_PUBKEY.
         let ring = load_initial_keyring(Some(&missing), Some(&fallback_b64)).unwrap();
-        assert_eq!(ring.default_kid(), Some(key_id(&fallback.verifying_key()).as_str()));
+        assert_eq!(
+            ring.default_kid(),
+            Some(key_id(&fallback.verifying_key()).as_str())
+        );
 
         // Untrusted (0o666) file fails startup instead of falling back.
         let attacker = generate_signing_key();
         let untrusted =
             std::env::temp_dir().join(format!("ravn-startup-untrusted-{}.json", Uuid::now_v7()));
-        std::fs::write(&untrusted, Keyring::single(attacker.verifying_key()).to_json()).unwrap();
+        std::fs::write(
+            &untrusted,
+            Keyring::single(attacker.verifying_key()).to_json(),
+        )
+        .unwrap();
         std::fs::set_permissions(&untrusted, std::fs::Permissions::from_mode(0o666)).unwrap();
 
         let err = load_initial_keyring(Some(&untrusted), Some(&fallback_b64));
         let _ = std::fs::remove_file(&untrusted);
-        assert!(err.is_err(), "untrusted keyring file must fail startup instead of falling back");
+        assert!(
+            err.is_err(),
+            "untrusted keyring file must fail startup instead of falling back"
+        );
     }
 }

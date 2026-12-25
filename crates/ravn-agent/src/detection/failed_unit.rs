@@ -77,7 +77,8 @@ impl FailedUnitTap {
             // So the control plane shows detection is down; `poll` reports the recovery.
             if report {
                 let message = format!("failed-unit tap stopped, retrying: {error}");
-                let event = self.tap_event(Severity::Error, 3, "failed-unit detection is down", message);
+                let event =
+                    self.tap_event(Severity::Error, 3, "failed-unit detection is down", message);
                 if tx.send(Message::new(event)).await.is_err() {
                     return;
                 }
@@ -91,7 +92,12 @@ impl FailedUnitTap {
     }
 
     /// One bus connection: connect, then poll until it fails or the receiver is gone.
-    async fn poll(&self, tx: &Sender<Message>, tracker: &mut GraceTracker, retry: &mut Retry) -> anyhow::Result<()> {
+    async fn poll(
+        &self,
+        tx: &Sender<Message>,
+        tracker: &mut GraceTracker,
+        retry: &mut Retry,
+    ) -> anyhow::Result<()> {
         let conn = if self.user_bus {
             Connection::session().await
         } else {
@@ -99,7 +105,9 @@ impl FailedUnitTap {
         }
         .context("connecting to D-Bus")?;
 
-        let manager = ManagerProxy::new(&conn).await.context("systemd manager proxy")?;
+        let manager = ManagerProxy::new(&conn)
+            .await
+            .context("systemd manager proxy")?;
         let mut ticker = tokio::time::interval(self.poll_interval);
         tracing::info!(
             user_bus = self.user_bus,
@@ -120,7 +128,12 @@ impl FailedUnitTap {
             if retry.polled(healthy_since.get_or_insert_with(Instant::now).elapsed()) {
                 tracing::info!("failed-unit tap recovered");
                 let message = "failed-unit tap polling again".to_string();
-                let event = self.tap_event(Severity::Info, 6, "failed-unit detection recovered", message);
+                let event = self.tap_event(
+                    Severity::Info,
+                    6,
+                    "failed-unit detection recovered",
+                    message,
+                );
                 if tx.send(Message::new(event)).await.is_err() {
                     return Ok(());
                 }
@@ -177,7 +190,13 @@ impl FailedUnitTap {
         }
     }
 
-    fn build_event(&self, unit: &str, result: String, recent_log: Vec<String>, active_state: &str) -> Event {
+    fn build_event(
+        &self,
+        unit: &str,
+        result: String,
+        recent_log: Vec<String>,
+        active_state: &str,
+    ) -> Event {
         let now = Utc::now();
         let mut payload = FailedUnitPayload {
             unit: unit.to_string(),
@@ -224,7 +243,9 @@ impl Retry {
     /// healthy run a single lost connection that reconnects raises no event.
     fn failed(&mut self, base: Duration) -> (Duration, bool) {
         self.failures += 1;
-        let delay = base.saturating_mul(1 << (self.failures - 1).min(16)).min(RETRY_MAX);
+        let delay = base
+            .saturating_mul(1 << (self.failures - 1).min(16))
+            .min(RETRY_MAX);
         let report = self.failures >= 2 && !self.down;
         self.down |= report;
         (delay, report)
@@ -339,7 +360,14 @@ mod tests {
             .collect();
         assert_eq!(
             got,
-            vec![(5, false), (10, true), (20, false), (40, false), (60, false), (60, false)]
+            vec![
+                (5, false),
+                (10, true),
+                (20, false),
+                (40, false),
+                (60, false),
+                (60, false)
+            ]
         );
         // A connection that polled long enough ends the outage: start over, report again.
         assert!(r.polled(HEALTHY_RUN));
@@ -371,7 +399,18 @@ mod tests {
         assert_eq!(r.failed(base), (secs(5), false));
     }
 
-    type UnitRow = (String, String, String, String, String, String, OwnedObjectPath, u32, String, OwnedObjectPath);
+    type UnitRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        OwnedObjectPath,
+        u32,
+        String,
+        OwnedObjectPath,
+    );
 
     /// The two calls the tap makes, served on one connection without a bus daemon.
     struct FakeBus;
@@ -400,7 +439,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir); // left by a failed run of a process with this pid
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("bus");
-        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", socket.display()));
+        std::env::set_var(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}", socket.display()),
+        );
         let tap = FailedUnitTap {
             agent_id: Uuid::now_v7(),
             host: "host-1".into(),
@@ -422,7 +464,9 @@ mod tests {
         // The whole chain, not only the top context.
         assert!(p.message.contains("connecting to D-Bus: "), "{}", p.message);
         // Later failures of the same outage are retried but not reported again.
-        assert!(tokio::time::timeout(Duration::from_millis(300), rx.recv()).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .is_err());
         assert!(!task.is_finished(), "the tap must keep retrying");
 
         // The bus comes back: one recovery event.
@@ -501,7 +545,11 @@ mod tests {
         assert_eq!(t.observe(&set(&["a.service"]), t0, Duration::ZERO).len(), 1);
         // Next poll, still failed -> no re-emit.
         assert!(t
-            .observe(&set(&["a.service"]), t0 + Duration::from_secs(5), Duration::ZERO)
+            .observe(
+                &set(&["a.service"]),
+                t0 + Duration::from_secs(5),
+                Duration::ZERO
+            )
             .is_empty());
     }
 
@@ -513,9 +561,13 @@ mod tests {
         // Seen failed, but inside the grace window -> not yet emitted.
         assert!(t.observe(&set(&["flap.service"]), t0, grace).is_empty());
         // Recovered before the window elapsed -> dropped, never emitted.
-        assert!(t.observe(&set(&[]), t0 + Duration::from_secs(5), grace).is_empty());
+        assert!(t
+            .observe(&set(&[]), t0 + Duration::from_secs(5), grace)
+            .is_empty());
         // And nothing fires later either — the timer was cleared on recovery.
-        assert!(t.observe(&set(&[]), t0 + Duration::from_secs(30), grace).is_empty());
+        assert!(t
+            .observe(&set(&[]), t0 + Duration::from_secs(30), grace)
+            .is_empty());
     }
 
     #[test]
@@ -544,16 +596,20 @@ mod tests {
         let t0 = Instant::now();
         assert!(t.observe(&set(&["svc.service"]), t0, grace).is_empty());
         assert_eq!(
-            t.observe(&set(&["svc.service"]), t0 + Duration::from_secs(10), grace).len(),
+            t.observe(&set(&["svc.service"]), t0 + Duration::from_secs(10), grace)
+                .len(),
             1
         );
         // Recovers, then fails again -> a fresh grace window, emits again after it.
-        assert!(t.observe(&set(&[]), t0 + Duration::from_secs(15), grace).is_empty());
+        assert!(t
+            .observe(&set(&[]), t0 + Duration::from_secs(15), grace)
+            .is_empty());
         assert!(t
             .observe(&set(&["svc.service"]), t0 + Duration::from_secs(20), grace)
             .is_empty());
         assert_eq!(
-            t.observe(&set(&["svc.service"]), t0 + Duration::from_secs(30), grace).len(),
+            t.observe(&set(&["svc.service"]), t0 + Duration::from_secs(30), grace)
+                .len(),
             1
         );
     }

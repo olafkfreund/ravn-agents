@@ -62,7 +62,10 @@ pub fn verifying_key_to_b64(key: &VerifyingKey) -> String {
 /// Decode a base64 public key pinned by an agent.
 pub fn verifying_key_from_b64(s: &str) -> Result<VerifyingKey, KeyError> {
     let bytes = B64.decode(s.trim()).map_err(|_| KeyError::BadEncoding)?;
-    let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| KeyError::BadLength)?;
+    let arr: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| KeyError::BadLength)?;
     VerifyingKey::from_bytes(&arr).map_err(|_| KeyError::BadKey)
 }
 
@@ -74,7 +77,10 @@ pub fn signing_key_to_b64(key: &SigningKey) -> String {
 /// Decode a base64 private key loaded at startup.
 pub fn signing_key_from_b64(s: &str) -> Result<SigningKey, KeyError> {
     let bytes = B64.decode(s.trim()).map_err(|_| KeyError::BadEncoding)?;
-    let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| KeyError::BadLength)?;
+    let arr: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| KeyError::BadLength)?;
     Ok(SigningKey::from_bytes(&arr))
 }
 
@@ -134,9 +140,13 @@ pub fn verify_envelope_with(
 /// Validate just the Ed25519 signature against `key` (no expiry check).
 fn verify_signature(key: &VerifyingKey, env: &CommandEnvelope) -> Result<(), VerifyError> {
     let sig_b64 = env.sig.as_deref().ok_or(VerifyError::MissingSignature)?;
-    let sig_bytes = B64.decode(sig_b64.trim()).map_err(|_| VerifyError::BadEncoding)?;
-    let sig_arr: [u8; 64] =
-        sig_bytes.as_slice().try_into().map_err(|_| VerifyError::BadEncoding)?;
+    let sig_bytes = B64
+        .decode(sig_b64.trim())
+        .map_err(|_| VerifyError::BadEncoding)?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| VerifyError::BadEncoding)?;
     let signature = Signature::from_bytes(&sig_arr);
     key.verify(&env.signing_payload(), &signature)
         .map_err(|_| VerifyError::BadSignature)
@@ -173,7 +183,11 @@ impl Keyring {
         let kid = key_id(&key);
         let mut keys = BTreeMap::new();
         keys.insert(kid.clone(), key);
-        Self { keys, default_kid: Some(kid), issued_at: 0 }
+        Self {
+            keys,
+            default_kid: Some(kid),
+            issued_at: 0,
+        }
     }
 
     /// Add (or replace) a trusted key, returning its `kid`. Does not change which
@@ -235,8 +249,11 @@ impl Keyring {
     /// Serialize to the wire/disk JSON document the control plane publishes and
     /// agents pin: `{ "active_kid": "...", "keys": { kid: pubkey_b64, ... } }`.
     pub fn to_json(&self) -> String {
-        let keys: BTreeMap<&String, String> =
-            self.keys.iter().map(|(k, v)| (k, verifying_key_to_b64(v))).collect();
+        let keys: BTreeMap<&String, String> = self
+            .keys
+            .iter()
+            .map(|(k, v)| (k, verifying_key_to_b64(v)))
+            .collect();
         let doc = serde_json::json!({
             "active_kid": self.default_kid,
             "keys": keys,
@@ -287,13 +304,21 @@ impl Keyring {
     pub fn verify_update(&self, json: &str) -> Result<Keyring, VerifyError> {
         let (next, sig_b64) = parse_keyring_doc(json).map_err(|_| VerifyError::BadEncoding)?;
         let sig_b64 = sig_b64.ok_or(VerifyError::MissingSignature)?;
-        let sig_bytes = B64.decode(sig_b64.trim()).map_err(|_| VerifyError::BadEncoding)?;
-        let sig_arr: [u8; 64] =
-            sig_bytes.as_slice().try_into().map_err(|_| VerifyError::BadEncoding)?;
+        let sig_bytes = B64
+            .decode(sig_b64.trim())
+            .map_err(|_| VerifyError::BadEncoding)?;
+        let sig_arr: [u8; 64] = sig_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| VerifyError::BadEncoding)?;
         let signature = Signature::from_bytes(&sig_arr);
 
         let payload = keyring_signing_payload(&next, next.issued_at);
-        if !self.keys.values().any(|k| k.verify(&payload, &signature).is_ok()) {
+        if !self
+            .keys
+            .values()
+            .any(|k| k.verify(&payload, &signature).is_ok())
+        {
             return Err(VerifyError::BadSignature);
         }
         if next.issued_at < self.issued_at {
@@ -314,7 +339,11 @@ fn keyring_signing_payload(ring: &Keyring, issued_at: i64) -> Vec<u8> {
     }
     let payload = Payload {
         active_kid: ring.default_kid.as_deref(),
-        keys: ring.keys.iter().map(|(k, v)| (k.as_str(), verifying_key_to_b64(v))).collect(),
+        keys: ring
+            .keys
+            .iter()
+            .map(|(k, v)| (k.as_str(), verifying_key_to_b64(v)))
+            .collect(),
         issued_at,
     };
     let mut out = Vec::from(KEYRING_SIG_DOMAIN);
@@ -346,7 +375,14 @@ fn parse_keyring_doc(s: &str) -> Result<(Keyring, Option<String>), KeyError> {
         Some(_) => return Err(KeyError::BadKey),
         None => None,
     };
-    Ok((Keyring { keys, default_kid, issued_at: doc.issued_at }, doc.sig))
+    Ok((
+        Keyring {
+            keys,
+            default_kid,
+            issued_at: doc.issued_at,
+        },
+        doc.sig,
+    ))
 }
 
 /// Failure decoding or constructing a key.
@@ -416,7 +452,9 @@ mod tests {
         let a = new_agent_token();
         let b = new_agent_token();
         assert_eq!(a.len(), 64);
-        assert!(a.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+        assert!(a
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
         assert!(a != b);
         assert_eq!(agent_token_hash(&a), agent_token_hash(&a));
         assert_ne!(agent_token_hash(&a), agent_token_hash(&b));
@@ -431,7 +469,9 @@ mod tests {
             template_version: 3,
             risk_tier: RiskTier::Safe,
             preconditions: vec![],
-            steps: vec![Capability::RestartUnit { unit: "nginx.service".into() }],
+            steps: vec![Capability::RestartUnit {
+                unit: "nginx.service".into(),
+            }],
             verify: None,
             rollback: ravn_core::Rollback::None,
             approval_ref: ApprovalRef::PolicyAuto,
@@ -458,7 +498,9 @@ mod tests {
         let mut env = envelope(Utc::now() + Duration::minutes(5));
         sign_envelope(&key, &mut env);
         // Mutate a signed field after signing.
-        env.steps = vec![Capability::RestartUnit { unit: "evil.service".into() }];
+        env.steps = vec![Capability::RestartUnit {
+            unit: "evil.service".into(),
+        }];
         assert_eq!(
             verify_envelope(&key.verifying_key(), &env, Utc::now()).unwrap_err(),
             VerifyError::BadSignature
@@ -521,7 +563,10 @@ mod tests {
         let key = generate_signing_key();
         let mut env = envelope(Utc::now() + Duration::minutes(5));
         sign_envelope(&key, &mut env);
-        assert_eq!(env.kid.as_deref(), Some(key_id(&key.verifying_key()).as_str()));
+        assert_eq!(
+            env.kid.as_deref(),
+            Some(key_id(&key.verifying_key()).as_str())
+        );
     }
 
     #[test]
@@ -625,7 +670,10 @@ mod tests {
         assert_eq!(back.len(), 2);
         assert_eq!(back.default_kid(), Some(new_kid.as_str()));
         assert_eq!(back.get(&new_kid), Some(&new.verifying_key()));
-        assert_eq!(back.get(&key_id(&old.verifying_key())), Some(&old.verifying_key()));
+        assert_eq!(
+            back.get(&key_id(&old.verifying_key())),
+            Some(&old.verifying_key())
+        );
     }
 
     #[test]
@@ -662,7 +710,10 @@ mod tests {
         assert_eq!(updated.default_kid(), Some(new_kid.as_str()));
         assert_eq!(updated.len(), 2);
         assert_eq!(updated.get(&new_kid), Some(&new.verifying_key()));
-        assert_eq!(updated.get(&key_id(&old.verifying_key())), Some(&old.verifying_key()));
+        assert_eq!(
+            updated.get(&key_id(&old.verifying_key())),
+            Some(&old.verifying_key())
+        );
 
         // Same issued_at is accepted (>= pinned).
         let same_ts = updated.verify_update(&json).unwrap();
@@ -737,7 +788,10 @@ mod tests {
         assert_eq!(pinned.issued_at(), 200);
 
         let older_json = base.to_signed_json(&key, 199);
-        assert_eq!(pinned.verify_update(&older_json).unwrap_err(), VerifyError::Stale);
+        assert_eq!(
+            pinned.verify_update(&older_json).unwrap_err(),
+            VerifyError::Stale
+        );
     }
 
     #[test]

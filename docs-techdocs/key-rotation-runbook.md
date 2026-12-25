@@ -176,16 +176,22 @@ valid commands until the old key is retired everywhere.
 
 3. **Do _not_ add the compromised key to `RAVN_COMMAND_PREVIOUS_KEYS_DIR`.**
    Skipping the overlap means the published keyring contains **only** the new
-   key, so the compromised key is `UnknownKey` everywhere the moment an agent
-   re-polls. The trade-off: any *legitimate* in-flight command signed by the old
+   key. No agent accepts that keyring by itself: an agent takes a keyring
+   update only when a key it already pinned signed it, and this one is signed
+   by the new key alone. Until a host is re-pinned (step 4) it still trusts the
+   compromised key and rejects every command signed by the new one. The other
+   trade-off: any *legitimate* in-flight command signed by the old
    key is also rejected — acceptable under compromise (it will simply be
    re-proposed and re-signed with the new key).
 
-4. **Restart the control plane** and force fast convergence:
-   Restart `ravnd` on critical hosts, or re-pin offline/compromised hosts out of
-   band by writing the control plane's `/command-keys` output (fetched over a
-   trusted channel) to `<cred_dir>/command_keyring.json`. On every host with
-   remediation, update the actuator too: replace the `RAVN_COMMAND_KEYRING` file
+4. **Restart the control plane** and re-pin every host out of band. Restarting
+   `ravnd` is not enough: it reads the same pinned file again. On each host,
+   stop `ravnd`, write the control plane's `/command-keys` output (fetched over
+   a trusted channel) to `<cred_dir>/command_keyring.json` and start `ravnd`.
+   The commands, also for the Kubernetes executor, are under "The signing key
+   is lost" in [Backup and Restore](./operations-backup.md#the-signing-key-is-lost).
+   On every host with remediation, update the actuator too: replace the
+   `RAVN_COMMAND_KEYRING` file
    if one is set (it takes precedence), set `RAVN_COMMAND_PUBKEY` to the new
    key, and restart `ravn-actuator`.
 
@@ -230,4 +236,4 @@ valid commands until the old key is retired everywhere.
 | `RAVN_COMMAND_PUBKEY` | actuator | Single-key fallback when no keyring file is present (backward compatibility). |
 | `RAVN_AGENT_ID` | agent, actuator | Stable UUID binding commands to this host (required by the actuator). |
 
-See also: [Architecture](./architecture.md), [Runbook Authoring Guide](./runbook-authoring-guide.md).
+See also: [Backup and Restore](./operations-backup.md), [Architecture](./architecture.md), [Runbook Authoring Guide](./runbook-authoring-guide.md).

@@ -211,6 +211,11 @@ pub fn build_user_prompt(event: &Event) -> String {
                 p.template_id, p.host
             ));
         }
+        // Control-plane event (#212): the arm keeps the match total.
+        Payload::AgentSilence(p) => {
+            let what = if p.recovered { "back" } else { "silent" };
+            s.push_str(&format!("Ravn agent {what}, last seen {}\n", p.last_seen));
+        }
     }
     redact(&s)
 }

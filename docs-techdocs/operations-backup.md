@@ -186,7 +186,9 @@ protection of the history, and only that check shows it.
    have looked. [After a restore to an older state](#after-a-restore-to-an-older-state)
    says why.
 6. Start the server version that wrote the dump or a newer one, never an older
-   one.
+   one. Event retention (#211) drops restored events older than
+   `RAVN_EVENT_RETENTION_DAYS` as soon as it starts: to keep them, set it to `0`,
+   or enough days, first.
 7. Check the result, then drop the renamed database.
 
 Compose:

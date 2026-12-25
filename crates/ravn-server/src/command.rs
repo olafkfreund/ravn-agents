@@ -150,18 +150,80 @@ fn read_previous_pubkeys(dir: &str) -> anyhow::Result<Vec<(String, String)>> {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for entry in
-        std::fs::read_dir(path).with_context(|| format!("reading previous keys dir {dir}"))?
-    {
+    for entry in std::fs::read_dir(path).with_context(|| format!("reading keys dir {dir}"))? {
         let entry = entry?;
-        if entry.file_type()?.is_file() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Follows symlinks: Kubernetes Secret and ConfigMap mounts are symlinks (#244).
+        let meta =
+            std::fs::metadata(entry.path()).with_context(|| format!("reading key file {name}"))?;
+        if meta.is_file() {
             let contents = std::fs::read_to_string(entry.path())
-                .with_context(|| format!("reading previous key {name}"))?;
+                .with_context(|| format!("reading key file {name}"))?;
             out.push((name, contents));
         }
     }
     Ok(out)
+}
+
+/// The public keys trusted to sign templates and the policy file
+/// (`RAVN_TEMPLATE_KEYS_DIR`, #244). Fails closed: a missing or empty directory,
+/// or a file that is not a key, is an error naming it.
+pub(crate) fn load_trusted_keys(dir: &str) -> anyhow::Result<Keyring> {
+    if !std::path::Path::new(dir).exists() {
+        anyhow::bail!("trusted template keys directory {dir} not found");
+    }
+    let mut ring = Keyring::new();
+    for (file, b64) in read_previous_pubkeys(dir)? {
+        let key = verifying_key_from_b64(&b64)
+            .map_err(|e| anyhow::anyhow!("invalid template key in {file}: {e}"))?;
+        ring.insert(key);
+    }
+    if ring.is_empty() {
+        anyhow::bail!("no keys in {dir}");
+    }
+    Ok(ring)
+}
+
+/// The template keyring from `RAVN_TEMPLATE_KEYS_DIR`, `None` when unset (#244).
+/// Refuses a ring that trusts a command-signing key: templates need an offline key.
+pub(crate) fn template_keyring(
+    dir: Option<&str>,
+    command_kids: &[String],
+) -> anyhow::Result<Option<Keyring>> {
+    let Some(dir) = dir else { return Ok(None) };
+    let ring = load_trusted_keys(dir).context("loading RAVN_TEMPLATE_KEYS_DIR")?;
+    anyhow::ensure!(
+        !ring.kids().iter().any(|k| command_kids.contains(k)),
+        "RAVN_TEMPLATE_KEYS_DIR trusts a command-signing key; sign templates with a separate offline key"
+    );
+    Ok(Some(ring))
+}
+
+/// Check `bytes` (read once from `path`) against `<path>.sig` when `keys` is
+/// set, then return them as text (#244). The caller parses these same bytes.
+pub(crate) fn verified_text(
+    path: &std::path::Path,
+    bytes: Vec<u8>,
+    domain: &[u8],
+    keys: Option<&Keyring>,
+) -> anyhow::Result<String> {
+    if let Some(ring) = keys {
+        let sig_path = format!("{}.sig", path.display());
+        let sig = match std::fs::read_to_string(&sig_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                anyhow::bail!("{}: no signature file {sig_path}", path.display())
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("reading {sig_path}"))),
+        };
+        ravn_crypto::verify_detached(ring, domain, &bytes, &sig).map_err(|_| {
+            anyhow::anyhow!(
+                "{}: signature does not verify against any trusted template key",
+                path.display()
+            )
+        })?;
+    }
+    String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))
 }
 
 /// Write a signing key as base64 with owner-only (`0600`) permissions.
@@ -203,6 +265,41 @@ mod tests {
     use super::*;
     use ravn_core::{AgentId, ApprovalRef, Capability, RiskTier};
     use ravn_crypto::{verify_envelope, verifying_key_from_b64};
+
+    #[test]
+    fn trusted_keys_dir_fails_closed() {
+        let err = |d: &std::path::Path| {
+            format!("{:#}", load_trusted_keys(&d.to_string_lossy()).unwrap_err())
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(err(&tmp.path().join("nope")).contains("not found"));
+        assert!(err(tmp.path()).contains("no keys"));
+        let bad = tempfile::tempdir().unwrap();
+        std::fs::write(bad.path().join("bad.pub"), "nope").unwrap();
+        assert!(err(bad.path()).contains("bad.pub"));
+        let pubkey = || verifying_key_to_b64(&generate_signing_key().verifying_key());
+        std::fs::write(tmp.path().join("a.pub"), pubkey()).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("b.pub"), pubkey()).unwrap();
+        std::os::unix::fs::symlink(other.path().join("b.pub"), tmp.path().join("b.pub")).unwrap();
+        let ring = load_trusted_keys(&tmp.path().to_string_lossy()).unwrap();
+        assert_eq!(ring.len(), 2);
+    }
+
+    #[test]
+    fn template_keyring_refuses_a_command_key() {
+        let key = generate_signing_key().verifying_key();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a.pub"), verifying_key_to_b64(&key)).unwrap();
+        let dir = tmp.path().to_string_lossy();
+        assert!(template_keyring(None, &[key_id(&key)]).unwrap().is_none());
+        let err = template_keyring(Some(&dir), &[key_id(&key)]).unwrap_err();
+        assert!(format!("{err:#}").contains("command-signing key"));
+        let ring = template_keyring(Some(&dir), &["other".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(ring.kids(), vec![key_id(&key)]);
+    }
 
     fn envelope(agent: Uuid) -> CommandEnvelope {
         let now = chrono::Utc::now();

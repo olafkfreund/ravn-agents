@@ -85,10 +85,14 @@ sandbox:
   presents or verifies it. Over HTTP, agents authenticate with their per-agent
   bearer token; over NATS, the agent's default transport, there is no per-agent
   credential (see #178 above). Not implemented; no issue yet.
-- **Policy and template files are not signed.** Only command envelopes are.
-  Whoever can write the control plane's policy file or templates directory
-  decides what may run; protect them with file permissions. Not implemented; no
-  issue yet.
+- **Templates and the policy file are signed only when you opt in** (#244).
+  With `RAVN_TEMPLATE_KEYS_DIR` set, the control plane verifies each template
+  and the policy file against an offline key at load and refuses to start on an
+  unsigned or changed file. Without it they are not checked, and file
+  permissions are the only guard. Limits: an older file that was once signed
+  still verifies (rotate the template key to retire it); a removed policy file
+  is not detected; and a removed or renamed template is not detected, which can
+  let another signed template, matched in directory order, handle its events.
 - **One shared bootstrap token** enrols every agent, and issued certificates
   are never renewed or revoked. No issue yet.
 - **Release artifacts** are built on a `v*` tag with no checksums, no SBOM and

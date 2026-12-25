@@ -29,9 +29,9 @@
 //!    hold across restarts and replicas; a reached limit leaves the decision
 //!    pending for a human.
 //!
-//! Policy-file *signing* (so a tampered policy cannot silently widen
-//! auto-execution) is a follow-up; this PR covers evaluation, the auto path, the
-//! circuit breaker, and the kill switch.
+//! With `RAVN_TEMPLATE_KEYS_DIR` set, the policy file and the templates are
+//! signature-checked at load, so a tampered policy cannot silently widen
+//! auto-execution (#244); unset, they are loaded as-is.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -123,9 +123,16 @@ pub struct Policy {
 impl Policy {
     /// Load and parse a policy TOML file. A missing file yields the default
     /// (empty) policy — every match becomes `approve`, exactly P1 behaviour.
-    pub fn load_file(path: &Path) -> anyhow::Result<Self> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
+    /// With `keys` set, the file needs a valid `<path>.sig` (#244).
+    pub fn load_file(path: &Path, keys: Option<&ravn_crypto::Keyring>) -> anyhow::Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let text = crate::command::verified_text(
+                    path,
+                    bytes,
+                    ravn_crypto::POLICY_SIG_DOMAIN,
+                    keys,
+                )?;
                 let policy: Policy = toml::from_str(&text)
                     .map_err(|e| anyhow::anyhow!("parsing policy {}: {e}", path.display()))?;
                 for rule in &policy.rules {
@@ -358,6 +365,37 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// #244: a signed policy loads as before; a changed one fails.
+    #[test]
+    fn signed_policy_loads_and_tampered_fails() {
+        use ravn_crypto::{sign_detached, POLICY_SIG_DOMAIN};
+        let key = ravn_crypto::generate_signing_key();
+        let ring = ravn_crypto::Keyring::single(key.verifying_key());
+        let original = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../policy/example.toml"
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = tmp.path().join("policy.toml");
+        std::fs::copy(original, &copy).unwrap();
+        let sig = sign_detached(&key, POLICY_SIG_DOMAIN, &std::fs::read(&copy).unwrap());
+        std::fs::write(tmp.path().join("policy.toml.sig"), sig).unwrap();
+        assert_eq!(
+            format!("{:?}", Policy::load_file(&copy, Some(&ring)).unwrap()),
+            format!("{:?}", Policy::load_file(original, None).unwrap())
+        );
+        let mut bytes = std::fs::read(&copy).unwrap();
+        bytes.extend_from_slice(b"# x\n");
+        std::fs::write(&copy, bytes).unwrap();
+        let e = format!("{:#}", Policy::load_file(&copy, Some(&ring)).unwrap_err());
+        assert!(
+            e.contains("policy.toml") && e.contains("does not verify"),
+            "{e}"
+        );
+        let missing = Policy::load_file(&tmp.path().join("none.toml"), Some(&ring)).unwrap();
+        assert!(missing.rules.is_empty());
+    }
+
     fn engine(toml_src: &str, auto_enabled: bool, max_auto: u32) -> PolicyEngine {
         let policy: Policy = toml::from_str(toml_src).expect("parse policy");
         PolicyEngine::new(
@@ -418,7 +456,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../../policy/example.toml"
         ));
-        let policy = Policy::load_file(path).expect("load example policy");
+        let policy = Policy::load_file(path, None).expect("load example policy");
         let eng = PolicyEngine::new(
             policy,
             true,
@@ -462,7 +500,8 @@ mod tests {
             PolicyDecision::Approve
         );
         // A missing file is the default-deny policy: everything approves.
-        let missing = Policy::load_file(std::path::Path::new("/no/such/policy.toml")).unwrap();
+        let missing =
+            Policy::load_file(std::path::Path::new("/no/such/policy.toml"), None).unwrap();
         let eng = PolicyEngine::new(
             missing,
             true,
@@ -573,7 +612,7 @@ decision = "forbid"
             env!("CARGO_MANIFEST_DIR"),
             "/../../policy/dev.toml"
         ));
-        Policy::load_file(path).expect("load dev policy")
+        Policy::load_file(path, None).expect("load dev policy")
     }
 
     #[test]
@@ -625,10 +664,13 @@ decision = "forbid"
         let uses = |p: Policy| PolicyEngine::new(p, true, BlastLimits::default()).uses_labels();
         assert!(!uses(toml::from_str(PRE_230_EXAMPLE).unwrap()));
         assert!(!uses(dev_policy()));
-        let example = Policy::load_file(std::path::Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../policy/example.toml"
-        )))
+        let example = Policy::load_file(
+            std::path::Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../policy/example.toml"
+            )),
+            None,
+        )
         .expect("load example policy");
         assert!(uses(example));
         let rule =

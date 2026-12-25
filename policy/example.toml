@@ -25,8 +25,9 @@
 #   - agent labels are set by admins (PUT /api/agents/{id}/labels); with
 #     `labels` rules, a relabel can change what auto-runs.
 #
-# NOTE: policy-file *signing* (so a tampered policy cannot widen auto-execution)
-# is a follow-up; this file is loaded as-is for now.
+# Signing (#244): with RAVN_TEMPLATE_KEYS_DIR set, this file needs a valid
+# `<file>.sig` beside it (`ravn-server templates sign-policy`), so a tampered policy
+# cannot widen auto-execution. Unset, it is loaded as-is.
 
 # Ask before restarting PostgreSQL anywhere, even on the web fleet.
 [[rule]]

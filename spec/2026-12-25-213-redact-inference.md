@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 213
 author: olafkfreund
 intent: intent/2026-12-25-213-redact-inference.md

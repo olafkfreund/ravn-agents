@@ -76,6 +76,10 @@ services:
         condition: service_healthy
       nats:
         condition: service_started
+    networks:
+      default:
+        aliases:
+          - control-plane
     ports:
       - "18090:8080"   # control-plane REST API — used by ravnd and the portal
     healthcheck:

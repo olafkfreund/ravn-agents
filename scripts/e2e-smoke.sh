@@ -26,6 +26,14 @@ until curl -sf "$API/api/agents" 2>/dev/null | grep -q '"host":"demo-agent"'; do
   sleep 2
 done
 
+PORTAL="${RAVN_PORTAL:-http://localhost:8088}"
+echo "==> checking the portal forwards /auth/config ($PORTAL)"
+# --retry-all-errors: Docker's port proxy resets until nginx listens.
+curl -sf --retry 10 --retry-all-errors --retry-delay 2 "$PORTAL/auth/config" | grep -q '"enabled"' || {
+  echo "FAIL: $PORTAL/auth/config did not return the auth configuration"
+  exit 1
+}
+
 echo "==> PASS: demo agent registered — the M0 thread is alive"
 curl -s "$API/api/agents" | head -c 400
 echo

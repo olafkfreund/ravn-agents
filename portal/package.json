@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
+    "test": "node --experimental-strip-types --test src/lib/auth.test.ts",
     "fetch:openapi": "curl -sf ${VITE_API_PROXY:-http://127.0.0.1:8080}/openapi.json -o openapi.json",
     "gen:api": "openapi-typescript ./openapi.json -o ./src/api/schema.d.ts",
     "capture": "node scripts/capture-demo.mjs"

@@ -196,9 +196,9 @@ Fix it with one of:
   every 10 minutes while it is set.
 
 Clients must then send the token as `Authorization: Bearer <token>`:
-`ravn-mcp` and scripts. Agents use their own token (next section). The portal signs in only through OIDC today, so a token-only
-deployment needs OIDC configured for the portal, or API access with the
-token until portal token sign-in lands.
+`ravn-mcp` and scripts. Agents use their own token (next section). When OIDC is
+off, the portal asks for the token; rebuild the portal image (`docker compose
+up -d --build`) to pick up this change.
 
 The NixOS module asserts the same rule at evaluation time. The quickstart
 compose file now requires `RAVN_ADMIN_TOKEN` in the environment; the dev and

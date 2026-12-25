@@ -800,9 +800,9 @@ async fn me(Extension(principal): Extension<Principal>) -> Response {
     Json(serde_json::json!({ "role": role })).into_response()
 }
 
-/// Public auth configuration for the SPA (#26): whether user OIDC is enabled
-/// and, if so, the issuer / client id / scopes it needs to start the
-/// auth-code+PKCE flow. No secrets.
+/// Public auth configuration for the SPA (#26, #171): whether user OIDC is
+/// enabled (with the issuer / client id / scopes for auth-code+PKCE) or, when
+/// OIDC is off, whether a static API token is required. No secrets.
 async fn auth_config(State(state): State<AppState>) -> Response {
     match &state.oidc_public {
         Some(o) => Json(serde_json::json!({
@@ -812,7 +812,11 @@ async fn auth_config(State(state): State<AppState>) -> Response {
             "scopes": o.scopes,
         }))
         .into_response(),
-        None => Json(serde_json::json!({ "enabled": false })).into_response(),
+        None => Json(serde_json::json!({
+            "enabled": false,
+            "tokenRequired": state.admin_token.is_some() || state.viewer_token.is_some(),
+        }))
+        .into_response(),
     }
 }
 
@@ -1822,6 +1826,43 @@ mod tests {
         let insecure = router(state);
         assert_eq!(call(&insecure, &uri, "", None).await, allowed);
         assert_eq!(call(&insecure, "/api/me", "", None).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn auth_config_reports_static_token_requirement() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+        let mut state = test_state(pool).await;
+        async fn get_config(state: AppState) -> String {
+            let request = Request::builder().uri("/auth/config").body(Body::empty()).unwrap();
+            let response = router(state).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            String::from_utf8(body.to_vec()).unwrap()
+        }
+        let parse = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap();
+        let required = serde_json::json!({ "enabled": false, "tokenRequired": true });
+
+        let body = get_config(state.clone()).await;
+        assert_eq!(parse(&body), required);
+        assert!(!body.contains("test-admin") && !body.contains("test-viewer"), "{body}");
+
+        state.admin_token = None;
+        assert_eq!(parse(&get_config(state.clone()).await), required);
+        state.viewer_token = None;
+        assert_eq!(
+            parse(&get_config(state.clone()).await),
+            serde_json::json!({ "enabled": false, "tokenRequired": false })
+        );
+
+        state.oidc_public = Some(crate::state::OidcPublic {
+            issuer: "https://issuer.example".into(),
+            client_id: "portal".into(),
+            scopes: "openid".into(),
+        });
+        let oidc = parse(&get_config(state).await);
+        assert_eq!(oidc["enabled"], true);
+        assert!(oidc.get("tokenRequired").is_none(), "{oidc}");
     }
 
     #[tokio::test]

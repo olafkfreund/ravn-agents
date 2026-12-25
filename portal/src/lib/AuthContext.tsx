@@ -1,7 +1,9 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import { getMe, type Role } from "./api";
+import { getMe, TokenRejected, type Role } from "./api";
 import {
+  authRequired,
   decodeJwt,
+  dropToken,
   fetchAuthConfig,
   getToken,
   handleCallback,
@@ -17,6 +19,8 @@ interface AuthState {
   status: Status;
   /** True when the control plane requires user auth. */
   required: boolean;
+  /** True when OIDC login is enabled. */
+  oidc: boolean;
   /** Subject (username/email) of the signed-in user, if any. */
   user: string | null;
   /** Resolved API role; `admin` when auth is disabled. */
@@ -45,14 +49,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setConfig(cfg);
 
         // Auth disabled: open access, admin role.
-        if (!cfg.enabled) {
+        if (!authRequired(cfg)) {
           setRole("admin");
           setStatus("authenticated");
           return;
         }
 
         // Returning from the IdP: finish the code exchange.
-        if (isCallback()) {
+        if (cfg.enabled && isCallback()) {
           await handleCallback();
         }
 
@@ -67,11 +71,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           (claims?.email as string) ||
             (claims?.preferred_username as string) ||
             (claims?.sub as string) ||
-            "user",
+            (cfg.enabled ? "user" : "API token"),
         );
         setRole(await getMe());
         if (!cancelled) setStatus("authenticated");
       } catch (e) {
+        if (e instanceof TokenRejected) dropToken();
         if (!cancelled) {
           setError(e instanceof Error ? e.message : "authentication failed");
           setStatus("anonymous");
@@ -85,7 +90,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const value: AuthState = {
     status,
-    required: config.enabled,
+    required: authRequired(config),
+    oidc: config.enabled,
     user,
     role,
     isAdmin: role === "admin",

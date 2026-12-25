@@ -1,6 +1,6 @@
 import createClient from "openapi-fetch";
 import type { components, paths } from "../api/schema";
-import { clearToken, getToken } from "./auth";
+import { clearToken, getToken } from "./auth.ts";
 
 /** A persisted event, as returned by the control plane. */
 export type StoredEvent = components["schemas"]["StoredEvent"];
@@ -34,12 +34,21 @@ api.use({
 /** API access role resolved by the control plane for the current user. */
 export type Role = "admin" | "viewer";
 
+/** Raised when `/api/me` rejects the presented token (401 or 403). */
+export class TokenRejected extends Error {
+  constructor() {
+    super("Token rejected");
+    this.name = "TokenRejected";
+  }
+}
+
 /** The caller's role from `/api/me` (admin when auth is disabled). */
 export async function getMe(): Promise<Role> {
   const token = getToken();
   const res = await fetch("/api/me", {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
+  if (res.status === 401 || res.status === 403) throw new TokenRejected();
   if (!res.ok) throw new Error("Failed to resolve role");
   const data = (await res.json()) as { role: Role };
   return data.role;
@@ -151,8 +160,12 @@ export type RemediationErrorKind =
 
 /** A failure talking to the remediation API, tagged with its cause. */
 export class RemediationError extends Error {
-  constructor(public readonly kind: RemediationErrorKind, message: string) {
+  readonly kind: RemediationErrorKind;
+
+  // No parameter property: the node test runner only strips types.
+  constructor(kind: RemediationErrorKind, message: string) {
     super(message);
+    this.kind = kind;
     this.name = "RemediationError";
   }
 }

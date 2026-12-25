@@ -16,6 +16,7 @@ export default defineConfig({
     },
     proxy: {
       "/api": { target: apiTarget, changeOrigin: true },
+      "/auth/config": { target: apiTarget, changeOrigin: true },
       "/health": { target: apiTarget, changeOrigin: true },
       "/ready": { target: apiTarget, changeOrigin: true },
       "/openapi.json": { target: apiTarget, changeOrigin: true },

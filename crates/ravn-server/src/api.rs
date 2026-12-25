@@ -635,21 +635,10 @@ async fn approve_remediation(
         Ok(None) => return decision_error(Decided::NotFound),
         Err(error) => return ApiError(error).into_response(),
     };
-    let Some(template) = state.templates.get(&proposal.template_id) else {
-        return template_refusal(
-            &state,
-            id,
-            "template for this proposal is no longer loaded".into(),
-        )
-        .await;
+    let template = match loaded_template(&state, &proposal) {
+        Ok(template) => template,
+        Err(refusal) => return template_refusal(&state, id, refusal).await,
     };
-    if template.version != proposal.template_version {
-        let refusal = format!(
-            "template {} changed since this was proposed (version {} then, {} now); reject it and wait for a new proposal",
-            template.id, proposal.template_version, template.version
-        );
-        return template_refusal(&state, id, refusal).await;
-    }
     let approval = ravn_core::ApprovalRef::Human {
         user: principal.actor(),
         approved_at: chrono::Utc::now(),
@@ -689,6 +678,42 @@ async fn reject_remediation(
     {
         Ok(Decided::Done) => Json(serde_json::json!({ "rejected": true })).into_response(),
         Ok(refused) => decision_error(refused),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+/// The template a proposal was made from, if it is still loaded at the same
+/// version; else why not.
+fn loaded_template<'a>(
+    state: &'a AppState,
+    proposal: &ravn_core::RemediationProposal,
+) -> Result<&'a ravn_core::Template, String> {
+    let Some(template) = state.templates.get(&proposal.template_id) else {
+        return Err("template for this proposal is no longer loaded".into());
+    };
+    if template.version != proposal.template_version {
+        return Err(format!(
+            "template {} changed since this was proposed (version {} then, {} now); reject it and wait for a new proposal",
+            template.id, proposal.template_version, template.version
+        ));
+    }
+    Ok(template)
+}
+
+/// The exact steps approving a remediation would sign (#235). Read-only: it
+/// signs and writes nothing, so viewers may call it.
+async fn preview_remediation(State(state): State<AppState>, Path(id): Path<Uuid>) -> Response {
+    let proposal = match state.remediations.proposal(id).await {
+        Ok(Some(proposal)) => proposal,
+        Ok(None) => return decision_error(Decided::NotFound),
+        Err(error) => return ApiError(error).into_response(),
+    };
+    let template = match loaded_template(&state, &proposal) {
+        Ok(template) => template,
+        Err(refusal) => return (StatusCode::CONFLICT, refusal).into_response(),
+    };
+    match crate::remediation::preview_steps(template, &proposal.params) {
+        Ok(preview) => Json(preview).into_response(),
         Err(error) => ApiError(error).into_response(),
     }
 }
@@ -850,6 +875,88 @@ async fn ingest(
     }
 }
 
+/// The alert endpoints' own auth (#232): 404 when no alert token is set, 401
+/// for any other bearer (API tokens included), then one rate-limit token per
+/// request. `Some` is the refusal to send.
+fn alert_auth(state: &AppState, headers: &axum::http::HeaderMap) -> Option<Response> {
+    let Some(expected) = &state.alert_token else {
+        return Some((StatusCode::NOT_FOUND, "alert ingest is not enabled").into_response());
+    };
+    let token = headers
+        .get(AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "));
+    if !token.is_some_and(|t| constant_time_eq(t.as_bytes(), expected.as_bytes())) {
+        tracing::warn!("rejected alert webhook: invalid alert token");
+        return Some((StatusCode::UNAUTHORIZED, "invalid alert token").into_response());
+    }
+    if !state
+        .ingest_rate_limiter
+        .lock()
+        .unwrap()
+        .consume("alert:webhook")
+    {
+        return Some(rate_limited("alert:webhook"));
+    }
+    None
+}
+
+/// Check, store and answer one batch of alerts (#232).
+async fn store_alerts(
+    state: &AppState,
+    via: &str,
+    alerts: Vec<crate::alert::WebhookAlert>,
+) -> Response {
+    if let Err(why) = crate::alert::check(&alerts) {
+        tracing::warn!(via, why, "refused alert batch");
+        return (StatusCode::BAD_REQUEST, why).into_response();
+    }
+    if let Err(error) = crate::alert::ingest_alerts(state, via, alerts).await {
+        tracing::error!(%error, via, "failed to store alerts");
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    (StatusCode::ACCEPTED, "accepted").into_response()
+}
+
+/// Alertmanager's webhook receiver (#232). Self-authenticating; the body is
+/// parsed only after the token check.
+async fn post_alertmanager(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(refusal) = alert_auth(&state, &headers) {
+        return refusal;
+    }
+    let payload: crate::alert::AlertmanagerPayload = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+    };
+    if payload.version != "4" {
+        return (
+            StatusCode::BAD_REQUEST,
+            "unsupported Alertmanager payload version",
+        )
+            .into_response();
+    }
+    store_alerts(&state, "alertmanager", payload.alerts).await
+}
+
+/// The generic alert webhook (#232): one alert object or an array of them.
+async fn post_alert_webhook(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(refusal) = alert_auth(&state, &headers) {
+        return refusal;
+    }
+    match serde_json::from_slice::<crate::alert::Generic>(&body) {
+        Ok(alerts) => store_alerts(&state, "webhook", alerts.into()).await,
+        Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+    }
+}
+
 /// Lets `ravnd` and the Kubernetes agents tell a 400/413/422 from this server,
 /// which they may drop, from a proxy's, which they must not (#178, #202).
 async fn mark_publish(mut response: Response) -> Response {
@@ -945,7 +1052,14 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 fn is_public(path: &str) -> bool {
     matches!(
         path,
-        "/ready" | "/metrics" | "/enroll" | "/ingest" | "/auth/config" | "/api/system/health"
+        "/ready"
+            | "/metrics"
+            | "/enroll"
+            | "/ingest"
+            | "/auth/config"
+            | "/api/system/health"
+            | "/webhooks/alertmanager"
+            | "/webhooks/generic"
     )
 }
 
@@ -1219,6 +1333,11 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/enroll", axum::routing::post(enroll))
         .route(
+            "/webhooks/alertmanager",
+            axum::routing::post(post_alertmanager),
+        )
+        .route("/webhooks/generic", axum::routing::post(post_alert_webhook))
+        .route(
             "/ingest",
             axum::routing::post(ingest).layer(middleware::map_response(mark_publish)),
         )
@@ -1246,6 +1365,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(reject_remediation),
         )
         .route("/api/remediations/{id}/transitions", get(list_transitions))
+        .route("/api/remediations/{id}/preview", get(preview_remediation))
         .route("/api/control", get(get_control).put(put_control))
         .route("/auth/config", get(auth_config))
         .route("/api/me", get(me))
@@ -1518,6 +1638,7 @@ mod tests {
             metrics: Arc::new(crate::metrics::Metrics::new()),
             ca: None,
             enroll_token: None,
+            alert_token: None,
             ingest_auth: None,
             ingest_token_review: None,
             ingest_allow: Default::default(),
@@ -2224,6 +2345,63 @@ mod tests {
         assert_eq!(n.kind, Kind::Auto);
         assert!(n.title.starts_with("auto-executed: "), "{}", n.title);
         assert!(delivery.rx.try_recv().is_err());
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// A label-scoped `auto` rule auto-runs on a labelled agent only (#230).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn label_scoped_rule_follows_agent_labels() {
+        use crate::ingest::tests as ing;
+        use crate::remediation::tests as rem;
+        use std::sync::Arc;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        state.templates = Arc::new(rem::registry());
+        let policy = toml::from_str(
+            "[[rule]]\nlabels = { role = \"web\" }\ntier = \"safe\"\ndecision = \"auto\"",
+        )
+        .unwrap();
+        state.policy = Arc::new(crate::policy::PolicyEngine::new(
+            policy,
+            true,
+            rem::no_limits(),
+        ));
+        let (web, bare) = (Uuid::now_v7(), Uuid::now_v7());
+        for (id, host) in [(web, "web-01"), (bare, "web-02")] {
+            db::record_heartbeat(&pool, &ing::heartbeat(id, host))
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO agent_labels (agent_id, key, value) VALUES ($1, 'role', 'web')")
+            .bind(web)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for (id, host) in [(web, "web-01"), (bare, "web-02")] {
+            crate::remediation::prepare(&state, &ing::message(id, host)).await;
+            prepare_done(&state).await;
+        }
+        let commands = |id: Uuid| {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM remediation_commands WHERE agent_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+        };
+        assert_eq!(commands(web).await.unwrap(), 1);
+        assert_eq!(commands(bare).await.unwrap(), 0);
+        let state_of_bare: String = sqlx::query_scalar(
+            "SELECT decision_state FROM remediation_records WHERE agent_id = $1",
+        )
+        .bind(bare)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state_of_bare, "pending");
 
         rem::drop_scratch_db(admin, pool, name).await;
     }
@@ -3460,6 +3638,44 @@ mod tests {
             .collect()
     }
 
+    /// #235: the preview shows the steps, writes nothing, and refuses when the
+    /// template changed.
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn remediation_preview_shows_steps_and_writes_nothing() {
+        let (mut state, p) = pending_remediation().await;
+        let before = history(&state, p.id).await;
+        let response = preview_remediation(State(state.clone()), Path(p.id)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let preview: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(preview["steps"][0]["capability"], "reset_failed");
+        assert_eq!(preview["steps"][1]["capability"], "restart_unit");
+        assert_eq!(preview["steps"][1]["unit"], "test.service");
+        assert!(matches!(
+            record_of(&state, p.id).await.decision,
+            ravn_core::Decision::Pending
+        ));
+        assert_eq!(history(&state, p.id).await, before, "nothing written");
+
+        let unknown = preview_remediation(State(state.clone()), Path(Uuid::now_v7())).await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+        let dir = tempfile::tempdir().unwrap();
+        let toml = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../templates/failed-unit-restart.toml"
+        ))
+        .unwrap()
+        .replacen("version = 1", "version = 2", 1);
+        std::fs::write(dir.path().join("failed-unit-restart.toml"), toml).unwrap();
+        state.templates = std::sync::Arc::new(
+            crate::remediation::TemplateRegistry::load_dir(dir.path()).unwrap(),
+        );
+        let changed = preview_remediation(State(state.clone()), Path(p.id)).await;
+        assert_eq!(changed.status(), StatusCode::CONFLICT);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
     async fn concurrent_approve() {
@@ -4154,6 +4370,71 @@ mod tests {
         assert_eq!(approve.get(), 1);
     }
 
+    /// `test_state` on an unreachable pool with the template catalog and `policy`.
+    async fn policy_state(policy: &str) -> AppState {
+        use std::sync::Arc;
+        let mut state = test_state(unreachable_pool()).await;
+        state.templates = Arc::new(crate::remediation::tests::registry());
+        state.policy = Arc::new(crate::policy::PolicyEngine::new(
+            toml::from_str(policy).unwrap(),
+            true,
+            crate::remediation::tests::no_limits(),
+        ));
+        state
+    }
+
+    fn proposed(state: &AppState, decision: &str) -> u64 {
+        state
+            .metrics
+            .remediation_proposed
+            .with_label_values(&[decision])
+            .get()
+    }
+
+    #[tokio::test]
+    async fn prepare_fails_closed_when_labels_cannot_be_read() {
+        let state = policy_state(
+            "[[rule]]\nlabels = { role = \"db\" }\ntier = \"safe\"\ndecision = \"forbid\"\n\
+             [[rule]]\ntier = \"safe\"\ndecision = \"auto\"",
+        )
+        .await;
+        let message = crate::ingest::tests::message(Uuid::now_v7(), "h");
+        crate::remediation::prepare(&state, &message).await;
+        prepare_done(&state).await;
+        assert_eq!(state.metrics.circuit_breaker_overflow.get(), 0);
+        for d in ["auto", "approve", "forbid"] {
+            assert_eq!(proposed(&state, d), 0, "{d}");
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_scopes_by_kube_namespace() {
+        let state =
+            policy_state("[[rule]]\nnamespace = \"shop\"\ntier = \"safe\"\ndecision = \"forbid\"")
+                .await;
+        let crashloop = |namespace: &str| {
+            let mut message = bare_kube_message();
+            message.event.payload =
+                ravn_core::Payload::KubeWorkload(ravn_core::KubeWorkloadPayload {
+                    namespace: namespace.into(),
+                    object_kind: "Pod".into(),
+                    name: "web-7d4b9c-x2x1z".into(),
+                    reason: "CrashLoopBackOff".into(),
+                    ..Default::default()
+                });
+            message
+        };
+        crate::remediation::prepare(&state, &crashloop("shop")).await;
+        prepare_done(&state).await;
+        assert_eq!(proposed(&state, "forbid"), 1);
+        assert_eq!(proposed(&state, "approve"), 0);
+        // The insert fails on the unreachable pool, but the metric is counted first.
+        crate::remediation::prepare(&state, &crashloop("other")).await;
+        prepare_done(&state).await;
+        assert_eq!(proposed(&state, "forbid"), 1);
+        assert_eq!(proposed(&state, "approve"), 1);
+    }
+
     #[tokio::test]
     async fn auto_hold_counts_a_trip_and_emits_its_event() {
         let mut state = test_state(unreachable_pool()).await;
@@ -4342,5 +4623,259 @@ mod tests {
                 .is_some());
         }
         assert_eq!(list("limit=1000".into()).await.len(), 500);
+    }
+
+    // ── Alert ingest (#232) ─────────────────────────────────────────────────
+
+    fn webhook_alert(v: serde_json::Value) -> crate::alert::WebhookAlert {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[tokio::test]
+    async fn agents_cannot_publish_alerts() {
+        let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+        let state = test_state(pool).await;
+        let mut event = crate::remediation::tests::alert_event(&[], uuid::Uuid::now_v7());
+        event.title = "forged".into();
+        let message = ravn_core::Message {
+            event,
+            explanation: None,
+        };
+        // No database is reachable: a stored message would have failed with `false`.
+        assert!(crate::ingest::persist_message(&state, &message).await);
+        assert_eq!(state.metrics.ingest_errors.get(), 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn alert_ingest_dedups_resolves_and_refires() {
+        use crate::alert::ingest_alerts;
+        use crate::remediation::tests as rem;
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        state.events_tx = tokio::sync::broadcast::channel(16).0;
+        let mut live = state.events_tx.subscribe();
+        let labels = serde_json::json!({"alertname": "DiskFull", "instance": "web-01:9100"});
+        let firing = webhook_alert(serde_json::json!({
+            "labels": labels, "annotations": {"summary": "/ is 97% full"},
+            "startsAt": "2026-12-25T10:00:00Z", "fingerprint": "fp-1"
+        }));
+        // Resolved without startsAt, as a generic sender may send it.
+        let resolved = |fp: &str| {
+            webhook_alert(serde_json::json!({
+                "labels": labels, "annotations": {"summary": "/ is 97% full"},
+                "status": "resolved", "endsAt": "2026-12-25T10:30:00Z", "fingerprint": fp
+            }))
+        };
+        let rows = || async {
+            sqlx::query_as::<_, (String, String, Option<String>, String)>(
+                "SELECT title, payload->>'status', payload->>'ends_at', payload->>'starts_at' \
+                 FROM events WHERE source = 'alert' ORDER BY received_at, id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        let mut drain = || {
+            let mut titles = Vec::new();
+            while let Ok(event) = live.try_recv() {
+                titles.push(event.title);
+            }
+            titles
+        };
+
+        let (a, b) = tokio::join!(
+            ingest_alerts(&state, "alertmanager", vec![firing.clone()]),
+            ingest_alerts(&state, "alertmanager", vec![firing.clone()]),
+        );
+        a.unwrap();
+        b.unwrap();
+        let stored = rows().await;
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        let (title, status, ends, starts) = stored[0].clone();
+        assert_eq!(
+            (title.as_str(), status.as_str(), ends),
+            ("DiskFull: / is 97% full", "firing", None)
+        );
+        assert_eq!(drain(), ["DiskFull: / is 97% full"]);
+
+        ingest_alerts(&state, "alertmanager", vec![firing.clone()])
+            .await
+            .unwrap();
+        assert_eq!(rows().await.len(), 1);
+        assert!(drain().is_empty());
+
+        ingest_alerts(&state, "webhook", vec![resolved("fp-1")])
+            .await
+            .unwrap();
+        let after = rows().await;
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].0, "resolved: DiskFull: / is 97% full");
+        assert_eq!(after[0].1, "resolved");
+        assert!(after[0].2.is_some());
+        assert_eq!(after[0].3, starts, "a resolve keeps the original start");
+        assert_eq!(drain(), ["resolved: DiskFull: / is 97% full"]);
+
+        ingest_alerts(&state, "webhook", vec![resolved("fp-1")])
+            .await
+            .unwrap();
+        ingest_alerts(&state, "webhook", vec![resolved("fp-ghost")])
+            .await
+            .unwrap();
+        assert_eq!(rows().await, after);
+        assert!(drain().is_empty());
+
+        ingest_alerts(&state, "alertmanager", vec![firing])
+            .await
+            .unwrap();
+        assert_eq!(rows().await.len(), 2);
+        assert_eq!(drain(), ["DiskFull: / is 97% full"]);
+        drop_scratch(admin, pool, name).await;
+    }
+
+    async fn drop_scratch(admin: sqlx::PgPool, pool: sqlx::PgPool, name: String) {
+        crate::remediation::tests::drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn alert_ingest_prepares_only_opted_in() {
+        use crate::remediation::tests as rem;
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        state.templates = std::sync::Arc::new(rem::alert_registry());
+        let agent = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO agents (agent_id, host, agent_token_hash) VALUES ($1, 'web-01', sha256('t'::bytea))",
+        )
+        .bind(agent)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let alert = |fp: &str, host: &str, opt_in: bool| {
+            let mut labels = serde_json::json!({
+                "alertname": "UnitFailed", "instance": format!("{host}:9100"), "name": "nginx.service"
+            });
+            if opt_in {
+                labels["ravn_remediate"] = "true".into();
+            }
+            webhook_alert(serde_json::json!({"labels": labels, "fingerprint": fp}))
+        };
+        let alerts = vec![
+            alert("fp-plain", "web-01", false),
+            alert("fp-opt", "web-01", true),
+            alert("fp-nohost", "nohost", true),
+        ];
+        crate::alert::ingest_alerts(&state, "alertmanager", alerts)
+            .await
+            .unwrap();
+        let mut records = Vec::new();
+        for _ in 0..50 {
+            records = state.remediations.list(50, None, false).await.unwrap();
+            if !records.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // Let any other Prepare finish before counting.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let records = if records.is_empty() {
+            records
+        } else {
+            state.remediations.list(50, None, false).await.unwrap()
+        };
+        assert_eq!(records.len(), 1, "{records:?}");
+        let p = &records[0].proposal;
+        assert_eq!(p.template_id, "alert-unit-restart");
+        assert_eq!(p.agent_id.0, agent);
+        assert_eq!(
+            p.params.get("unit").map(String::as_str),
+            Some("nginx.service")
+        );
+        drop_scratch(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    async fn alert_webhooks_need_the_alert_token() {
+        let paths = ["/webhooks/alertmanager", "/webhooks/generic"];
+        let raw = |app: &Router, uri: &str, auth: Option<&str>, body: &str| {
+            let mut request = Request::post(uri).header("content-type", "application/json");
+            if let Some(token) = auth {
+                request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+            }
+            let request = request.body(Body::from(body.to_string())).unwrap();
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        let pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+        let state = test_state(pool).await;
+
+        // Not configured: 404, also with API auth off as under RAVN_INSECURE_NO_AUTH=1.
+        let mut no_auth = state.clone();
+        (no_auth.admin_token, no_auth.viewer_token, no_auth.user_auth) = (None, None, None);
+        for app in [router(state.clone()), router(no_auth)] {
+            for path in paths {
+                for auth in [None, Some("test-admin")] {
+                    assert_eq!(
+                        raw(&app, path, auth, "[]").await,
+                        StatusCode::NOT_FOUND,
+                        "{path}"
+                    );
+                }
+            }
+        }
+
+        let mut state = state;
+        state.alert_token = Some("test-alert".into());
+        state.ingest_rate_limiter = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::state::RateLimiter::new(100., 100.),
+        ));
+        let app = router(state.clone());
+        for path in paths {
+            for auth in [None, Some("wrong"), Some("test-admin"), Some("test-viewer")] {
+                assert_eq!(
+                    raw(&app, path, auth, "[]").await,
+                    StatusCode::UNAUTHORIZED,
+                    "{path} {auth:?}"
+                );
+            }
+        }
+        let ok = Some("test-alert");
+        let am = paths[0];
+        let generic = paths[1];
+        assert_eq!(
+            raw(&app, am, ok, r#"{"version":"3","alerts":[]}"#).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            raw(&app, am, ok, r#"{"version":"4","alerts":[]}"#).await,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(raw(&app, generic, ok, "[]").await, StatusCode::ACCEPTED);
+        assert_eq!(
+            raw(&app, generic, ok, "not json").await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(raw(&app, am, ok, "not json").await, StatusCode::BAD_REQUEST);
+        let long = format!(r#"{{"labels":{{}},"fingerprint":"{}"}}"#, "f".repeat(129));
+        assert_eq!(raw(&app, generic, ok, &long).await, StatusCode::BAD_REQUEST);
+        // axum's default 2 MB body limit applies, token or not.
+        let big = format!("[{}]", " ".repeat(3 << 20));
+        for auth in [None, ok] {
+            assert_eq!(
+                raw(&app, generic, auth, &big).await,
+                StatusCode::PAYLOAD_TOO_LARGE
+            );
+        }
+
+        state.ingest_rate_limiter = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::state::RateLimiter::new(1., 0.),
+        ));
+        let app = router(state);
+        assert_eq!(raw(&app, generic, ok, "[]").await, StatusCode::ACCEPTED);
+        assert_eq!(
+            raw(&app, generic, ok, "[]").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 }

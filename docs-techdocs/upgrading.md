@@ -30,6 +30,57 @@ Changes that need action when you upgrade. Newest first.
   to start once 0014 is applied: to roll back, keep the migration file or
   delete its row with `DELETE FROM _sqlx_migrations WHERE version = 14;`.
 
+## Alerts from Alertmanager and a generic webhook ([#232](https://github.com/olafkfreund/ravn-agents/issues/232))
+
+No action needed unless you want alerts.
+
+- `ravn-server` runs migration `0013_open_alerts.sql` when it starts: it adds
+  one table, `open_alerts`. It is additive; an older replica keeps working
+  beside a newer one.
+- Alert ingest is off until `RAVN_ALERT_TOKEN` or `RAVN_ALERT_TOKEN_FILE` is
+  set (NixOS: `alertTokenFile`). See [Alert Ingest](alert-ingest.md).
+- Send Alertmanager only to upgraded replicas: an older one has no
+  `/webhooks/*` route and answers `401`.
+- Events gain a source, `alert`. Nothing else changes.
+
+## Template dry-run and step preview ([#235](https://github.com/olafkfreund/ravn-agents/issues/235))
+
+No action needed; everything is additive.
+
+- `ravn-server templates test <dir> <event.json> [--policy <file>] [--auto]`
+  runs an event through the templates offline and prints the match, the
+  parameters, the policy decision and the exact steps. It exits 1 when the
+  server would make no proposal. See
+  [the template library](https://github.com/olafkfreund/ravn-agents/tree/main/examples/remediation-templates#test-a-template-before-you-ship-it).
+- `GET /api/remediations/{id}/preview` returns the steps approval would sign.
+  Viewers may call it; it answers 409 when the template is no longer loaded
+  or its version changed.
+- The portal's remediation detail drawer shows those steps, and ravn-mcp has a
+  read-only `preview_remediation` tool. Against an older server the portal
+  shows "No step preview" and the tool returns the server's 404 error.
+
+## Policy rules scoped by template, labels and namespace ([#230](https://github.com/olafkfreund/ravn-agents/issues/230))
+
+- Existing policy files keep their decisions.
+- A rule can now narrow its scope with three optional keys, ANDed with `host`
+  and `tier` (an absent key matches anything):
+  - `template`: a glob over the template id, e.g. `template = "nginx-*"`.
+  - `labels`: an inline table of agent labels, e.g.
+    `labels = { role = "web", env = "prod" }`. Every pair must equal the
+    agent's label exactly; `{}` matches every agent.
+  - `namespace`: a glob over the K8s namespace. It never matches an event
+    without a namespace.
+- The first matching rule still wins, so put narrower rules first.
+- **A policy file with an unknown or misspelled key now stops `ravn-server`
+  from starting.** Before #230 such keys were ignored, which widened the rule.
+- Labels are read from the agent's labels for each decision. For K8s events
+  they are the controller's labels. Admins set them
+  (`PUT /api/agents/{id}/labels`), and a relabel can change what auto-runs.
+- If the labels cannot be read, the event produces no proposal.
+- Rollback caveat: an older `ravn-server` ignores the new keys and widens
+  those rules. Before you downgrade, remove every rule that uses `template`,
+  `labels` or `namespace`, or turn auto off.
+
 ## Update events on apt and dnf hosts ([#250](https://github.com/olafkfreund/ravn-agents/issues/250))
 
 `updates.enable` (`RAVN_UPDATES`) defaults to on, so after the upgrade agents

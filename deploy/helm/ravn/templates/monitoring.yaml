@@ -1,0 +1,65 @@
+{{/*
+Optional monitoring objects for ravn-server: a Prometheus Operator
+ServiceMonitor and PrometheusRule, and a Grafana dashboard ConfigMap for the
+Grafana sidecar. Each needs server.enabled and its own switch.
+*/}}
+{{- if .Values.server.enabled }}
+{{- if .Values.metrics.serviceMonitor.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: ravn-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ravn.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+    {{- with .Values.metrics.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  # No jobLabel: the job is named after the Service, ravn-server, which the
+  # dashboard and alert rules expect.
+  selector:
+    matchLabels:
+      {{- include "ravn.componentSelectorLabels" (list . "server") | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.metrics.serviceMonitor.interval }}
+{{- end }}
+{{- if .Values.metrics.prometheusRule.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: ravn-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ravn.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+    {{- with .Values.metrics.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+{{ .Files.Get "rules/ravn-alerts.yaml" | indent 2 }}
+{{- end }}
+{{- if .Values.metrics.grafanaDashboard.enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ravn-grafana-dashboard
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ravn.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+    grafana_dashboard: "1"
+    {{- with .Values.metrics.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+data:
+  ravn-control-plane.json: |-
+{{ .Files.Get "dashboards/ravn-control-plane.json" | indent 4 }}
+{{- end }}
+{{- end }}

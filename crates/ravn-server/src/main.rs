@@ -4,12 +4,14 @@
 //! probes, and a served OpenAPI document. NATS ingestion + Postgres
 //! persistence (#24), the agent registry (#25), and auth (#26) hang off this.
 
+mod alert;
 mod api;
 mod auth;
 mod ca;
 mod command;
 mod config;
 mod db;
+mod dryrun;
 mod inference;
 mod ingest;
 mod knowledge;
@@ -30,6 +32,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Offline template dry-run (#235): before any config, tracing or connection.
+    if std::env::args().nth(1).as_deref() == Some("templates") {
+        return dryrun::main(std::env::args().skip(2).collect());
+    }
     let config = Config::from_env()?;
     init_tracing(&config);
 
@@ -301,6 +307,7 @@ async fn main() -> anyhow::Result<()> {
         metrics,
         ca,
         enroll_token,
+        alert_token: config.alert_token.clone(),
         ingest_auth,
         ingest_token_review,
         ingest_allow: std::sync::Arc::new(config.ingest_allow.clone()),

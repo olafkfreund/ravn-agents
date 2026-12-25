@@ -1,0 +1,205 @@
+{{/*
+ravn-portal — the web UI, opt-in. nginx runs as uid 101 on a read-only root
+filesystem; /run, /var/cache/nginx and /tmp are emptyDirs. The config
+mirrors docker/nginx.conf with listen 8080 and the upstream from values.
+*/}}
+{{- if .Values.portal.enabled }}
+{{- if and (not .Values.server.enabled) (eq .Values.portal.upstream "http://ravn-server:8080") }}
+{{- fail "portal.enabled=true without server.enabled=true needs portal.upstream (nginx cannot start without the upstream host)" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ravn-portal-nginx
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ravn.labels" . | nindent 4 }}
+    app.kubernetes.io/component: portal
+data:
+  # The image's nginx.conf with a fixed worker count: "auto" starts one
+  # worker per node CPU, ignores the CPU limit, and was OOM-killed at 64Mi
+  # on a 128-CPU node. No "user": the pod is already non-root.
+  nginx.conf: |
+    worker_processes  2;
+
+    error_log  /var/log/nginx/error.log notice;
+    pid        /run/nginx.pid;
+
+    events {
+        worker_connections  1024;
+    }
+
+    http {
+        include       /etc/nginx/mime.types;
+        default_type  application/octet-stream;
+
+        log_format  main  '$remote_addr - $remote_user [$time_local] "$request" '
+                          '$status $body_bytes_sent "$http_referer" '
+                          '"$http_user_agent" "$http_x_forwarded_for"';
+
+        access_log  /var/log/nginx/access.log  main;
+
+        sendfile        on;
+        keepalive_timeout  65;
+
+        include /etc/nginx/conf.d/*.conf;
+    }
+  default.conf: |
+    server {
+        listen 8080;
+        root /usr/share/nginx/html;
+        index index.html;
+
+        # SPA: serve index.html for client-side routes.
+        location / {
+            try_files $uri /index.html;
+        }
+
+        # Proxy the control-plane API.
+        location /api/ {
+            proxy_pass {{ .Values.portal.upstream }};
+        }
+        location = /auth/config {
+            proxy_pass {{ .Values.portal.upstream }};
+        }
+        location = /openapi.json {
+            proxy_pass {{ .Values.portal.upstream }};
+        }
+
+        # Live event stream (WebSocket upgrade).
+        location /ws/ {
+            # The query string carries the access token; do not log it (upstream
+            # errors name the URL too).
+            access_log off;
+            error_log /dev/null;
+            proxy_pass {{ .Values.portal.upstream }};
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection "upgrade";
+            proxy_read_timeout 1h;
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ravn-portal
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ravn.labels" . | nindent 4 }}
+    app.kubernetes.io/component: portal
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "ravn.componentSelectorLabels" (list . "portal") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ravn.labels" . | nindent 8 }}
+        app.kubernetes.io/component: portal
+      annotations:
+        # Restarts nginx when the upstream changes; the rest of the ConfigMap
+        # changes only with the chart version, which is already a pod label.
+        checksum/upstream: {{ .Values.portal.upstream | sha256sum | trunc 16 | quote }}
+        {{- with .Values.portal.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      # nginx never calls the Kubernetes API.
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        fsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: portal
+          image: "{{ .Values.portal.image.repository }}:{{ .Values.portal.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.portal.resources | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+          volumeMounts:
+            # The whole directory, not subPath; the image's entrypoint then
+            # skips its read-only default.conf with a log line.
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+            - name: nginx-main
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+              readOnly: true
+            - name: run
+              mountPath: /run
+            - name: cache
+              mountPath: /var/cache/nginx
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: nginx-conf
+          configMap:
+            name: ravn-portal-nginx
+            items:
+              - key: default.conf
+                path: default.conf
+        - name: nginx-main
+          configMap:
+            name: ravn-portal-nginx
+            items:
+              - key: nginx.conf
+                path: nginx.conf
+        - name: run
+          emptyDir: {}
+        - name: cache
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.portal.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.portal.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.portal.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ravn-portal
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ravn.labels" . | nindent 4 }}
+    app.kubernetes.io/component: portal
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "ravn.componentSelectorLabels" (list . "portal") | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+{{- end }}

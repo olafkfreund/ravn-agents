@@ -33,11 +33,21 @@ use uuid::Uuid;
 use crate::command::CommandSigner;
 use crate::db::{self, Decided, ResultOutcome, Transition};
 use crate::notify::{Kind, Notification};
-use crate::policy::{BlastLimits, Hold, PolicyDecision};
+use crate::policy::{BlastLimits, Hold, PolicyDecision, Target};
 
 // ---------------------------------------------------------------------------
 // Typed field accessor (#151)
 // ---------------------------------------------------------------------------
+
+/// The label an alert carries to opt in to remediation (#232).
+pub const ALERT_OPT_IN_LABEL: &str = "ravn_remediate";
+
+/// An alert may start a template only when it opted in and maps to one agent (#232).
+pub fn alert_opted_in(event: &Event) -> bool {
+    matches!(&event.payload, Payload::Alert(p)
+        if p.labels.get(ALERT_OPT_IN_LABEL).map(String::as_str) == Some("true"))
+        && !event.agent_id.0.is_nil()
+}
 
 /// Walk a dotted path (e.g. `payload.unit`) through an [`Event`] and return
 /// the string value at that leaf, without serialising the whole event to JSON.
@@ -138,6 +148,13 @@ pub fn event_field<'e>(event: &'e Event, path: &str) -> Option<&'e str> {
             Payload::KubeNode(p) => Some(p.condition.as_str()),
             _ => None,
         },
+        _ if path.starts_with("payload.labels.") => match &event.payload {
+            Payload::Alert(p) => p
+                .labels
+                .get(&path["payload.labels.".len()..])
+                .map(String::as_str),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -176,7 +193,18 @@ pub fn validate_event_path(path: &str) -> bool {
             | "payload.container"
             | "payload.node"
             | "payload.condition"
-    )
+    ) || path
+        .strip_prefix("payload.labels.")
+        .is_some_and(is_label_name)
+}
+
+/// Prometheus' label name syntax, `[A-Za-z_][A-Za-z0-9_]*` (#232).
+fn is_label_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 pub(crate) fn severity_str(s: ravn_core::Severity) -> &'static str {
@@ -204,6 +232,7 @@ fn payload_kind_str(p: &Payload) -> &'static str {
         // completeness.
         Payload::CircuitBreakerTrip(_) => "circuit_breaker_trip",
         Payload::AgentSilence(_) => "agent_silence",
+        Payload::Alert(_) => "alert",
     }
 }
 
@@ -275,6 +304,10 @@ impl TemplateRegistry {
         if source == ravn_core::Source::RavnInternal {
             return None;
         }
+        // An alert starts a template only on opt-in (#232).
+        if source == ravn_core::Source::Alert && !alert_opted_in(event) {
+            return None;
+        }
         for template in &self.templates {
             if template.match_.source != source {
                 continue;
@@ -329,7 +362,8 @@ fn validate_template_paths(template: &Template) -> anyhow::Result<()> {
                  payload.old_hash, payload.diff, payload.action, payload.user, \
                  payload.remote_addr, payload.mechanism, payload.from, payload.to, \
                  payload.namespace, payload.name, payload.object_kind, payload.reason, \
-                 payload.container, payload.node, payload.condition",
+                 payload.container, payload.node, payload.condition, \
+                 payload.labels.<name>",
                 template.id,
                 path
             );
@@ -344,7 +378,8 @@ fn validate_template_paths(template: &Template) -> anyhow::Result<()> {
                  payload.old_hash, payload.diff, payload.action, payload.user, \
                  payload.remote_addr, payload.mechanism, payload.from, payload.to, \
                  payload.namespace, payload.name, payload.object_kind, payload.reason, \
-                 payload.container, payload.node, payload.condition",
+                 payload.container, payload.node, payload.condition, \
+                 payload.labels.<name>",
                 template.id,
                 param_name,
                 spec.from
@@ -477,6 +512,59 @@ pub fn build_command(
     };
     signer.sign(&mut env);
     Ok(env)
+}
+
+/// The resolved actions of a proposal, exactly as [`build_command`] would put
+/// them in the signed envelope — shown before approval and by the dry-run CLI.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct StepPreview {
+    pub preconditions: Vec<ravn_core::Condition>,
+    pub steps: Vec<ravn_core::Capability>,
+    pub verify: Option<ravn_core::Verify>,
+    pub rollback: ravn_core::Rollback,
+}
+
+/// Resolve a template's actions against `params` without signing. Mirrors the
+/// resolution in [`build_command`] (kept separate so signing code stays
+/// untouched); `preview_matches_signed_command_for_every_template` pins them.
+pub fn preview_steps(
+    template: &Template,
+    params: &BTreeMap<String, String>,
+) -> anyhow::Result<StepPreview> {
+    let steps = template
+        .steps
+        .iter()
+        .map(|c| c.resolve(params))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!("resolving steps: {e}"))?;
+    let preconditions = template
+        .preconditions
+        .iter()
+        .map(|c| {
+            Ok(ravn_core::Condition {
+                check: c.check.resolve(params)?,
+                equals: c.equals.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>, ravn_core::RenderError>>()
+        .map_err(|e| anyhow::anyhow!("resolving preconditions: {e}"))?;
+    let verify = match &template.verify {
+        Some(v) => Some(ravn_core::Verify {
+            check: v
+                .check
+                .resolve(params)
+                .map_err(|e| anyhow::anyhow!("resolving verify: {e}"))?,
+            equals: v.equals.clone(),
+            timeout_s: v.timeout_s,
+        }),
+        None => None,
+    };
+    Ok(StepPreview {
+        preconditions,
+        steps,
+        verify,
+        rollback: template.rollback,
+    })
 }
 
 // ── Dedup key ────────────────────────────────────────────────────────────────
@@ -683,7 +771,8 @@ pub enum AutoOutcome {
 /// to do: `auto` signs + enqueues the command immediately and records it as
 /// approved-by-[`ApprovalRef::PolicyAuto`]; `approve` records a pending proposal
 /// for a human (the default); `forbid` produces nothing. Never errors the
-/// ingestion path.
+/// ingestion path. The policy sees the template id, the agent's labels and the
+/// K8s namespace (#230).
 ///
 /// The work runs in a spawned task, so ingestion is not delayed by its DB I/O.
 /// At most [`PREPARE_CONCURRENCY`](crate::state::PREPARE_CONCURRENCY) tasks run
@@ -739,9 +828,25 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
         proposal.rationale = format!("{} {}", proposal.rationale, note);
     }
 
-    let decision = state
-        .policy
-        .evaluate(&event.host, template.risk_tier, &template_id);
+    let labels = if state.policy.uses_labels() {
+        match db::agent_labels(&state.pool, event.agent_id.0).await {
+            Ok(labels) => labels,
+            Err(e) => {
+                // Fail closed (#230): without labels a label-scoped rule could fall through to a broader `auto`.
+                tracing::warn!(%e, template = %template_id, host = %event.host, "agent labels unreadable; remediation dropped");
+                return;
+            }
+        }
+    } else {
+        BTreeMap::new()
+    };
+    let target = Target {
+        host: &event.host,
+        template_id: &template_id,
+        namespace: event_field(event, "payload.namespace"),
+        labels: &labels,
+    };
+    let decision = state.policy.evaluate(&target, template.risk_tier);
 
     // An unmarked recurrence must not auto-run: fail closed, as for the limits (#234).
     let decision = if marked.is_none() && decision == PolicyDecision::Auto {
@@ -916,6 +1021,54 @@ pub(crate) mod tests {
             "/../../templates"
         )))
         .expect("load templates")
+    }
+
+    /// O2 (#235): what the preview shows is what approval signs, for every
+    /// shipped and example template.
+    #[test]
+    fn preview_matches_signed_command_for_every_template() {
+        let signer = signer();
+        let mut checked = 0;
+        for dir in ["templates", "examples/remediation-templates"] {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(dir);
+            let reg = TemplateRegistry::load_dir(&dir).expect("load templates");
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                    continue;
+                }
+                let parsed: Template =
+                    toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                let tpl = reg.get(&parsed.id).expect("loaded");
+                // A plain value, and one with spaces and shell metacharacters
+                // (Kubernetes templates refuse it: both sides must fail alike).
+                for value in ["x-1", "a b;$'\"\\`"] {
+                    let params: Vec<(&str, &str)> =
+                        tpl.parameters.keys().map(|k| (k.as_str(), value)).collect();
+                    let p = proposal(&params);
+                    let signed = build_command(&p, tpl, &signer, ApprovalRef::PolicyAuto, 600)
+                        .map(|env| StepPreview {
+                            preconditions: env.preconditions,
+                            steps: env.steps,
+                            verify: env.verify,
+                            rollback: env.rollback,
+                        })
+                        .map_err(|e| e.to_string());
+                    let preview = preview_steps(tpl, &p.params).map_err(|e| e.to_string());
+                    assert_eq!(preview, signed, "{} with {value:?}", path.display());
+                    if value == "x-1" {
+                        assert!(preview.is_ok(), "{}", path.display());
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 8,
+            "found {checked} templates; expected the 3 shipped and 5 examples"
+        );
     }
 
     #[test]
@@ -1369,6 +1522,109 @@ pub(crate) mod tests {
                 event.payload
             );
         }
+    }
+
+    /// An alert event (#232) with these labels, mapped to `agent`.
+    pub(crate) fn alert_event(labels: &[(&str, &str)], agent: Uuid) -> Event {
+        let mut event = failed_unit_event("unused.service");
+        event.agent_id = AgentId(agent);
+        event.payload = Payload::Alert(ravn_core::AlertPayload {
+            alertname: "UnitFailed".into(),
+            fingerprint: "fp".into(),
+            labels: labels
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            starts_at: event.occurred_at,
+            ..Default::default()
+        });
+        event
+    }
+
+    /// The alert template of the docs and the runtime check (#232).
+    pub(crate) fn alert_template() -> Template {
+        Template {
+            id: "alert-unit-restart".to_string(),
+            version: 1,
+            title: "Restart the unit an alert names".to_string(),
+            risk_tier: RiskTier::Safe,
+            match_: TemplateMatch {
+                source: Source::Alert,
+                conditions: BTreeMap::new(),
+            },
+            parameters: [(
+                "unit".to_string(),
+                ParameterSpec {
+                    ty: ParamType::String,
+                    from: "payload.labels.name".to_string(),
+                },
+            )]
+            .into(),
+            preconditions: vec![],
+            steps: vec![Capability::RestartUnit {
+                unit: "{{unit}}".to_string(),
+            }],
+            verify: None,
+            rollback: Rollback::None,
+        }
+    }
+
+    /// A registry holding only [`alert_template`].
+    pub(crate) fn alert_registry() -> TemplateRegistry {
+        TemplateRegistry {
+            templates: vec![alert_template()],
+        }
+    }
+
+    /// An alert starts a template only with the label and one mapped agent (#232).
+    #[test]
+    fn alert_needs_opt_in_label_and_an_agent() {
+        let registry = alert_registry();
+        let name = ("name", "nginx.service");
+        let agent = Uuid::now_v7();
+        for (labels, agent, matches) in [
+            (vec![name], agent, false),
+            (vec![name, (ALERT_OPT_IN_LABEL, "true")], Uuid::nil(), false),
+            (vec![name, (ALERT_OPT_IN_LABEL, "yes")], agent, false),
+            (vec![name, (ALERT_OPT_IN_LABEL, "true")], agent, true),
+        ] {
+            let event = alert_event(&labels, agent);
+            assert_eq!(
+                registry.match_event(&event).map(|t| t.id.as_str()),
+                matches.then_some("alert-unit-restart"),
+                "{labels:?} {agent}"
+            );
+        }
+    }
+
+    #[test]
+    fn alert_label_paths_resolve_and_validate() {
+        for (path, valid) in [
+            ("payload.labels.name", true),
+            ("payload.labels._x9", true),
+            ("payload.labels.", false),
+            ("payload.labels.a.b", false),
+            ("payload.labels.9x", false),
+            ("payload.labels.a-b", false),
+        ] {
+            assert_eq!(validate_event_path(path), valid, "{path}");
+        }
+        let event = alert_event(&[("name", "nginx.service")], Uuid::now_v7());
+        assert_eq!(
+            event_field(&event, "payload.labels.name"),
+            Some("nginx.service")
+        );
+        assert_eq!(event_field(&event, "payload.labels.other"), None);
+        let params = resolve_params(&alert_template(), &event).unwrap();
+        assert_eq!(
+            params.get("unit").map(String::as_str),
+            Some("nginx.service")
+        );
+        assert_eq!(
+            event_field(&failed_unit_event("a.service"), "payload.labels.name"),
+            None
+        );
+        assert!(validate_template_paths(&alert_template()).is_ok());
     }
 
     /// The typed accessor must return the right string for common paths.
@@ -1930,7 +2186,7 @@ pub(crate) mod tests {
     }
 
     /// Wait, at most 5 s, until `n` sessions of database `db` wait for a lock.
-    async fn lock_waiters(admin: &PgPool, db: &str, n: i64) {
+    pub(crate) async fn lock_waiters(admin: &PgPool, db: &str, n: i64) {
         for _ in 0..250 {
             let waiting: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_stat_activity WHERE datname = $1 AND wait_event_type = 'Lock'",

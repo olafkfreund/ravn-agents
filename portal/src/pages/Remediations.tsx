@@ -6,6 +6,9 @@ import {
   listRemediations,
   nextBefore,
   listTransitions,
+  previewErrorMessage,
+  previewRemediation,
+  capabilityText,
   rejectRemediation,
   remediationErrorMessage,
   type RemediationRecord,
@@ -243,6 +246,13 @@ export function Remediations() {
     queryKey: ["remediation-transitions", selectedRecord?.proposal.id],
     queryFn: () => listTransitions(selectedRecord!.proposal.id),
     enabled: Boolean(selectedRecord),
+  });
+  const previewQ = useQuery({
+    queryKey: ["remediation-preview", selectedRecord?.proposal.id],
+    queryFn: () => previewRemediation(selectedRecord!.proposal.id),
+    // Decided proposals: the steps that ran are in the transitions, not a preview.
+    enabled: Boolean(selectedRecord && isPending(selectedRecord)),
+    retry: false,
   });
 
   return (
@@ -510,6 +520,39 @@ export function Remediations() {
               </div>
               <p className="text-fg-dim pt-1">{selectedRecord.proposal.rationale}</p>
             </div>
+
+            {isPending(selectedRecord) && (
+              <div className="space-y-2 border-t border-line pt-4">
+                <h4 className="font-mono text-[11px] uppercase tracking-[0.14em] text-fg-mute">
+                  Steps approval will sign
+                </h4>
+                {previewQ.isLoading && <p className="text-xs text-fg-mute">Loading steps…</p>}
+                {previewQ.isError && (
+                  <p className="text-xs text-sev-error">{previewErrorMessage(previewQ.error)}</p>
+                )}
+                {previewQ.data && (
+                  <div className="space-y-2 font-mono text-[11px]">
+                    <ol className="list-decimal space-y-1 pl-5 text-fg">
+                      {previewQ.data.steps.map((s, i) => (
+                        <li key={i} className="break-all">{capabilityText(s)}</li>
+                      ))}
+                    </ol>
+                    {previewQ.data.preconditions.map((c, i) => (
+                      <div key={i} className="break-all text-fg-mute">
+                        before: {capabilityText(c.check)} = {c.equals}
+                      </div>
+                    ))}
+                    {previewQ.data.verify && (
+                      <div className="break-all text-fg-mute">
+                        verify: {capabilityText(previewQ.data.verify.check)} = {previewQ.data.verify.equals} within{" "}
+                        {previewQ.data.verify.timeout_s}s
+                      </div>
+                    )}
+                    <div className="text-fg-mute">rollback: {previewQ.data.rollback}</div>
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="space-y-2 border-t border-line pt-4">
               <h4 className="font-mono text-[11px] uppercase tracking-[0.14em] text-fg-mute">

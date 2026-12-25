@@ -2,7 +2,8 @@
 //! Kubernetes Events API for workload failure signals — `OOMKilled`,
 //! `CrashLoopBackOff`, `BackOff`, `FailedScheduling`, `ImagePullBackOff`,
 //! probe `Unhealthy`, evictions — and publishes each as a ravn-core
-//! `KubeWorkload` Message to the control plane.
+//! `KubeWorkload` Message to the control plane. It also polls Deployments,
+//! PVCs, HPAs and (opt-in) TLS Secrets for faults that raise no Event (#248).
 //!
 //! It runs as its own binary (not a `ravnd --mode`): the host agent is a small
 //! CPU-only daemon, while this needs the heavy kube-rs client and a wholly
@@ -22,6 +23,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = Config::from_env()?;
+    let health_config = ravn_k8s::health::Config::from_env(config.namespace.clone())?;
     tracing::info!(
         agent_id = %config.agent_id.0,
         host = %config.host,
@@ -56,6 +58,14 @@ async fn main() -> anyhow::Result<()> {
             tracing::warn!(%e, "k8s log scraper exited");
         }
     });
+
+    tokio::spawn(ravn_k8s::health::run(
+        client.clone(),
+        health_config,
+        config.agent_id,
+        config.host.clone(),
+        publisher.clone(),
+    ));
 
     watcher::run(
         client,

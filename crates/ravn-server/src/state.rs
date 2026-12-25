@@ -115,6 +115,8 @@ pub struct AppState {
     pub ca: Option<Arc<Ca>>,
     /// Bootstrap token agents present to enroll. Paired with `ca`.
     pub enroll_token: Option<String>,
+    /// Bearer token of the alert endpoints (#232). `None` disables them.
+    pub alert_token: Option<String>,
     /// ServiceAccount-token validator for the authenticated HTTP ingest
     /// endpoint (#57). `None` disables JWKS validation.
     pub ingest_auth: Option<Arc<IngestAuth>>,

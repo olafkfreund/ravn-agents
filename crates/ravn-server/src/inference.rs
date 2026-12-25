@@ -113,7 +113,7 @@ impl InferenceClient {
     }
 }
 
-/// Build the user prompt describing a K8s event for the model.
+/// Build the user prompt describing a K8s event or an alert (#232) for the model.
 fn build_user_prompt(event: &Event) -> String {
     let head = format!("Event: {} (severity: {:?}).", event.title, event.severity);
     let detail = match &event.payload {
@@ -144,8 +144,22 @@ fn build_user_prompt(event: &Event) -> String {
             p.condition,
             p.message.as_deref().unwrap_or("")
         ),
+        Payload::Alert(p) => {
+            let mut line = format!("Alert {} ({:?}) on {}.", p.alertname, p.status, event.host);
+            for (label, key) in [("Summary", "summary"), ("Description", "description")] {
+                if let Some(text) = p.annotations.get(key) {
+                    line.push_str(&format!(" {label}: {text}."));
+                }
+            }
+            let labels: Vec<String> = p.labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            format!(
+                "{line} Labels: {}.\nThis alert comes from monitoring and may concern a host or \
+                 service rather than a Kubernetes cluster; the check need not be a kubectl command.",
+                labels.join(", ")
+            )
+        }
         // Non-K8s events are explained on the host agent; we only reach here for
-        // K8s sources, but degrade gracefully.
+        // K8s sources and alerts, but degrade gracefully.
         _ => event.title.clone(),
     };
     redact(&format!("{head}\n{detail}"))
@@ -262,6 +276,46 @@ mod tests {
             }),
             "CrashLoopBackOff: Pod shop/api-0",
         )
+    }
+
+    #[test]
+    fn alert_prompt_names_alert_and_redacts() {
+        let alert = |status| {
+            event(
+                Payload::Alert(ravn_core::AlertPayload {
+                    alertname: "DiskFull".into(),
+                    status,
+                    fingerprint: "fp".into(),
+                    labels: [("instance".to_string(), "web-01:9100".to_string())].into(),
+                    annotations: [
+                        ("summary".to_string(), "/ is 97% full".to_string()),
+                        (
+                            "description".to_string(),
+                            format!("token API_TOKEN={} in the log", SECRETS[1]),
+                        ),
+                    ]
+                    .into(),
+                    starts_at: Utc::now(),
+                    ..Default::default()
+                }),
+                "DiskFull: / is 97% full",
+            )
+        };
+        for (status, word) in [
+            (ravn_core::AlertStatus::Firing, "Firing"),
+            (ravn_core::AlertStatus::Resolved, "Resolved"),
+        ] {
+            let prompt = build_user_prompt(&alert(status));
+            for want in [
+                "Alert DiskFull",
+                word,
+                "/ is 97% full",
+                "instance=web-01:9100",
+            ] {
+                assert!(prompt.contains(want), "{want} missing: {prompt}");
+            }
+            assert!(!prompt.contains(SECRETS[1]), "secret leaked: {prompt}");
+        }
     }
 
     #[tokio::test]

@@ -14,8 +14,8 @@
 //! - `ravn_agents{status}` — gauge: online / stale / offline agent counts
 //! - `ravn_remediation_outcomes_total{status}` — per-ActionStatus counter
 //! - `ravn_remediation_proposed_total{decision}` — auto / approve / forbid
-//! - `ravn_circuit_breaker_trips_total` — times the breaker downgraded auto → approve
-//! - `ravn_circuit_breaker_overflow_total` — auto → approve because the breaker could not track the key
+//! - `ravn_circuit_breaker_trips_total` — times the breaker or a blast-radius cap held auto → approve
+//! - `ravn_circuit_breaker_overflow_total` — auto → approve refused because the blast-radius limits could not be read
 //! - `ravn_kill_switch_active` — 1 when auto-remediation is globally disabled
 //! - `ravn_fleet_frozen` — 1 while the fleet is frozen
 //! - `ravn_inference_latency_seconds` — histogram of successful inference calls
@@ -49,11 +49,11 @@ pub struct Metrics {
     /// Remediation proposals created, labeled by the policy decision taken
     /// (`auto`, `approve`, `forbid`).
     pub remediation_proposed: IntCounterVec,
-    /// Circuit-breaker trips: each time an `auto` decision was downgraded to
-    /// `approve` because the (host, template) hit rate limit.
+    /// Circuit-breaker trips: each time an `auto` decision was held for a
+    /// human by the (host, template) breaker or a blast-radius cap (#229).
     pub circuit_breaker_trips: IntCounter,
-    /// `auto` decisions downgraded because the breaker's table was full or the
-    /// host name too long (#193).
+    /// `auto → approve` refused because the blast-radius limits could not be
+    /// read (#229).
     pub circuit_breaker_overflow: IntCounter,
     /// 1 when the global auto-remediation kill switch is active, 0 otherwise.
     pub kill_switch_active: IntGauge,
@@ -126,7 +126,7 @@ impl Metrics {
         .expect("valid metric");
         let circuit_breaker_overflow = IntCounter::new(
             "ravn_circuit_breaker_overflow_total",
-            "auto → approve because the breaker could not track the (host, template) pair",
+            "auto → approve refused because the blast-radius limits could not be read",
         )
         .expect("valid metric");
         let kill_switch_active = IntGauge::new(

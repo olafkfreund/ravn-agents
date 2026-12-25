@@ -40,8 +40,15 @@ sandbox:
 ### Least privilege & network
 
 - The Kubernetes controller and node-agent use a **read-only** ClusterRole
-  (`get`, `list`, `watch`). The optional executor may `get`, `list` and `delete`
-  pods and `get` and `patch` deployments. The Helm chart
+  (`get`, `list`, `watch`). The controller also reads Deployments, PVCs and
+  HPAs for its health checks (#248). The opt-in TLS expiry check
+  (`controller.healthChecks.tlsSecrets=true`, or
+  `k8s/rbac/controller-tls-secrets-rbac.yaml`) adds `list` on Secrets, which
+  RBAC cannot narrow to `kubernetes.io/tls`: the controller can then read every
+  Secret **cluster-wide** (both grants are ClusterRoles, even with
+  `RAVN_K8S_NAMESPACE` set). It requests only TLS Secrets, parses only
+  `tls.crt` and never logs or sends Secret data. The optional executor may
+  `get`, `list` and `delete` pods and `get` and `patch` deployments. The Helm chart
   (`executor.enabled=true`) grants this **cluster-wide** through a ClusterRole,
   `kube-system` included; the raw manifests in `k8s/rbac/executor-rbac.yaml`
   grant it per namespace through Roles.

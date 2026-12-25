@@ -20,7 +20,8 @@ metadata:
     app.kubernetes.io/component: node-agent
 ---
 # The controller watches the Events API (cluster-wide) and reads Pods for
-# context.
+# context, and the Deployments, PVCs and HPAs the health checks read (#248);
+# the opt-in TLS check's Secrets rule is k8s/rbac/controller-tls-secrets-rbac.yaml.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -33,6 +34,15 @@ rules:
     verbs: ["get", "list", "watch"]
   - apiGroups: ["events.k8s.io"]
     resources: ["events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
     verbs: ["get", "list", "watch"]
 ---
 # The node-agent watches Node status conditions.

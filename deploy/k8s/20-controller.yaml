@@ -47,6 +47,9 @@ spec:
             # RAVN_INGEST_ALLOW="...:ravn-controller=<host>,id:<cluster-uuid>"
             # - name: RAVN_CONTROLLER_ID
             #   value: "REPLACE-WITH-CLUSTER-UUID"
+            # Opt-in TLS expiry check (#248); apply k8s/rbac/controller-tls-secrets-rbac.yaml first.
+            # - name: RAVN_HEALTH_TLS_SECRETS
+            #   value: "true"
             - name: RAVN_LOG
               value: "info"
             - name: RAVN_BUFFER_PATH

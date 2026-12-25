@@ -83,6 +83,11 @@ pub fn fault_signature(event: &Event) -> String {
             if p.recovered { "recovered" } else { "raised" }.into(),
         ),
         Payload::OomKill(p) => (p.process.clone(), "oom_kill".into()),
+        // Alert (#232): keyed by alert name + status.
+        Payload::Alert(p) => (
+            p.alertname.clone(),
+            format!("{:?}", p.status).to_lowercase(),
+        ),
     };
     format!("{source}:{key}:{state}")
 }

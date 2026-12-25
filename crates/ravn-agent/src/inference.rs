@@ -260,6 +260,8 @@ pub fn build_user_prompt(event: &Event) -> String {
                 p.process, p.message
             ));
         }
+        // Control-plane event (#232): the arm keeps the match total.
+        Payload::Alert(p) => s.push_str(&format!("Alert {} ({:?})\n", p.alertname, p.status)),
     }
     redact(&s)
 }

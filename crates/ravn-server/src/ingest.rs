@@ -75,6 +75,14 @@ pub async fn run(state: AppState) {
 /// no side effects beyond attaching a late explanation (#190, #192). `false`
 /// when the message was not stored.
 pub async fn persist_message(state: &AppState, message: &Message) -> bool {
+    if message.event.source() == ravn_core::Source::Alert {
+        tracing::warn!(
+            event_id = %message.event.id,
+            "dropping an alert published by an agent; alerts come only from the alert endpoints"
+        );
+        state.metrics.ingest_errors.inc();
+        return true;
+    }
     let inserted = match db::insert_message(&state.pool, message).await {
         Ok(inserted) => inserted,
         Err(error) => {
@@ -88,10 +96,10 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
             return true;
         };
         match db::update_explanation(&state.pool, &message.event, explanation).await {
-            Ok(true) => {
+            Ok(Some(_)) => {
                 let _ = state.events_tx.send(db::message_to_stored(message));
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(error) => {
                 tracing::error!(%error, event_id = %message.event.id, "failed to store explanation");
                 state.metrics.ingest_errors.inc();
@@ -142,7 +150,7 @@ pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
     }
     if !matches!(
         message.event.source(),
-        Source::KubeWorkload | Source::KubeNode
+        Source::KubeWorkload | Source::KubeNode | Source::Alert
     ) {
         return;
     }
@@ -153,7 +161,7 @@ pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
         return;
     };
 
-    let event = message.event.clone();
+    let mut event = message.event.clone();
     let pool = state.pool.clone();
     let events_tx = state.events_tx.clone();
     let metrics = state.metrics.clone();
@@ -168,8 +176,9 @@ pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
                 metrics.inference_latency_seconds.observe(elapsed);
 
                 match db::update_explanation(&pool, &event, &explanation).await {
-                    Ok(true) => {}
-                    Ok(false) => return, // already explained
+                    // The stored title and payload: an alert may have resolved meanwhile.
+                    Ok(Some((title, payload))) => (event.title, event.payload) = (title, payload.0),
+                    Ok(None) => return, // already explained
                     Err(error) => {
                         tracing::warn!(%error, event_id = %event.id, "failed to store explanation");
                         return;

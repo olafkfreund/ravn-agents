@@ -130,6 +130,13 @@ pub fn salient_tokens(event: &Event) -> Vec<String> {
             tokens.push(p.target.clone());
         }
         Payload::OomKill(p) => tokens.push(p.process.clone()),
+        // Alert (#232): its name and summary ground an explanation.
+        Payload::Alert(p) => {
+            tokens.push(p.alertname.clone());
+            if let Some(summary) = p.annotations.get("summary") {
+                tokens.push(summary.clone());
+            }
+        }
     }
     tokens.retain(|t| !t.trim().is_empty());
     tokens

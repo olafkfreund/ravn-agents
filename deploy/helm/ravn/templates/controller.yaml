@@ -61,6 +61,10 @@ spec:
             - name: RAVN_K8S_NAMESPACE
               value: {{ .Values.controller.watchNamespace | quote }}
             {{- end }}
+            {{- if .Values.controller.healthChecks.tlsSecrets }}
+            - name: RAVN_HEALTH_TLS_SECRETS
+              value: "true"
+            {{- end }}
             {{- with .Values.controller.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

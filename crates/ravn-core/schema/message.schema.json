@@ -22,6 +22,14 @@
     }
   },
   "definitions": {
+    "AlertStatus": {
+      "description": "Whether an alert is firing or resolved (#232).",
+      "type": "string",
+      "enum": [
+        "firing",
+        "resolved"
+      ]
+    },
     "Event": {
       "description": "A normalized detection event.\n\nDeterministic: produced by a tap, independent of any LLM (\"taps fire the alarm; the model only explains\"). Inference enrichment is attached downstream via [`crate::Message`], never here.",
       "type": "object",
@@ -533,6 +541,65 @@
             }
           },
           "additionalProperties": true
+        },
+        {
+          "description": "An alert from Alertmanager or the generic webhook (#232). Raised by the control plane's alert endpoints, never sent by an agent.",
+          "type": "object",
+          "required": [
+            "alertname",
+            "fingerprint",
+            "kind",
+            "starts_at",
+            "status"
+          ],
+          "properties": {
+            "alertname": {
+              "description": "The `alertname` label, or `alert` when there is none.",
+              "type": "string"
+            },
+            "annotations": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "ends_at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "date-time"
+            },
+            "fingerprint": {
+              "description": "Alertmanager's fingerprint, or one derived from the labels.",
+              "type": "string"
+            },
+            "generator_url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "alert"
+              ]
+            },
+            "labels": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "starts_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "status": {
+              "$ref": "#/definitions/AlertStatus"
+            }
+          }
         }
       ]
     },

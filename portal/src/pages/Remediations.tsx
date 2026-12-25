@@ -58,6 +58,14 @@ function ApprovalBadge({ record }: { record: RemediationRecord }) {
     }
   }
 
+  if (dec.decision === "expired") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full border border-line-soft bg-surface-2 px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-fg-mute">
+        Expired
+      </span>
+    );
+  }
+
   return (
     <span className="inline-flex items-center gap-1 rounded-full border border-sev-warning/30 bg-sev-warning/10 px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-sev-warning">
       Pending
@@ -75,6 +83,17 @@ function ExecutionStatus({ record }: { record: RemediationRecord }) {
         <span className="font-semibold text-sev-error">Rejection Details:</span>{" "}
         Rejected by <span className="font-semibold">{dec.by}</span>
         {dec.reason && <> with reason: <span className="italic text-fg font-mono">"{dec.reason}"</span></>}
+        {" · "}
+        <span className="text-fg-mute font-mono">{relativeTime(dec.at)}</span>
+      </div>
+    );
+  }
+
+  if (dec.decision === "expired") {
+    return (
+      <div className="mt-3 rounded-lg border border-line-soft bg-surface-2 px-3 py-2 text-xs text-fg-dim">
+        <span className="font-semibold">Expired:</span>{" "}
+        nobody decided in time, so nothing was run. A new proposal appears when the fault fires again
         {" · "}
         <span className="text-fg-mute font-mono">{relativeTime(dec.at)}</span>
       </div>

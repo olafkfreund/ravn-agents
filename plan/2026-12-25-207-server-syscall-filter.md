@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 207
 author: olafkfreund
 spec: spec/2026-12-25-207-server-syscall-filter.md

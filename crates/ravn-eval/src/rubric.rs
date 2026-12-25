@@ -123,6 +123,8 @@ pub fn salient_tokens(event: &Event) -> Vec<String> {
             tokens.push(p.template_id.clone());
             tokens.push(p.host.clone());
         }
+        // Control-plane event (#212): no tokens to ground an explanation in.
+        Payload::AgentSilence(_) => {}
     }
     tokens.retain(|t| !t.trim().is_empty());
     tokens

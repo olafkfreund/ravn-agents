@@ -1633,6 +1633,129 @@ mod tests {
         rem::drop_scratch_db(admin, pool, name).await;
     }
 
+    /// One stored event when an agent goes silent and one when it returns (#212).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn silent_agent_raises_one_event_and_one_recovery() {
+        use crate::ingest::{sweep_silence, tests as ing};
+        use crate::remediation::tests as rem;
+
+        // A scratch database: the sweep looks at every row of `agents`.
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        state.events_tx = tokio::sync::broadcast::channel(16).0;
+        let mut live = state.events_tx.subscribe();
+        let window = std::time::Duration::from_secs(300);
+
+        // A and B heartbeat; K (like ravn-k8s) only ever published events.
+        let (a, b, k) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        db::record_heartbeat(&pool, &ing::heartbeat(a, "web-01")).await.unwrap();
+        db::record_heartbeat(&pool, &ing::heartbeat(b, "web-02")).await.unwrap();
+        db::touch_agent(&pool, k, "cluster-1").await.unwrap();
+        sqlx::query("UPDATE agents SET last_seen = now() - interval '10 minutes' WHERE agent_id = ANY($1)")
+            .bind(vec![a, k]).execute(&pool).await.unwrap();
+        // (agent, host, source, severity, title, payload kind, payload recovered), oldest first.
+        type Row = (Uuid, String, String, String, String, String, String);
+        let rows = || async {
+            sqlx::query_as::<_, Row>(
+                "SELECT agent_id, host, source, severity, title, payload->>'kind', payload->>'recovered' \
+                 FROM events ORDER BY occurred_at, id",
+            ).fetch_all(&pool).await.unwrap()
+        };
+        let row = |severity: &str, title: &str, recovered: &str| -> Row {
+            (a, "web-01".into(), "ravn_internal".into(), severity.into(), title.into(),
+             "agent_silence".into(), recovered.into())
+        };
+
+        // 1. A replica that may not raise yet stores nothing.
+        assert_eq!(sweep_silence(&state, window, false).await.unwrap(), 0);
+        // 2. Two sweeps started together, then a third: one event in total.
+        // (`overlapping_sweeps_raise_one_event` forces the two to overlap.)
+        let (first, second) =
+            tokio::join!(sweep_silence(&state, window, true), sweep_silence(&state, window, true));
+        assert_eq!(first.unwrap() + second.unwrap(), 1);
+        assert_eq!(sweep_silence(&state, window, true).await.unwrap(), 0);
+        // 3. It is A's: not B (reporting), not K (never sent a heartbeat).
+        let silent = row("error", "agent went silent: web-01", "false");
+        assert_eq!(rows().await, std::slice::from_ref(&silent));
+        // 4. The event is not a sign of life from the agent.
+        let aged: bool = sqlx::query_scalar(
+            "SELECT last_seen < now() - interval '9 minutes' FROM agents WHERE agent_id = $1",
+        ).bind(a).fetch_one(&pool).await.unwrap();
+        assert!(aged);
+        // 5. A heartbeat brings one recovery event, whatever `raise` says, and no more.
+        db::record_heartbeat(&pool, &ing::heartbeat(a, "web-01")).await.unwrap();
+        assert_eq!(sweep_silence(&state, window, false).await.unwrap(), 1);
+        assert_eq!(sweep_silence(&state, window, true).await.unwrap(), 0);
+        let back = row("notice", "agent is back: web-01", "true");
+        assert_eq!(rows().await, [silent, back]);
+        // 6. Both went to the live stream.
+        let titles = [live.try_recv().unwrap().title, live.try_recv().unwrap().title];
+        assert_eq!(titles, ["agent went silent: web-01", "agent is back: web-01"]);
+        assert!(live.try_recv().is_err());
+        // 7. Both are in the API the portal and the MCP tools read.
+        let request = Request::builder().uri("/api/events?limit=50")
+            .header(AUTHORIZATION, "Bearer test-viewer").body(Body::empty()).unwrap();
+        let response = router(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let mut listed: Vec<String> = serde_json::from_slice::<Vec<serde_json::Value>>(&body).unwrap()
+            .iter().map(|e| format!("{} {}", e["source"].as_str().unwrap(), e["title"].as_str().unwrap()))
+            .collect();
+        listed.sort();
+        assert_eq!(listed, ["ravn_internal agent is back: web-01", "ravn_internal agent went silent: web-01"]);
+        // 8. Nothing was proposed for either event.
+        let proposed: i64 = sqlx::query_scalar("SELECT count(*) FROM remediation_records")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(proposed, 0);
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// Two sweeps in flight on the same agent, as two replicas are, still raise
+    /// one event (#212): the claim is one atomic statement.
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn overlapping_sweeps_raise_one_event() {
+        use crate::ingest::{sweep_silence, tests as ing};
+        use crate::remediation::tests as rem;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let state = test_state(pool.clone()).await;
+        let window = std::time::Duration::from_secs(300);
+        let a = Uuid::now_v7();
+        db::record_heartbeat(&pool, &ing::heartbeat(a, "web-01")).await.unwrap();
+        sqlx::query("UPDATE agents SET last_seen = now() - interval '10 minutes'")
+            .execute(&pool).await.unwrap();
+
+        // Hold A's row until both sweeps wait for it, then let them go.
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM agents WHERE agent_id = $1 FOR UPDATE")
+            .bind(a).execute(&mut *hold).await.unwrap();
+        let sweep = || {
+            let state = state.clone();
+            tokio::spawn(async move { sweep_silence(&state, window, true).await.unwrap() })
+        };
+        let (first, second) = (sweep(), sweep());
+        let both_wait = async {
+            while sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            ).fetch_one(&pool).await.unwrap() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), both_wait)
+            .await.expect("both sweeps wait for the held row");
+        hold.rollback().await.unwrap();
+
+        assert_eq!(first.await.unwrap() + second.await.unwrap(), 1);
+        let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM events").fetch_one(&pool).await.unwrap();
+        assert_eq!(stored, 1);
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
     /// A pool with no database behind it: every query fails fast.
     fn dead_pool() -> sqlx::PgPool {
         sqlx::postgres::PgPoolOptions::new()

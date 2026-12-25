@@ -175,7 +175,7 @@ pub async fn maintain_event_partitions(
 
 /// Persist a message. Idempotent: a duplicate `(id, occurred_at)` is ignored.
 /// `true` when the row is new.
-pub async fn insert_message(pool: &PgPool, msg: &Message) -> anyhow::Result<bool> {
+pub async fn insert_message<'e>(pool: impl PgExecutor<'e>, msg: &Message) -> anyhow::Result<bool> {
     let ev = &msg.event;
     let result = sqlx::query(
         r#"
@@ -537,6 +537,50 @@ pub async fn record_heartbeat(pool: &PgPool, hb: &Heartbeat) -> anyhow::Result<(
     .await
     .context("recording heartbeat")?;
     Ok(())
+}
+
+/// An agent whose silence mark just changed (#212).
+#[derive(FromRow)]
+pub struct SilenceChange {
+    pub agent_id: Uuid,
+    pub host: String,
+    pub last_seen: DateTime<Utc>,
+}
+
+/// Mark the heartbeating agents that reported nothing for `window` as silent
+/// and return them. Each agent goes to one caller only: a concurrent caller
+/// waits for the row and then sees the mark (#212).
+pub async fn claim_silent<'e>(
+    db: impl PgExecutor<'e>,
+    window: std::time::Duration,
+) -> anyhow::Result<Vec<SilenceChange>> {
+    sqlx::query_as(
+        r#"
+        UPDATE agents SET silent_since = now()
+        WHERE silent_since IS NULL AND last_heartbeat IS NOT NULL
+          AND last_seen < now() - make_interval(secs => $1)
+        RETURNING agent_id, host, last_seen
+        "#,
+    )
+    .bind(window.as_secs_f64())
+    .fetch_all(db)
+    .await
+    .context("claiming silent agents")
+}
+
+/// Clear the mark of the silent agents that reported again and return them;
+/// one caller only, as in [`claim_silent`] (#212).
+pub async fn claim_recovered<'e>(db: impl PgExecutor<'e>) -> anyhow::Result<Vec<SilenceChange>> {
+    sqlx::query_as(
+        r#"
+        UPDATE agents SET silent_since = NULL
+        WHERE silent_since IS NOT NULL AND last_seen > silent_since
+        RETURNING agent_id, host, last_seen
+        "#,
+    )
+    .fetch_all(db)
+    .await
+    .context("claiming recovered agents")
 }
 
 /// Replace an agent's labels. Returns `false` if the agent is unknown.

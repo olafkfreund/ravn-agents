@@ -69,6 +69,11 @@ pub struct Config {
     /// How long (seconds) a proposal may wait for a decision before it expires (#208).
     /// `RAVN_PROPOSAL_TTL_SECS`, default 3600, at least 60.
     pub proposal_ttl_secs: i64,
+    /// How long (seconds) a heartbeating agent may report nothing before the
+    /// control plane stores an "agent went silent" event (#212).
+    /// `RAVN_AGENT_SILENT_SECS`, default 300. `0` turns it off; any other
+    /// value below 60 becomes 60.
+    pub agent_silent_secs: u64,
     /// Directory for the remediation knowledge base (#118). `RAVN_KB_DIR`. When
     /// unset the KB is disabled (no retrospective writing, recall, or gap
     /// tracking) — P1 behaviour is unchanged.
@@ -222,6 +227,15 @@ fn is_host_port(authority: &str) -> bool {
 
 /// ServiceAccount `sub` → hosts it may report for; `*` means any host.
 pub type IngestAllow = HashMap<String, HashSet<String>>;
+
+/// `RAVN_AGENT_SILENT_SECS` (#212): unset or unparsable is 300, `0` is off,
+/// and any other value is at least 60 (a few missed heartbeats must not flap).
+fn agent_silent_secs(raw: Option<&str>) -> u64 {
+    match raw.and_then(|v| v.parse().ok()).unwrap_or(300) {
+        0 => 0,
+        secs => secs.max(60),
+    }
+}
 
 /// Parse `<sub>=<host>[,<host>];<sub>=*`. An `id:<uuid>` element beside the
 /// hosts also lets that ServiceAccount report for that enrolled agent id (`*`
@@ -396,6 +410,8 @@ impl Config {
             .unwrap_or(300)
             .max(1);
         let proposal_ttl_secs = proposal_ttl_secs(std::env::var("RAVN_PROPOSAL_TTL_SECS").ok());
+        let agent_silent_secs =
+            agent_silent_secs(std::env::var("RAVN_AGENT_SILENT_SECS").ok().as_deref());
         let kb_dir = token("RAVN_KB_DIR");
 
         let policy = PolicyConfig {
@@ -459,6 +475,7 @@ impl Config {
             templates_dir,
             command_ttl_secs,
             proposal_ttl_secs,
+            agent_silent_secs,
             kb_dir,
             policy,
             rate_limit_capacity,
@@ -681,6 +698,15 @@ mod tests {
         assert!(validate_auth(bind, false, false, true, false).is_ok());
         assert!(validate_auth(bind, false, false, false, true).is_ok());
         assert!(validate_auth("[::]:8080".parse().unwrap(), false, false, false, false).is_err());
+    }
+
+    #[test]
+    fn agent_silent_secs_parses() {
+        assert_eq!(agent_silent_secs(None), 300);
+        assert_eq!(agent_silent_secs(Some("x")), 300);
+        assert_eq!(agent_silent_secs(Some("0")), 0);
+        assert_eq!(agent_silent_secs(Some("10")), 60);
+        assert_eq!(agent_silent_secs(Some("900")), 900);
     }
 
     #[test]

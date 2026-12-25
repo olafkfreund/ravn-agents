@@ -18,7 +18,7 @@ milestone maps to one or more [epics](https://github.com/olafkfreund/ravn-agents
 | M5 | Kubernetes plane (controller + node-agent) | ✅ Shipped |
 | M6 | Supervised self-healing (PARR) | ✅ Shipped (hosts and Kubernetes) |
 | M6.5 | Trust-chain hardening (review P0) | ✅ Shipped; follow-ups below |
-| Wave A | Operational hardening (#208, #210–#215) | Planned; #210, #211 and #214 done |
+| Wave A | Operational hardening (#208, #210–#215) | Planned; #210, #211, #212 and #214 done |
 | M7 | Alert ingest, routing, incidents, silences | Planned |
 
 ## ✅ M0–M3 — Skeleton, detection, portal, topology
@@ -117,14 +117,14 @@ See [Upgrading](upgrading.md).
 
 ## Wave A — operational hardening (planned)
 
-From the 2026-12-25 gap research. #210 and #211 are done (see
+From the 2026-12-25 gap research. #210, #211 and #212 are done (see
 [Upgrading](upgrading.md)) and #214 is done (see
 [Backup and Restore](operations-backup.md)); none of the rest is implemented yet.
 
 - [#208](https://github.com/olafkfreund/ravn-agents/issues/208) Expire pending remediation proposals and re-check the fault at approval time
 - [#210](https://github.com/olafkfreund/ravn-agents/issues/210) No CORS headers from ravn-server by default; `RAVN_CORS_ORIGINS` is an exact allow-list (done)
 - [#211](https://github.com/olafkfreund/ravn-agents/issues/211) Event retention: daily partitions, whole partitions older than `RAVN_EVENT_RETENTION_DAYS` are dropped (done)
-- [#212](https://github.com/olafkfreund/ravn-agents/issues/212) Raise an 'agent went silent' event when heartbeats stop
+- [#212](https://github.com/olafkfreund/ravn-agents/issues/212) Raise an 'agent went silent' event when heartbeats stop (done)
 - [#213](https://github.com/olafkfreund/ravn-agents/issues/213) Redact secrets from event text before inference; wire or remove unused Settings cards
 - [#214](https://github.com/olafkfreund/ravn-agents/issues/214) Documented, tested backup and restore for Postgres and signing keys
 - [#215](https://github.com/olafkfreund/ravn-agents/issues/215) Refresh OIDC JWKS at runtime

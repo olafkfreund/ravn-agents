@@ -11,6 +11,7 @@ mod event;
 mod heartbeat;
 mod message;
 mod payload;
+mod redact;
 mod remediation;
 
 pub use enrollment::{EnrollRequest, EnrollResponse};
@@ -23,6 +24,7 @@ pub use payload::{
     FailedUnitPayload, JournaldPayload, KubeNodePayload, KubeWorkloadPayload, Payload,
     UpdatePayload,
 };
+pub use redact::redact;
 pub use remediation::{
     is_valid_k8s_label, is_valid_k8s_subdomain, ActionResult, ActionStatus, ApprovalRef,
     Capability, CommandEnvelope, Condition, Decision, ParamType, ParameterSpec,

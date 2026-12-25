@@ -207,7 +207,11 @@ fn line_to_message(
         object_kind: "Pod".to_string(),
         name: pod_name.to_string(),
         reason: reason.to_string(),
-        message: Some(line.chars().take(512).collect()),
+        // A cut line ends in `…`: the redactor hides a URL cut before its `@` (#213).
+        message: Some(match line.char_indices().nth(512) {
+            Some((end, _)) => format!("{}…", &line[..end]),
+            None => line.to_string(),
+        }),
         count: None,
         container: None,
         extra: Default::default(),
@@ -450,6 +454,18 @@ mod tests {
     #[test]
     fn classify_panic_as_critical() {
         assert_eq!(classify_line("thread 'main' panicked at 'overflow'"), Severity::Critical);
+    }
+
+    #[test]
+    fn long_line_is_cut_with_a_marker() {
+        let agent = AgentId(Uuid::now_v7());
+        let message = |line: &str| match line_to_message(line, "shop", "api-0", agent, "node-1").event.payload {
+            Payload::KubeWorkload(p) => p.message.unwrap_or_default(),
+            _ => String::new(),
+        };
+        assert_eq!(message("ERROR: disk full"), "ERROR: disk full");
+        assert_eq!(message(&"é".repeat(512)), "é".repeat(512));
+        assert_eq!(message(&"é".repeat(600)), format!("{}…", "é".repeat(512)));
     }
 
     #[test]

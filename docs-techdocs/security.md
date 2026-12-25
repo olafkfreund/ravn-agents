@@ -52,6 +52,12 @@ sandbox:
   serves plain HTTP: put a TLS reverse proxy in front.
 - Inference is off the detection hot path: a slow or compromised model degrades
   wording, never the alerting.
+- Event text is redacted before it is sent to an inference endpoint, on the
+  agent and on the control plane: `[REDACTED]` replaces private keys, URL
+  credentials, `Authorization` headers, `key=value` secrets, password hashes
+  and tokens of known formats. This is best-effort pattern matching, not a
+  guarantee. The stored event, the portal and `ravn-mcp` show the original
+  text ([#213](https://github.com/olafkfreund/ravn-agents/issues/213)).
 - The control-plane API sends no CORS headers by default; the portal reaches it
   on its own origin through its proxy. `RAVN_CORS_ORIGINS` lists the exact
   origins that may call it from a browser. A wildcard is refused at startup and
@@ -89,9 +95,18 @@ sandbox:
   no signatures. No release has been tagged yet. No issue yet.
 - Pending remediation proposals do not expire, and the fault is not re-checked
   at approval ([#208](https://github.com/olafkfreund/ravn-agents/issues/208)).
-- Event text reaches the inference endpoint unredacted, and the Backstage,
-  Confluence and Notion settings store credentials nothing uses
-  ([#213](https://github.com/olafkfreund/ravn-agents/issues/213)).
+- Redaction before inference matches patterns. It misses a short flag
+  (`mysql -pSecret`), a secret in a sentence, a session cookie, a signed-URL
+  signature, JSON escaped inside a string, and a secret with no key name and
+  no known format. A length limit can cut a secret before the prompt is built
+  (an event title keeps 80 to 100 characters of a log line, a Kubernetes log
+  line 512): a cut URL or quoted value is hidden, the first characters of a
+  cut token are not. Harmless values after a key name that holds a word such
+  as `password`, `secret` or `token` are hidden too
+  (`PasswordAuthentication=no`, the old version in
+  `libsecret: 0.20.5 -> 0.21.1`). The Backstage, Confluence and Notion
+  credentials of the Settings page stay in `settings.json` (mode `0600`,
+  masked by the API) for `scripts/knowledge-mcp.py`.
 - The OIDC JWKS is loaded once at startup; a rotated key needs a restart
   ([#215](https://github.com/olafkfreund/ravn-agents/issues/215)).
 

@@ -11,14 +11,6 @@ import {
 
 const REDACTED = "__redacted__";
 
-interface McpServer {
-  id: string;
-  name: string;
-  command: string;
-  args: string[];
-  enabled: boolean;
-}
-
 export function Settings() {
   // Control State (GET/PUT /api/control)
   const [role, setRole] = useState<Role | null>(null);
@@ -27,11 +19,6 @@ export function Settings() {
   const [confirmFreeze, setConfirmFreeze] = useState(false);
   const [controlError, setControlError] = useState("");
   const isAdmin = role === "admin";
-
-  // Inference Settings
-  const [inferenceEnabled, setInferenceEnabled] = useState(true);
-  const [inferenceEndpoint, setInferenceEndpoint] = useState("http://127.0.0.1:15000");
-  const [inferenceModel, setInferenceModel] = useState("default");
 
   // Knowledge Connector Settings
   const [localRunbooksDir, setLocalRunbooksDir] = useState("");
@@ -51,32 +38,12 @@ export function Settings() {
     notion: false,
   });
 
-  // Third-Party MCP Servers
-  const [mcpServers, setMcpServers] = useState<McpServer[]>(() => {
-    const stored = localStorage.getItem("ravn_mcp_servers");
-    if (stored) {
-      try {
-        return jsonParse(stored);
-      } catch {
-        return defaultMcpServers();
-      }
-    }
-    return defaultMcpServers();
-  });
-
-  const [newServerName, setNewServerName] = useState("");
-  const [newServerCmd, setNewServerCmd] = useState("");
-  const [newServerArgs, setNewServerArgs] = useState("");
-  const [showAddForm, setShowAddForm] = useState(false);
   const [savedMessage, setSavedMessage] = useState("");
-
-  // Helper because JSON.parse types can be annoying in TS without wrapper
-  function jsonParse(str: string): McpServer[] {
-    return JSON.parse(str) as McpServer[];
-  }
 
   // Fetch role, control state, and settings from API on mount
   useEffect(() => {
+    localStorage.removeItem("ravn_mcp_servers"); // #213: the card that wrote this list is gone
+
     getMe()
       .then(setRole)
       .catch((err) => console.error("Error fetching role:", err));
@@ -87,10 +54,6 @@ export function Settings() {
 
     getSettings()
       .then((data: Record<string, unknown>) => {
-        setInferenceEnabled((data.inference_enabled as boolean | undefined) ?? true);
-        setInferenceEndpoint((data.inference_endpoint as string | undefined) ?? "http://127.0.0.1:15000");
-        setInferenceModel((data.inference_model as string | undefined) ?? "default");
-
         const k = data.knowledge as Record<string, unknown> | undefined;
         if (k) {
           setLocalRunbooksDir((k.local_runbooks_dir as string | undefined) ?? "");
@@ -116,30 +79,6 @@ export function Settings() {
       })
       .catch((err) => console.error("Error fetching settings:", err));
   }, []);
-
-  // Save third-party MCP servers to localStorage when they change
-  useEffect(() => {
-    localStorage.setItem("ravn_mcp_servers", JSON.stringify(mcpServers));
-  }, [mcpServers]);
-
-  function defaultMcpServers(): McpServer[] {
-    return [
-      {
-        id: "gke-mcp",
-        name: "Google Cloud GKE MCP",
-        command: "npx",
-        args: ["-y", "@google/gke-mcp-server"],
-        enabled: true,
-      },
-      {
-        id: "k8s-mcp",
-        name: "Kubernetes Resource MCP",
-        command: "npx",
-        args: ["-y", "@modelcontextprotocol/server-kubernetes"],
-        enabled: false,
-      }
-    ];
-  }
 
   const handleToggleAuto = async (next: boolean) => {
     if (!isAdmin || controlBusy) return;
@@ -173,9 +112,6 @@ export function Settings() {
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     const payload = {
-      inference_enabled: inferenceEnabled,
-      inference_endpoint: inferenceEndpoint,
-      inference_model: inferenceModel,
       knowledge: {
         local_runbooks_dir: localRunbooksDir,
         github_wiki_dir: githubWikiDir,
@@ -200,37 +136,6 @@ export function Settings() {
     setTimeout(() => setSavedMessage(""), 3000);
   };
 
-  const handleAddMcpServer = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newServerName || !newServerCmd) return;
-    const parsedArgs = newServerArgs
-      .split(" ")
-      .map((a) => a.trim())
-      .filter((a) => a.length > 0);
-    const newServer: McpServer = {
-      id: Math.random().toString(36).substr(2, 9),
-      name: newServerName,
-      command: newServerCmd,
-      args: parsedArgs,
-      enabled: true,
-    };
-    setMcpServers([...mcpServers, newServer]);
-    setNewServerName("");
-    setNewServerCmd("");
-    setNewServerArgs("");
-    setShowAddForm(false);
-  };
-
-  const toggleMcpServer = (id: string) => {
-    setMcpServers(
-      mcpServers.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s))
-    );
-  };
-
-  const deleteMcpServer = (id: string) => {
-    setMcpServers(mcpServers.filter((s) => s.id !== id));
-  };
-
   // Client configuration from docs/mcp-server.md
   const mcpConfigCode = JSON.stringify(
     {
@@ -253,7 +158,7 @@ export function Settings() {
     <div className="space-y-6 max-w-4xl pb-12">
       <div>
         <h2 className="font-display text-2xl font-bold tracking-tight">System Settings</h2>
-        <p className="text-sm text-fg-mute">Configure agent self-healing policy, inference endpoints, and Model Context Protocol (MCP) integrations.</p>
+        <p className="text-sm text-fg-mute">Configure agent self-healing policy and knowledge sources.</p>
       </div>
 
       <form onSubmit={handleSave} className="space-y-6">
@@ -341,52 +246,6 @@ export function Settings() {
               <span className="text-fg">{new Date(control.updated_at).toLocaleString()}</span>
             </div>
           )}
-        </div>
-
-        {/* Inference Configuration */}
-        <div className="rounded-xl border border-line bg-surface p-5 shadow-card space-y-4">
-          <div className="flex items-start justify-between">
-            <div className="space-y-1">
-              <h3 className="font-display text-lg font-bold">Inference Engine (Async Explanations)</h3>
-              <p className="text-xs text-fg-mute">Connect to an LLM provider to explain K8s failures and suggest commands.</p>
-            </div>
-            <label className="relative inline-flex items-center cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={inferenceEnabled}
-                onChange={(e) => setInferenceEnabled(e.target.checked)}
-                className="sr-only peer"
-              />
-              <div className="w-11 h-6 bg-surface-2 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-fg-mute after:border-line after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-accent peer-checked:after:bg-surface"></div>
-            </label>
-          </div>
-
-          <div className={`grid grid-cols-2 gap-4 transition-opacity duration-200 ${inferenceEnabled ? "opacity-100" : "opacity-50 pointer-events-none"}`}>
-            <div>
-              <label className="block text-[10px] font-mono uppercase tracking-[0.14em] text-fg-mute mb-1">
-                OpenAI-Compatible Endpoint
-              </label>
-              <input
-                type="url"
-                value={inferenceEndpoint}
-                onChange={(e) => setInferenceEndpoint(e.target.value)}
-                placeholder="http://127.0.0.1:15000"
-                className="w-full rounded-md border border-line bg-bg px-3 py-1.5 font-mono text-xs text-fg focus:border-accent focus-ring"
-              />
-            </div>
-            <div>
-              <label className="block text-[10px] font-mono uppercase tracking-[0.14em] text-fg-mute mb-1">
-                Model Name
-              </label>
-              <input
-                type="text"
-                value={inferenceModel}
-                onChange={(e) => setInferenceModel(e.target.value)}
-                placeholder="default"
-                className="w-full rounded-md border border-line bg-bg px-3 py-1.5 font-mono text-xs text-fg focus:border-accent focus-ring"
-              />
-            </div>
-          </div>
         </div>
 
         {/* Documentation & Wiki Sources */}
@@ -602,93 +461,6 @@ export function Settings() {
           <pre className="p-3 bg-bg border border-line rounded-lg font-mono text-[10px] text-fg-dim overflow-x-auto select-all">
             {mcpConfigCode}
           </pre>
-        </div>
-      </div>
-
-      {/* Third-Party MCP Servers Integration */}
-      <div className="rounded-xl border border-line bg-surface p-5 shadow-card space-y-4">
-        <div className="flex items-center justify-between">
-          <div className="space-y-1">
-            <h3 className="font-display text-lg font-bold">Infrastructure Resource MCP Lookups</h3>
-            <p className="text-xs text-fg-mute">Integrate third-party MCP servers so the Ravn agent can query GKE, AWS, or local cluster resources for better diagnostics.</p>
-          </div>
-          <button
-            type="button"
-            onClick={() => setShowAddForm(!showAddForm)}
-            className="rounded border border-line px-2.5 py-1 text-xs text-fg-dim hover:border-accent hover:text-fg"
-          >
-            {showAddForm ? "Cancel" : "+ Add MCP Server"}
-          </button>
-        </div>
-
-        {showAddForm && (
-          <form onSubmit={handleAddMcpServer} className="p-4 bg-bg rounded-lg border border-line-soft space-y-3">
-            <h4 className="font-display text-xs font-bold uppercase tracking-wider text-fg-mute">New MCP integration</h4>
-            <div className="grid grid-cols-3 gap-3">
-              <input
-                value={newServerName}
-                onChange={(e) => setNewServerName(e.target.value)}
-                placeholder="e.g. AWS EKS MCP"
-                className="rounded border border-line bg-surface px-2.5 py-1 text-xs text-fg focus:border-accent focus-ring"
-                required
-              />
-              <input
-                value={newServerCmd}
-                onChange={(e) => setNewServerCmd(e.target.value)}
-                placeholder="command (e.g. npx)"
-                className="rounded border border-line bg-surface px-2.5 py-1 text-xs text-fg focus:border-accent focus-ring"
-                required
-              />
-              <input
-                value={newServerArgs}
-                onChange={(e) => setNewServerArgs(e.target.value)}
-                placeholder="args (space separated)"
-                className="rounded border border-line bg-surface px-2.5 py-1 text-xs text-fg focus:border-accent focus-ring"
-              />
-            </div>
-            <button
-              type="submit"
-              className="rounded bg-accent px-3 py-1 text-xs font-semibold text-surface hover:bg-accent-2"
-            >
-              Add Server
-            </button>
-          </form>
-        )}
-
-        <div className="space-y-2">
-          {mcpServers.map((server) => (
-            <div key={server.id} className="flex items-center justify-between p-3 bg-bg border border-line rounded-lg">
-              <div className="space-y-0.5">
-                <div className="flex items-center gap-2">
-                  <span className="font-semibold text-xs text-fg">{server.name}</span>
-                  <span className={`h-1.5 w-1.5 rounded-full ${server.enabled ? "bg-sev-notice" : "bg-fg-mute"}`} />
-                </div>
-                <div className="font-mono text-[9px] text-fg-mute">
-                  {server.command} {server.args.join(" ")}
-                </div>
-              </div>
-              <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => toggleMcpServer(server.id)}
-                  className={`rounded px-2.5 py-1 text-[11px] font-semibold border ${
-                    server.enabled
-                      ? "border-accent bg-accent/5 text-accent hover:bg-accent/15"
-                      : "border-line text-fg-mute hover:border-fg-dim hover:text-fg"
-                  }`}
-                >
-                  {server.enabled ? "Enabled" : "Disabled"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => deleteMcpServer(server.id)}
-                  className="text-fg-mute hover:text-sev-error text-xs"
-                >
-                  Delete
-                </button>
-              </div>
-            </div>
-          ))}
         </div>
       </div>
     </div>

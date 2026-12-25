@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use chrono::Utc;
-use ravn_core::{Event, Explanation, Payload};
+use ravn_core::{redact, Event, Explanation, Payload};
 use serde::Deserialize;
 
 /// System prompt sent with every explanation request. Public so the eval
@@ -126,7 +126,7 @@ pub fn build_digest_prompt(events: &[Event]) -> String {
     for e in events {
         let _ = writeln!(s, "- [{:?}] {:?} {}: {}", e.severity, e.source(), e.host, e.title);
     }
-    s
+    redact(&s)
 }
 
 /// Build the user prompt from an event, including a bounded slice of context.
@@ -161,7 +161,8 @@ pub fn build_user_prompt(event: &Event) -> String {
             s.push_str(&format!("Changed file: {}\n", p.path));
             if let Some(diff) = &p.diff {
                 s.push_str("Diff:\n");
-                s.push_str(&truncate(diff, 1500));
+                // Redact before the cut: half a secret matches no rule.
+                s.push_str(&truncate(&redact(diff), 1500));
                 s.push('\n');
             }
         }
@@ -216,7 +217,7 @@ pub fn build_user_prompt(event: &Event) -> String {
             s.push_str(&format!("Ravn agent {what}, last seen {}\n", p.last_seen));
         }
     }
-    s
+    redact(&s)
 }
 
 /// Parse the model's content into (explanation, suggested_check), tolerating
@@ -267,7 +268,7 @@ fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use ravn_core::{AgentId, FailedUnitPayload, Severity};
+    use ravn_core::{AgentId, ConfigDriftPayload, FailedUnitPayload, Severity};
     use uuid::Uuid;
 
     fn event() -> Event {
@@ -288,6 +289,61 @@ mod tests {
                 ..Default::default()
             }),
         }
+    }
+
+    /// Fixture secrets (#213): none may reach the model.
+    #[test]
+    fn prompts_carry_no_fixture_secret() {
+        let mut unit = event();
+        unit.title = "unit failed: app.service".into();
+        unit.payload = Payload::FailedUnit(FailedUnitPayload {
+            unit: "app.service".into(),
+            result: "exit-code".into(),
+            recent_log: vec![
+                "connect postgres://app:Fixture-Pw-213@db.internal:5432/app failed".into(),
+                "curl -H 'Authorization: Bearer fixture213fixture213fixture213' https://api".into(),
+            ],
+            ..Default::default()
+        });
+        let mut drift = event();
+        drift.title = "config drift: /etc/app/env DB_PASSWORD=Fixture-Title-213".into();
+        drift.payload = Payload::ConfigDrift(ConfigDriftPayload {
+            path: "/etc/app/env".into(),
+            diff: Some("+DB_PASSWORD=Fixture-Diff-213\n".into()),
+            ..Default::default()
+        });
+
+        let prompts = [
+            build_user_prompt(&unit),
+            build_user_prompt(&drift),
+            build_digest_prompt(std::slice::from_ref(&drift)),
+        ];
+        let secrets = [
+            "Fixture-Pw-213",
+            "fixture213fixture213fixture213",
+            "Fixture-Diff-213",
+            "Fixture-Title-213",
+        ];
+        let leaked: Vec<&str> =
+            secrets.into_iter().filter(|s| prompts.iter().any(|p| p.contains(s))).collect();
+        assert!(leaked.is_empty(), "secrets in prompts: {leaked:?}");
+        assert!(prompts.iter().all(|p| p.contains("[REDACTED]")));
+        assert!(prompts[0].contains("db.internal:5432/app") && prompts[0].contains("app.service"));
+    }
+
+    /// A token that straddles the 1500-byte cut is too short for its rule
+    /// once cut, so the diff is redacted first (#213).
+    #[test]
+    fn diff_is_redacted_before_it_is_cut() {
+        let mut drift = event();
+        drift.payload = Payload::ConfigDrift(ConfigDriftPayload {
+            path: "/etc/app/env".into(),
+            diff: Some(format!("{}ghp_{}\n", "+a\n".repeat(496), "Ab1".repeat(12))),
+            ..Default::default()
+        });
+        let prompt = build_user_prompt(&drift);
+        assert!(!prompt.contains("ghp_"), "half a token in the prompt: {}", &prompt[prompt.len() - 40..]);
+        assert!(prompt.contains("[REDACTED]"));
     }
 
     #[test]

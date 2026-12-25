@@ -1128,27 +1128,11 @@ pub struct KnowledgeSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemSettings {
     #[serde(default)]
-    pub inference_enabled: bool,
-    #[serde(default = "default_inference_endpoint")]
-    pub inference_endpoint: String,
-    #[serde(default = "default_inference_model")]
-    pub inference_model: String,
-    #[serde(default)]
     pub knowledge: Option<KnowledgeSettings>,
-}
-
-fn default_inference_endpoint() -> String {
-    "http://127.0.0.1:15000".to_string()
-}
-fn default_inference_model() -> String {
-    "default".to_string()
 }
 
 fn default_system_settings() -> SystemSettings {
     SystemSettings {
-        inference_enabled: true,
-        inference_endpoint: default_inference_endpoint(),
-        inference_model: default_inference_model(),
         knowledge: Some(KnowledgeSettings {
             local_runbooks_dir: String::new(),
             github_wiki_dir: String::new(),
@@ -2857,6 +2841,10 @@ mod tests {
         let serialized = serde_json::to_value(&got).unwrap();
         assert!(serialized.get("auto_remediation").is_none());
         assert!(serialized.get("risk_tier").is_none());
+        // #213: no code read these three; the API no longer returns or stores them.
+        for k in ["inference_enabled", "inference_endpoint", "inference_model"] {
+            assert!(serialized.get(k).is_none(), "{k} is still served");
+        }
     }
 
     #[tokio::test]

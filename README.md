@@ -3,13 +3,15 @@
 **Self-hosted self-healing for Linux fleets — deterministic detection, signed and
 auditable remediation, and AI that explains but never decides.**
 
-Ravn watches your hosts and clusters — logs, services, network, access, config
-drift, updates — with fast, deterministic detection: rules you can read, not a
-statistical model you have to trust. When something breaks, Ravn matches the fault
-against pre-authored, reviewed remediation templates; a human (or a signed policy)
-approves; a tiny privileged actuator executes typed, whitelisted capabilities. Every
-command is Ed25519-signed, precondition-checked, verified after execution, and
-written to an audit trail. A small local language model runs the *last mile* only:
+Ravn watches your hosts and clusters — logs, failed services, SSH and sudo access,
+config drift, NixOS system updates, Kubernetes events and node conditions — with
+fast, deterministic detection: rules you can read, not a statistical model you have
+to trust. When something breaks, Ravn matches the fault against pre-authored,
+reviewed remediation templates; a human (or, for `safe` templates only, a policy
+rule you opt in) approves; a tiny privileged actuator executes typed, whitelisted
+capabilities. Every command is Ed25519-signed, precondition-checked, verified after
+execution, and written to an audit trail. A small local language model runs the
+*last mile* only:
 turning a flagged event into a plain-language explanation and a suggested next
 check. It never decides that something is wrong, and it never decides what to run.
 
@@ -28,9 +30,10 @@ tell him what they saw.
 ## Why Ravn
 
 - **The LLM is never in the detection or action path.** Deterministic tooling
-  decides *whether* something is wrong; signed templates and policy decide *what
-  runs*. The model only writes the explanation. A slow or wrong model degrades
-  the wording — never the alerting, never the fix.
+  decides *whether* something is wrong; reviewed templates and a default-deny
+  policy decide *what runs*, and every command that results is signed. The model
+  only writes the explanation. A slow or wrong model degrades the wording — never
+  the alerting, never the fix.
 - **Auditable by design.** Default-deny policy with risk tiers, Ed25519-signed
   command envelopes, a privilege-separated actuator that re-verifies every
   signature, circuit breakers, a runtime fleet kill switch and freeze, and an audit record for every
@@ -48,10 +51,11 @@ Three planes:
 
 - **Edge** — `ravnd`, the agent on each host (plus a read-only controller per
   Kubernetes cluster): detection taps, local inference, and — on hosts — a small
-  privileged actuator for approved fixes. The in-cluster K8s executor has now
-  landed ([#146](https://github.com/olafkfreund/ravn-agents/issues/146)) — signed,
-  re-verified in-cluster, least-privilege RBAC — pending k3d end-to-end verification
-  before release.
+  privileged actuator for approved fixes. The in-cluster K8s executor
+  ([#146](https://github.com/olafkfreund/ravn-agents/issues/146),
+  [#179](https://github.com/olafkfreund/ravn-agents/issues/179)) pulls signed
+  commands, re-verifies them in-cluster, and heals a CrashLooping pod end to end
+  on k3d in CI.
 - **Control plane** — `ravn-server`: ingestion, storage, policy, approvals, API.
 - **Portal** — the web UI: inventory, live messages, remediation approvals and
   audit, topology.

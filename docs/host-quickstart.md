@@ -344,7 +344,7 @@ sudo systemctl daemon-reload
 | Agent not visible in portal | Verify `server.url` is the final URL (no redirects) and port 18090 is reachable; check `journalctl -u ravnd` for enrollment or HTTP errors |
 | `ProtectSystem=strict` blocks a write | Add a `ReadWritePaths=` drop-in for the specific path |
 | Actuator not healing | Confirm `RAVN_COMMAND_PUBKEY` matches the key on the control plane; check `journalctl -u ravn-actuator` |
-| The log shows `failed-unit tap stopped; retrying ... connecting to D-Bus: I/O error: failed to read from socket` or the portal shows `failed-unit detection is down` | Usually the `ravnd` user is missing (`grep '^ravnd:' /etc/passwd` prints nothing): stop `ravnd`, run the `useradd` line of Step 4, and start `ravnd`. Otherwise the system bus is unreachable; the error in `journalctl -u ravnd` names the cause |
+| The log shows `failed-unit tap stopped; retrying ... connecting to D-Bus: I/O error: failed to read from socket` or the portal shows `failed-unit detection is down` | Usually the `ravnd` user is missing (`grep '^ravnd:' /etc/passwd` prints nothing): stop `ravnd`, run the `useradd` line of Step 4, and start `ravnd`. Otherwise the system bus is unreachable; the error in `journalctl -u ravnd` names the cause. When the tap reaches systemd again without a restart, the portal shows `failed-unit detection recovered`. After a restart of `ravnd` no recovery event is sent; `failed-unit tap polling` in the log with no `failed-unit tap stopped` after it confirms that detection works |
 
 ---
 

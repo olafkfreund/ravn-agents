@@ -202,6 +202,7 @@ fn payload_kind_str(p: &Payload) -> &'static str {
         // never reaches template matching, but the kind string is defined for
         // completeness.
         Payload::CircuitBreakerTrip(_) => "circuit_breaker_trip",
+        Payload::AgentSilence(_) => "agent_silence",
     }
 }
 
@@ -269,6 +270,10 @@ impl TemplateRegistry {
     /// normal ingestion path (#151).
     pub fn match_event(&self, event: &Event) -> Option<&Template> {
         let source = event.source();
+        // Control-plane events report on Ravn itself; they are never a fault to remediate (#212).
+        if source == ravn_core::Source::RavnInternal {
+            return None;
+        }
         for template in &self.templates {
             if template.match_.source != source {
                 continue;
@@ -487,11 +492,21 @@ impl DedupKey {
 /// appends to `remediation_transitions`.
 pub struct RemediationStore {
     pool: PgPool,
+    proposal_ttl_secs: i64,
 }
+
+/// Default of `RAVN_PROPOSAL_TTL_SECS`: one hour.
+pub const DEFAULT_PROPOSAL_TTL_SECS: i64 = 3600;
 
 impl RemediationStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self { pool, proposal_ttl_secs: DEFAULT_PROPOSAL_TTL_SECS }
+    }
+
+    /// How long a proposal may wait for a decision (#208).
+    pub fn with_proposal_ttl(mut self, secs: i64) -> Self {
+        self.proposal_ttl_secs = secs;
+        self
     }
 
     /// Insert a new pending proposal. Returns the proposal id if inserted, or
@@ -554,7 +569,7 @@ impl RemediationStore {
 
     /// Record approval and queue the signed command, atomically.
     pub async fn approve(&self, id: Uuid, envelope: &CommandEnvelope) -> anyhow::Result<Decided> {
-        db::approve_remediation(&self.pool, id, envelope).await
+        db::approve_remediation(&self.pool, id, envelope, self.proposal_ttl_secs).await
     }
 
     /// Record a rejection of a pending proposal.
@@ -565,6 +580,18 @@ impl RemediationStore {
         reason: Option<String>,
     ) -> anyhow::Result<Decided> {
         db::reject_remediation(&self.pool, id, actor, reason).await
+    }
+
+    /// Expire every pending proposal older than the limit. Returns how many.
+    pub async fn expire_stale(&self) -> anyhow::Result<u64> {
+        let mut conn = self.pool.acquire().await?;
+        db::expire_proposals(&mut conn, self.proposal_ttl_secs, None).await
+    }
+
+    /// Why the proposal can no longer be decided, or `None` while it is
+    /// pending; one past the limit is marked first.
+    pub async fn closed(&self, id: Uuid) -> anyhow::Result<Option<Decided>> {
+        db::proposal_closed(&self.pool, id, self.proposal_ttl_secs).await
     }
 
     /// Close the command only if it was issued to this agent.
@@ -1139,6 +1166,33 @@ pub(crate) mod tests {
         assert_eq!(tpl.id, "exit-code-only");
     }
 
+    /// Control-plane events never start a remediation, whoever published them (#212).
+    #[test]
+    fn internal_events_match_no_template() {
+        let template = Template {
+            id: "internal".to_string(),
+            version: 1,
+            title: "matches every ravn_internal event".to_string(),
+            risk_tier: RiskTier::Guarded,
+            match_: TemplateMatch { source: Source::RavnInternal, conditions: BTreeMap::new() },
+            parameters: BTreeMap::new(),
+            preconditions: vec![],
+            steps: vec![Capability::ResetFailed { unit: "ravnd.service".to_string() }],
+            verify: None,
+            rollback: Rollback::None,
+        };
+        let registry = TemplateRegistry { templates: vec![template] };
+        let mut event = failed_unit_event("ravnd.service");
+        for payload in [
+            Payload::AgentSilence(Default::default()),
+            Payload::CircuitBreakerTrip(Default::default()),
+        ] {
+            event.payload = payload;
+            assert_eq!(event.source(), Source::RavnInternal);
+            assert!(registry.match_event(&event).is_none(), "{:?} matched a template", event.payload);
+        }
+    }
+
     /// The typed accessor must return the right string for common paths.
     #[test]
     fn event_field_returns_typed_values() {
@@ -1255,6 +1309,7 @@ pub(crate) mod tests {
             Decision::Pending => "pending",
             Decision::Approved { .. } => "approved",
             Decision::Rejected { .. } => "rejected",
+            Decision::Expired { .. } => "expired",
         };
         sqlx::query(
             "INSERT INTO remediation_records
@@ -1500,6 +1555,97 @@ pub(crate) mod tests {
         assert!(crate::db::pending_commands_for(&pool, agent).await.unwrap().is_empty());
         sqlx::query(r#"UPDATE control_state SET "freeze" = false"#).execute(&pool).await.unwrap();
         assert_eq!(crate::db::pending_commands_for(&pool, agent).await.unwrap().len(), 1);
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// `fault()` for `unit`, proposed two hours ago: past the default limit.
+    fn stale_fault(unit: &str) -> RemediationProposal {
+        RemediationProposal { created_at: Utc::now() - chrono::Duration::hours(2), ..proposal(&[("unit", unit)]) }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn expire_stale_marks_only_old_pending_proposals() {
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let store = RemediationStore::new(pool.clone());
+        let (stale, decided, young) = (stale_fault("a.service"), stale_fault("b.service"), fault());
+        for p in [&stale, &decided, &young] {
+            store.insert(p.clone(), String::new()).await.unwrap();
+        }
+        assert_eq!(store.reject(decided.id, "insecure", None).await.unwrap(), Decided::Done);
+
+        assert_eq!(store.expire_stale().await.unwrap(), 1);
+        assert_eq!(store.expire_stale().await.unwrap(), 0);
+        let records = store.list(500, None, false).await.expect("list");
+        let decision = |id| records.iter().find(|r| r.proposal.id == id).unwrap().decision.clone();
+        assert!(matches!(decision(stale.id), Decision::Expired { .. }));
+        assert!(matches!(decision(decided.id), Decision::Rejected { .. }));
+        assert!(matches!(decision(young.id), Decision::Pending));
+        assert_eq!(count(&pool, "pending_faults", stale.id).await, 0);
+        assert_eq!(count(&pool, "pending_faults", young.id).await, 1);
+        assert_eq!(count(&pool, "remediation_transitions", stale.id).await, 2);
+        let last = store.transitions(stale.id).await.unwrap().pop().unwrap();
+        assert_eq!((last.kind.as_str(), last.actor.as_str()), ("expired", "system"));
+        assert_eq!(last.detail, Some(serde_json::json!({ "ttl_secs": 3600 })));
+        // A longer limit keeps a two-hour-old proposal.
+        let patient = RemediationStore::new(pool.clone()).with_proposal_ttl(3 * 3600);
+        patient.insert(stale_fault("c.service"), String::new()).await.unwrap();
+        assert_eq!(patient.expire_stale().await.unwrap(), 0);
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// Wait, at most 5 s, until `n` sessions of database `db` wait for a lock.
+    async fn lock_waiters(admin: &PgPool, db: &str, n: i64) {
+        for _ in 0..250 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = $1 AND wait_event_type = 'Lock'",
+            )
+            .bind(db)
+            .fetch_one(admin)
+            .await
+            .unwrap();
+            if waiting >= n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn stale_approval_and_sweep_agree() {
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let store = RemediationStore::new(pool.clone());
+        let stale: Vec<_> = (0..8).map(|_| stale_fault("test.service")).collect();
+        for p in &stale {
+            store.insert(p.clone(), String::new()).await.unwrap();
+        }
+        // Hold every row until the sweep, then the approvals, wait on it: the sweep
+        // is first in line for one row and the approvals expire the others themselves.
+        let mut held = pool.begin().await.unwrap();
+        sqlx::query("SELECT FROM remediation_records FOR UPDATE").execute(&mut *held).await.unwrap();
+        let sweep = tokio::spawn(async move { store.expire_stale().await.unwrap() });
+        lock_waiters(&admin, &name, 1).await;
+        let approvals: Vec<_> = stale
+            .iter()
+            .map(|p| {
+                let (store, p) = (RemediationStore::new(pool.clone()), p.clone());
+                let env = envelope(&p, &signer(), ApprovalRef::PolicyAuto);
+                tokio::spawn(async move { store.approve(p.id, &env).await.unwrap() })
+            })
+            .collect();
+        lock_waiters(&admin, &name, 9).await;
+        held.commit().await.unwrap();
+        for approval in approvals {
+            assert_eq!(approval.await.unwrap(), Decided::Expired);
+        }
+        let swept = sweep.await.unwrap();
+        assert!((1..8).contains(&swept), "the sweep and the approvals each expire a row: {swept}");
+        for p in &stale {
+            assert_eq!(count(&pool, "remediation_commands", p.id).await, 0);
+            assert_eq!(count(&pool, "pending_faults", p.id).await, 0);
+            assert_eq!(count(&pool, "remediation_transitions", p.id).await, 2);
+        }
         drop_scratch_db(admin, pool, name).await;
     }
 

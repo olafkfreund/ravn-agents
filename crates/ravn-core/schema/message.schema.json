@@ -396,6 +396,64 @@
             }
           },
           "additionalProperties": true
+        },
+        {
+          "description": "A self-observability event: the policy circuit breaker tripped (#149). Emitted by the control plane itself when an `auto` rule is downgraded to `approve` due to rate-limiting on a `(host, template)` pair.",
+          "type": "object",
+          "required": [
+            "host",
+            "kind",
+            "template_id"
+          ],
+          "properties": {
+            "host": {
+              "description": "The fleet host that triggered the rate-limit.",
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "circuit_breaker_trip"
+              ]
+            },
+            "template_id": {
+              "description": "The remediation template that was being evaluated.",
+              "type": "string"
+            }
+          }
+        },
+        {
+          "description": "A registered agent stopped reporting, or reported again (#212). Raised by the control plane, never sent by an agent.",
+          "type": "object",
+          "required": [
+            "kind",
+            "last_seen",
+            "recovered",
+            "window_secs"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "agent_silence"
+              ]
+            },
+            "last_seen": {
+              "description": "The agent's last heartbeat or event when this was raised.",
+              "type": "string",
+              "format": "date-time"
+            },
+            "recovered": {
+              "description": "`false`: the agent went silent. `true`: it reported again.",
+              "type": "boolean"
+            },
+            "window_secs": {
+              "description": "The window (seconds) without a report that counts as silent.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0.0
+            }
+          }
         }
       ]
     },

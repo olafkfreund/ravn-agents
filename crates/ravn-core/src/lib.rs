@@ -18,7 +18,8 @@ pub use event::{AgentId, Event, Severity, Source};
 pub use heartbeat::Heartbeat;
 pub use message::{Explanation, Message};
 pub use payload::{
-    kube_severity_for_reason, AuthPayload, CircuitBreakerTripPayload, ConfigDriftPayload, Extra,
+    kube_severity_for_reason, AgentSilencePayload, AuthPayload, CircuitBreakerTripPayload,
+    ConfigDriftPayload, Extra,
     FailedUnitPayload, JournaldPayload, KubeNodePayload, KubeWorkloadPayload, Payload,
     UpdatePayload,
 };
@@ -169,6 +170,19 @@ mod tests {
             other => panic!("expected kube_workload, got {other:?}"),
         }
         assert_eq!(payload.source(), Source::KubeWorkload);
+    }
+
+    #[test]
+    fn agent_silence_payload_round_trips() {
+        let payload = Payload::AgentSilence(AgentSilencePayload {
+            recovered: true,
+            last_seen: Utc::now(),
+            window_secs: 300,
+        });
+        assert_eq!(payload.source(), Source::RavnInternal);
+        let json = serde_json::to_string(&payload).unwrap();
+        assert!(json.contains(r#""kind":"agent_silence""#), "{json}");
+        assert_eq!(serde_json::from_str::<Payload>(&json).unwrap(), payload);
     }
 
     #[test]

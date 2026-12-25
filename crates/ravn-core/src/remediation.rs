@@ -623,6 +623,8 @@ pub enum Decision {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// Nobody decided within the server's proposal limit (#208). Never run.
+    Expired { at: DateTime<Utc> },
 }
 
 /// The immutable audit trail of a remediation's whole lifecycle (#115).
@@ -657,6 +659,14 @@ mod tests {
         assert_eq!(v, serde_json::json!({ "decision": "pending" }));
         let back: Decision = serde_json::from_value(v).unwrap();
         assert_eq!(back, Decision::Pending);
+    }
+
+    #[test]
+    fn decision_expired_wire_shape_round_trips() {
+        let v = serde_json::json!({ "decision": "expired", "at": "2026-12-25T00:00:00Z" });
+        let back: Decision = serde_json::from_value(v.clone()).unwrap();
+        assert!(matches!(back, Decision::Expired { .. }));
+        assert_eq!(serde_json::to_value(back).unwrap(), v);
     }
 
     const FAILED_UNIT_RESTART: &str = r#"

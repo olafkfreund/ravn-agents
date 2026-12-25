@@ -24,6 +24,183 @@ Applies to a `ravn-server` with a JWKS source for the portal
 - A JWKS request ends after five seconds, so a server that starts while the
   IdP does not answer exits with an error.
 
+## Agent silence events ([#212](https://github.com/olafkfreund/ravn-agents/issues/212))
+
+Before you upgrade the control plane, delete the agents you have
+decommissioned (`DELETE /api/agents/{id}`): each agent that is already
+offline raises one event, one window after the new version starts.
+
+- The control plane stores an `agent went silent: <host>` event (source
+  `ravn_internal`, severity `error`) when an agent that sends heartbeats
+  reports nothing, neither a heartbeat nor an event, for
+  `RAVN_AGENT_SILENT_SECS`. It stores `agent is back: <host>` (`notice`) when
+  the agent reports again. Both are ordinary stored events: the portal's event
+  list, the live feed and the MCP tools show them.
+- `RAVN_AGENT_SILENT_SECS` is a control-plane setting. The default is `300`;
+  `0` turns the events off; any other value below `60` is read as `60`. Keep
+  it at least four times the largest `RAVN_HEARTBEAT_SECS` (default `15`) of
+  your agents, or an agent raises both events over and over.
+- Nothing is raised in the first window after the control plane starts, or
+  while NATS or the database is down: a replica calls an agent silent only
+  after it has been able to hear heartbeats for a whole window. A silent agent
+  is then reported late, not lost.
+- Publishers that never send a heartbeat (the Kubernetes controller and node
+  agent, `ravn-k8s`) are not covered.
+- The event never starts a remediation, and a template whose `source` is
+  `ravn_internal` no longer matches any event.
+- The migration adds the column `agents.silent_since`. A control plane of the
+  previous version that is already running keeps working beside it, but does
+  not start again on the migrated database.
+
+## Event retention and daily partitions ([#211](https://github.com/olafkfreund/ravn-agents/issues/211))
+
+`ravn-server` now deletes old events. Read this before you upgrade the server:
+
+- The server removes events older than `RAVN_EVENT_RETENTION_DAYS` days; the
+  default is `30`. `0` keeps events forever. A value that is not a whole
+  number stops the server at startup. Set it before the upgrade, or within
+  the window after it, to keep more.
+- Days are whole UTC days on `occurred_at`: with
+  `RAVN_EVENT_RETENTION_DAYS=N`, an event is removed between `N` and `N + 1`
+  days after it occurred. The server checks at startup and every hour, by its
+  own clock: a server that starts with the clock set ahead removes events
+  early.
+- Migration `0009_event_partitions.sql` runs at the first start. It deletes
+  nothing: the events stored so far become one partition. All of it is removed
+  in one step `N` days after the upgrade (with the default: 30 days after the
+  upgrade, every event from before the upgrade goes at once). While the
+  migration runs, `events` is locked; allow about one second per million
+  events.
+- From then on events are stored in one partition per day
+  (`events_pYYYYMMDD`, created two days ahead) and expired days are dropped.
+  Events whose date has no partition (a late delivery, a wrong clock) are
+  stored in `events_default`, and removed from there when they are older than
+  the window.
+- With `0`, or a window of years, the daily partitions add up, and reading one
+  event by id or the newest events gets slower: with 900 partitions about 0.1
+  to 0.2 seconds per query, and close to a second for the first one on a
+  connection.
+- Remediation records, commands, transitions and the control audit are not
+  touched.
+- The database user must own the `events` table; it does when the server ran
+  its own migrations. Detach partitions that you attached to `events` yourself
+  before the upgrade: where one overlaps a new partition, the migration fails
+  and the server does not start, or the hourly check fails and removes
+  nothing.
+- NixOS: `systemd.services.ravn-server.environment.RAVN_EVENT_RETENTION_DAYS = "90";`.
+- Log lines: `event partition created`, `expired event partition dropped`,
+  `event partition maintenance failed` (the server tries again an hour later).
+- Rolling back: keep the migration file, as under "Rolling back" below. The
+  older server stores events in the partitions that exist and in
+  `events_default`, and removes nothing. Dropped events come back only from a
+  database backup.
+- Restoring a backup: the server removes what is older than the window again
+  as soon as it starts. To keep restored events that are older, set
+  `RAVN_EVENT_RETENTION_DAYS=0`, or enough days, before you start the server
+  on the restored database.
+
+## Pending proposals expire ([#208](https://github.com/olafkfreund/ravn-agents/issues/208))
+
+- **A pending proposal expires** when it is older than
+  `RAVN_PROPOSAL_TTL_SECS` (default `3600`, minimum `60`, maximum
+  `315360000`, which is ten years; a smaller or larger value is replaced by
+  that bound). The server marks it `expired` within a minute, adds an
+  `expired` entry by `system` to its history and frees the fault, so its
+  next occurrence is proposed again. Nothing is run.
+- **First start after the upgrade:** every pending proposal already older
+  than the limit expires. Decide them first, or start with a larger limit.
+- **A fault that fires once**, such as a unit that stays failed, is not
+  proposed again after its proposal expires. Restart the unit by hand, or
+  let it fail again.
+- **A freeze does not stop the clock.** While the fleet is frozen, approve
+  answers 423 and pending proposals still expire. After a freeze longer
+  than the limit there is nothing left to approve; a fault is proposed
+  again when it next fires.
+- **Approve answers 409** with the reason when the proposal has expired, or
+  when its template's `version` changed since it was proposed (reject it
+  and wait for a new proposal). Reject answers 409 for an expired proposal.
+- **Upgrade every server replica, the portal and `ravn-mcp` together.**
+  There is no database migration. A server from before this change cannot
+  read an expired record and answers 500 on `GET /api/remediations`.
+- **Rolling back:** before starting the older server, rewrite expired
+  records:
+
+  ```sql
+  UPDATE remediation_records
+     SET decision_state = 'rejected',
+         decision_json  = jsonb_build_object('decision', 'rejected', 'by', 'system:expiry',
+                                             'at', decision_json -> 'at', 'reason', 'expired')
+   WHERE decision_state = 'expired';
+  ```
+
+## CORS allow-list ([#210](https://github.com/olafkfreund/ravn-agents/issues/210))
+
+`ravn-server` no longer sends `Access-Control-Allow-Origin: *`; by default it
+sends no CORS headers. The shipped portal needs none (nginx and the Vite dev
+server proxy the API on the portal's origin), so most installs need no action.
+
+A browser page on another origin that calls the API (a portal build served
+elsewhere, a custom dashboard) stops working until its origin is listed:
+
+```sh
+RAVN_CORS_ORIGINS=https://portal.example.com,http://localhost:5173
+```
+
+- Write each origin exactly as the browser shows it: scheme, host and port,
+  lower case, no trailing slash, no default port (`:443`, `:80`).
+- A wildcard or any other value stops the server at startup with an error
+  naming the entry.
+- Cookies are never allowed; the bearer token is sent as before.
+- On NixOS:
+  `systemd.services.ravn-server.environment.RAVN_CORS_ORIGINS = "https://portal.example.com";`.
+- Agents, `curl` and the MCP server are not affected.
+
+## Agents back off on 429 and 503 ([#206](https://github.com/olafkfreund/ravn-agents/issues/206))
+
+No action needed; agents and server can be upgraded in any order.
+
+- `ravnd` (HTTP) and the Kubernetes agents (HTTP ingest) stop sending when the
+  control plane, or a proxy in front of it, answers `429` or `503`, and wait
+  1 s to 60 s before the next request. A `Retry-After` given in seconds is
+  honoured up to 60 s.
+- The agent log shows `control plane overloaded; backing off` with
+  `retry_in_secs`.
+- Events raised meanwhile queue in the outbox (`RAVN_BUFFER_MAX`) and can
+  arrive up to 60 s after the control plane has recovered.
+- An entry the control plane keeps answering `503` (it could not store it)
+  stays queued and is tried again. On an agent that delivers nothing else in
+  between, the wait for that entry grows to 30 to 60 s, and an event raised
+  during the wait is sent when it ends: up to 60 s late although the control
+  plane is healthy. The log line above repeats for as long as this lasts.
+- An agent sees `429` when it sends faster than the server's
+  `RAVN_INGEST_RATE_LIMIT_CAPACITY` (`100`) and
+  `RAVN_INGEST_RATE_LIMIT_REFILL_RATE` (`10` per second) allow, typically while
+  it drains a backlog after an outage.
+
+## The control-plane unit denies `@resources` ([#207](https://github.com/olafkfreund/ravn-agents/issues/207))
+
+Hosts that run the control plane from `dist/systemd/ravn-server.service`:
+install the new unit and restart.
+
+```bash
+sudo install -m 644 ravn-server.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl restart ravn-server.service
+```
+
+The old unit's line `SystemCallFilter=~@privileged ~@resources` did not
+deny `@resources`: systemd ignored the second token and logged
+`System call ~@resources is not known, ignoring.` The new unit denies those
+calls, as the NixOS module always has. `ravn-server` does not use them.
+NixOS, Docker Compose and Kubernetes installs need no action.
+
+`install` replaces the unit file: move edits made in it to a drop-in
+(`systemctl edit ravn-server.service`) first. A drop-in whose `ExecStart=`
+runs the server through `nice`, `taskset`, `chrt` or `ionice` now ends in
+`status=31/SYS` and a restart loop; set `Nice=`, `CPUAffinity=`,
+`CPUSchedulingPolicy=` or `IOSchedulingClass=` instead. To go back, install
+the previous unit file, reload and restart.
+
 ## Kubernetes agents queue events ([#202](https://github.com/olafkfreund/ravn-agents/issues/202))
 
 Upgrade the **server before the agents** (`ravn-server` marks 400/413/422
@@ -246,7 +423,7 @@ This release adds database migration 0007. Do not do a rolling upgrade: an
 older replica writing to the migrated database would change records without
 recording them in the history.
 
-1. Back up the database.
+1. Back up the database ([Backup and Restore](./operations-backup.md)).
 2. Stop approving, and wait one command TTL (`RAVN_COMMAND_TTL_SECS`, default
    300 seconds) so agents can finish. Commands issued by the old server are not
    carried over: a result reported for one after the upgrade is refused (403)

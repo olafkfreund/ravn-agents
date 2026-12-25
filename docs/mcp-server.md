@@ -1,14 +1,15 @@
 # Ravn MCP Server
 
-The Ravn MCP server (`ravn-mcp`) is a supported, versioned [Model Context
+The Ravn MCP server (`ravn-mcp`) is a supported [Model Context
 Protocol](https://modelcontextprotocol.io) bridge to the Ravn control plane. It
 lets MCP-aware AI clients — Claude Code, Claude Desktop, and any other MCP host —
 inspect your fleet (agents, events, topology, and remediation proposals) through
 a small, audited tool surface.
 
 It speaks JSON-RPC 2.0 over **stdio**, reuses the shared `ravn-core` types, and
-calls the same HTTP API the portal uses. It ships with every Ravn release as the
-`ravn-mcp` binary and OCI image.
+calls the same HTTP API the portal uses. It is built from the Nix flake as the
+`ravn-mcp` binary and the `ravn-mcp-image` OCI image. No release has been tagged
+yet, and the release workflow does not build `ravn-mcp` (no issue yet).
 
 > **It replaces the old prototypes.** Earlier `scripts/ravn-mcp.js` and
 > `scripts/ravn_mcp_server.py` were throwaway experiments. They are gone; this
@@ -50,7 +51,7 @@ the action path):
 
 | Tool | What it does |
 | --- | --- |
-| `approve_remediation` | Approve a **pending** proposal by `id` with `confirm` (`{"action": "...", "host": "..."}`) matching the pending proposal: the control plane signs and enqueues the command, attributed to the supplied admin token. |
+| `approve_remediation` | Approve a **pending** proposal by `id` with `confirm` (`{"action": "...", "host": "..."}`) matching the pending proposal: the control plane signs and enqueues the command, attributed to the supplied admin token. A proposal older than the control plane's limit (`RAVN_PROPOSAL_TTL_SECS`) is refused as expired. |
 | `reject_remediation` | Reject a pending proposal by `id`. Records the rejection in the audit trail; no command is issued. |
 
 Each tool carries honest MCP annotations (`readOnlyHint`, `destructiveHint`,
@@ -155,7 +156,7 @@ the five read-only tools.
 
 ---
 
-## Running from a release
+## Running from the flake
 
 The binary ships with the Nix flake and as an OCI image:
 

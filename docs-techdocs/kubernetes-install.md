@@ -267,8 +267,8 @@ The chart includes an opt-in `ravn-k8s-executor` Deployment (`executor.enabled=t
 When enabled, it enrolls with the control plane over HTTP, polls for approved
 remediation proposals, verifies each Ed25519-signed `CommandEnvelope` against the
 pinned keyring, and runs typed pod-healing operations (`delete_pod`,
-`restart_deployment`, `pod_state`) under least-privilege RBAC. Bare pods without a
-controller owner are never deleted.
+`restart_deployment`, `pod_state`) under verb-limited RBAC (cluster-wide with this
+chart; see `SECURITY.md`). Bare pods without a controller owner are never deleted.
 
 Prerequisites:
 

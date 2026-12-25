@@ -116,7 +116,8 @@ export type ApprovalRef =
 export type Decision =
   | { decision: "pending" }
   | { decision: "approved"; by: ApprovalRef }
-  | { decision: "rejected"; by: string; at: string; reason?: string | null };
+  | { decision: "rejected"; by: string; at: string; reason?: string | null }
+  | { decision: "expired"; at: string };
 
 export interface RemediationProposal {
   id: string;

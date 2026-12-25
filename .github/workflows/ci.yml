@@ -90,6 +90,15 @@ jobs:
       - name: All ravn-server tests, live Postgres ones included
         run: cargo test -p ravn-server -- --include-ignored
 
+  backup-restore:
+    name: backup and restore check (Postgres 17)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dump, restore and check the audit trail
+        run: ./scripts/backup-restore-check.sh
+
   portal:
     name: portal (typecheck, build, test)
     runs-on: ubuntu-latest

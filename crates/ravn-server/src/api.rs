@@ -1503,6 +1503,7 @@ mod tests {
                 crate::state::EXPLAIN_CONCURRENCY,
             )),
             tasks: Default::default(),
+            notifier: None,
         }
     }
 
@@ -2057,6 +2058,124 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(proposed, 0);
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// A notifier with one sink and one route that matches everything (#231);
+    /// the test reads what it queued from the returned `Delivery`.
+    fn test_notifier(state: &mut AppState) -> crate::notify::Delivery {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.toml");
+        std::fs::write(
+            &path,
+            "[[sink]]\nname = \"s\"\nkind = \"webhook\"\nurl = \"https://h.invalid/x\"\n\
+             [[route]]\nsink = \"s\"\n",
+        )
+        .unwrap();
+        let (notifier, delivery) = crate::notify::channel(crate::notify::load_file(&path).unwrap());
+        state.notifier = Some(std::sync::Arc::new(notifier));
+        delivery
+    }
+
+    /// Waits until every spawned Prepare task has finished.
+    async fn prepare_done(state: &AppState) {
+        let all = crate::state::PREPARE_CONCURRENCY as u32;
+        drop(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                state.prepare_slots.acquire_many(all),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
+    }
+
+    /// One `event` notification per stored event: none for a replay or a late
+    /// explanation; one for a raised silence (#231).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn notifies_new_events_once() {
+        use crate::ingest::{persist_message, sweep_silence, tests as ing};
+        use crate::notify::Kind;
+        use crate::remediation::tests as rem;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        let mut delivery = test_notifier(&mut state);
+
+        let mut message = ing::message(Uuid::now_v7(), "web-01");
+        assert!(persist_message(&state, &message).await);
+        assert!(persist_message(&state, &message).await);
+        message.explanation = Some(ravn_core::Explanation {
+            text: "late".into(),
+            suggested_check: None,
+            model: "test".into(),
+            generated_at: chrono::Utc::now(),
+        });
+        assert!(persist_message(&state, &message).await);
+        prepare_done(&state).await;
+        let (_, n) = delivery.rx.try_recv().expect("one notification");
+        assert_eq!(n.kind, Kind::Event);
+        assert!(delivery.rx.try_recv().is_err(), "a replay must not notify");
+
+        let silent = Uuid::now_v7();
+        db::record_heartbeat(&pool, &ing::heartbeat(silent, "web-02"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE agents SET last_seen = now() - interval '10 minutes' WHERE agent_id = $1",
+        )
+        .bind(silent)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let window = std::time::Duration::from_secs(300);
+        assert_eq!(sweep_silence(&state, window, true).await.unwrap(), 1);
+        let (_, n) = delivery.rx.try_recv().expect("the silence notifies");
+        assert_eq!(n.kind, Kind::Event);
+        assert!(delivery.rx.try_recv().is_err());
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// An approval-gated and an auto-executed remediation each notify once (#231).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn notifies_remediations() {
+        use crate::ingest::tests as ing;
+        use crate::notify::Kind;
+        use crate::remediation::tests as rem;
+        use std::sync::Arc;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        state.templates = Arc::new(rem::registry());
+        let mut delivery = test_notifier(&mut state);
+
+        // The default policy: approve.
+        crate::remediation::prepare(&state, &ing::message(Uuid::now_v7(), "web-01")).await;
+        prepare_done(&state).await;
+        let (_, n) = delivery.rx.try_recv().expect("a proposal notifies");
+        assert_eq!(n.kind, Kind::Proposal);
+        assert!(n.title.starts_with("approval needed: "), "{}", n.title);
+        assert!(delivery.rx.try_recv().is_err());
+
+        // An `auto` rule for `safe` with auto on.
+        let policy = toml::from_str("[[rule]]\ntier = \"safe\"\ndecision = \"auto\"").unwrap();
+        state.policy = Arc::new(crate::policy::PolicyEngine::new(
+            policy,
+            true,
+            5,
+            std::time::Duration::from_secs(60),
+        ));
+        crate::remediation::prepare(&state, &ing::message(Uuid::now_v7(), "web-02")).await;
+        prepare_done(&state).await;
+        let (_, n) = delivery.rx.try_recv().expect("an auto-execution notifies");
+        assert_eq!(n.kind, Kind::Auto);
+        assert!(n.title.starts_with("auto-executed: "), "{}", n.title);
+        assert!(delivery.rx.try_recv().is_err());
 
         rem::drop_scratch_db(admin, pool, name).await;
     }
@@ -3775,6 +3894,22 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(state.metrics.circuit_breaker_overflow.get(), 1);
+    }
+
+    /// A circuit-breaker trip notifies as an event (#231).
+    #[tokio::test]
+    async fn breaker_trip_notifies() {
+        let mut state = test_state(unreachable_pool()).await;
+        let mut delivery = test_notifier(&mut state);
+        crate::remediation::emit_breaker_trip_event(&state, "web-01", "restart-unit");
+        let (_, n) = delivery.rx.try_recv().expect("a breaker trip notifies");
+        assert_eq!(n.kind, crate::notify::Kind::Event);
+        assert!(
+            n.title.starts_with("Circuit breaker tripped"),
+            "{}",
+            n.title
+        );
+        assert!(delivery.rx.try_recv().is_err());
     }
 
     #[tokio::test]

@@ -97,7 +97,8 @@ only with `--auto`, as `RAVN_REMEDIATION_AUTO` would allow) and the exact
 It exits 1 when the server would make no proposal: no template matches
 (`{"template": null}`), a parameter does not resolve, or the policy says
 `forbid`. A missing directory or policy file is an error. Freeze, the stored
-kill switch and circuit-breaker history are not simulated. Sample events for
+kill switch and the blast-radius limits (#229: breaker, fleet and group caps)
+are not simulated. Sample events for
 the shipped templates are in `templates/fixtures/`.
 
 ## Files here

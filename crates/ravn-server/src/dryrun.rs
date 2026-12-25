@@ -3,13 +3,11 @@
 //! approval would sign — with no database, NATS, signing key or network.
 
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::Context;
-use chrono::Utc;
 use serde_json::{json, Value};
 
-use crate::policy::{Policy, PolicyDecision, PolicyEngine};
+use crate::policy::{BlastLimits, Policy, PolicyDecision, PolicyEngine};
 use crate::remediation::{preview_steps, resolve_params, TemplateRegistry};
 
 const USAGE: &str =
@@ -72,11 +70,9 @@ fn run(dir: &Path, event: &Path, policy: Option<&Path>, auto: bool) -> anyhow::R
         return Ok(json!({ "template": null }));
     };
     let params = resolve_params(template, &event)?;
-    // The server's defaults (RAVN_REMEDIATION_AUTO_MAX=5, _WINDOW_SECS=300).
-    let engine = PolicyEngine::new(policy, auto, 5, Duration::from_secs(300));
-    let decision = engine
-        .evaluate(&event.host, template.risk_tier, &template.id, Utc::now())
-        .decision;
+    // Blast-radius limits (#229) live in Postgres and are not simulated here.
+    let engine = PolicyEngine::new(policy, auto, BlastLimits::default());
+    let decision = engine.evaluate(&event.host, template.risk_tier, &template.id);
     let preview = preview_steps(template, &params)?;
     Ok(json!({
         "template": {
@@ -91,7 +87,7 @@ fn run(dir: &Path, event: &Path, policy: Option<&Path>, auto: bool) -> anyhow::R
             PolicyDecision::Approve => "approve",
             PolicyDecision::Forbid => "forbid",
         },
-        "note": "freeze, the stored kill switch and circuit-breaker history are not simulated",
+        "note": "freeze, the stored kill switch and the blast-radius limits (breaker, fleet and group caps) are not simulated",
         "preconditions": preview.preconditions,
         "steps": preview.steps,
         "verify": preview.verify,

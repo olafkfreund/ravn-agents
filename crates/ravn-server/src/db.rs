@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Context;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Days, Duration, NaiveDate, NaiveTime, Utc};
 use ravn_core::{
     ActionResult, ApprovalRef, CommandEnvelope, Decision, Heartbeat, Message, RemediationProposal,
     RemediationRecord,
@@ -66,6 +66,111 @@ pub async fn ping(pool: &PgPool) -> bool {
     // Bounded: a dead database must not hold a probe for the acquire timeout.
     let query = sqlx::query("SELECT 1").execute(pool);
     matches!(tokio::time::timeout(std::time::Duration::from_secs(2), query).await, Ok(Ok(_)))
+}
+
+/// Daily partitions kept ready after today.
+const EVENT_PARTITIONS_AHEAD: u64 = 2;
+/// Advisory-lock key, paired with the schema: one replica maintains one
+/// `events` table at a time.
+const EVENT_PARTITION_LOCK: i32 = 211;
+
+/// The day of a daily partition, from its name: `events_p` plus exactly
+/// eight digits that form a date. chrono alone also takes a sign and
+/// blanks, and the name goes into `DROP TABLE` unquoted.
+fn event_partition_day(table: &str) -> Option<NaiveDate> {
+    let day = table.strip_prefix("events_p")?;
+    (day.len() == 8 && day.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| NaiveDate::parse_from_str(day, "%Y%m%d").ok())
+        .flatten()
+}
+
+/// Keep the daily partitions `events_pYYYYMMDD` of today and the next two
+/// UTC days in place, and remove every event dated before 00:00 UTC of
+/// `now` minus `retention_days` (0 keeps everything): expired partitions
+/// are dropped; the catch-all has no partition to drop, so its expired
+/// rows are deleted (#211).
+pub async fn maintain_event_partitions(
+    pool: &PgPool,
+    retention_days: u32,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    let today = now.date_naive();
+    let name = |day: NaiveDate| format!("events_p{}", day.format("%Y%m%d"));
+    let mut tx = pool.begin().await.context("starting event partition maintenance")?;
+    // A busy table fails this pass; it must not stall ingestion behind waiting DDL.
+    sqlx::query("SET LOCAL lock_timeout = '5s'").execute(&mut *tx).await?;
+    let mine: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1, hashtext(current_schema()))")
+        .bind(EVENT_PARTITION_LOCK)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !mine {
+        return Ok(()); // another replica is at it
+    }
+    let existing: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid \
+         WHERE i.inhparent = 'events'::regclass",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .context("listing event partitions")?;
+    let missing: Vec<NaiveDate> = (0..=EVENT_PARTITIONS_AHEAD)
+        .map(|ahead| today + Days::new(ahead))
+        .filter(|day| !existing.contains(&name(*day)))
+        .collect();
+    let cutoff = (retention_days > 0).then(|| today.checked_sub_days(Days::new(retention_days.into()))).flatten();
+    // Judged by name only: the catch-all and foreign names are never dropped.
+    let expired: Vec<&String> = existing
+        .iter()
+        .filter(|table| matches!((event_partition_day(table), cutoff), (Some(day), Some(cutoff)) if day < cutoff))
+        .collect();
+    if !missing.is_empty() || !expired.is_empty() {
+        // Readers and writers wait at the parent: no insert is routed to the
+        // catch-all while a partition is attached, and no query holds a
+        // partition this pass still has to lock.
+        sqlx::query("LOCK TABLE ONLY events IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .context("locking events")?;
+    }
+    for day in missing {
+        // Built from dates only; DDL takes no bind parameters.
+        let (table, from, to) = (name(day), day, day + Days::new(1));
+        let range = format!("('{from} 00:00:00+00') TO ('{to} 00:00:00+00')");
+        // Not `PARTITION OF`: that fails once the catch-all holds a row of the day.
+        for sql in [
+            format!("CREATE TABLE {table} (LIKE events INCLUDING DEFAULTS)"),
+            format!(
+                "WITH moved AS (DELETE FROM events_default WHERE occurred_at >= '{from} 00:00:00+00' \
+                 AND occurred_at < '{to} 00:00:00+00' RETURNING *) INSERT INTO {table} SELECT * FROM moved"
+            ),
+            format!("ALTER TABLE events ATTACH PARTITION {table} FOR VALUES FROM {range}"),
+        ] {
+            sqlx::query(&sql)
+                .execute(&mut *tx)
+                .await
+                .with_context(|| format!("creating event partition {table}"))?;
+        }
+        tracing::info!(partition = %table, "event partition created");
+    }
+    for table in expired {
+        sqlx::query(&format!("DROP TABLE {table}"))
+            .execute(&mut *tx)
+            .await
+            .with_context(|| format!("dropping event partition {table}"))?;
+        tracing::info!(partition = %table, "expired event partition dropped");
+    }
+    if let Some(cutoff) = cutoff {
+        let removed = sqlx::query("DELETE FROM events_default WHERE occurred_at < $1")
+            .bind(cutoff.and_time(NaiveTime::MIN).and_utc())
+            .execute(&mut *tx)
+            .await
+            .context("sweeping the event catch-all")?
+            .rows_affected();
+        if removed > 0 {
+            tracing::info!(removed, "expired events removed from the catch-all");
+        }
+    }
+    tx.commit().await.context("committing event partition maintenance")
 }
 
 /// Persist a message. Idempotent: a duplicate `(id, occurred_at)` is ignored.
@@ -1410,5 +1515,240 @@ mod tests {
             "rejected"
         );
         assert_eq!(decision_state_tag(&Decision::Expired { at: Utc::now() }), "expired");
+    }
+
+    /// A pool on a new schema of the live database: these tests replace and
+    /// drop partitions of `events`, which the other live tests share.
+    async fn own_schema() -> PgPool {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL required");
+        let schema = format!("event_partitions_{}", Uuid::now_v7().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(&connect(&url).await.unwrap())
+            .await
+            .unwrap();
+        let separator = if url.contains('?') { '&' } else { '?' };
+        connect(&format!("{url}{separator}options[search_path]={schema}")).await.unwrap()
+    }
+
+    /// `at` is an SQL expression, such as `now()` or `'2030-06-17 08:00+00'`.
+    async fn event_at(pool: &PgPool, host: &str, at: &str) {
+        sqlx::query(&format!(
+            "INSERT INTO events (id, occurred_at, observed_at, agent_id, host, severity, source, title, payload) \
+             VALUES (gen_random_uuid(), {at}, now(), gen_random_uuid(), $1, 'info', 'journald', 't', '{{}}')"
+        ))
+        .bind(host)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// `host@partition` of every event, sorted.
+    async fn placement(pool: &PgPool) -> Vec<String> {
+        sqlx::query_scalar("SELECT host || '@' || tableoid::regclass::text FROM events ORDER BY 1")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    /// A database from before #211 with events from 400 days ago, from today
+    /// and from 40 days ahead, then migrated. Returns the UTC day of the
+    /// migration, read from the partition's name so that a run across
+    /// midnight cannot fail.
+    async fn upgraded() -> (PgPool, NaiveDate) {
+        let pool = own_schema().await;
+        sqlx::raw_sql(include_str!("../migrations/0001_events.sql")).execute(&pool).await.unwrap();
+        event_at(&pool, "old", "now() - interval '400 days'").await;
+        event_at(&pool, "today", "now()").await;
+        event_at(&pool, "ahead", "now() + interval '40 days'").await;
+        migrate(&pool).await.unwrap();
+        let bounds: Vec<(String, String)> = sqlx::query_as(
+            "SELECT c.relname::text, pg_get_expr(c.relpartbound, c.oid) FROM pg_inherits i \
+             JOIN pg_class c ON c.oid = i.inhrelid WHERE i.inhparent = 'events'::regclass ORDER BY 1",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(bounds.len(), 2, "the catch-all was not converted: {bounds:?}");
+        assert_eq!(bounds[0], ("events_default".to_string(), "DEFAULT".to_string()));
+        let (legacy, bound) = &bounds[1];
+        assert!(bound.starts_with("FOR VALUES FROM (MINVALUE) TO ("), "{bound}");
+        let day = legacy.strip_prefix("events_p").expect("named like a daily partition");
+        (pool, NaiveDate::parse_from_str(day, "%Y%m%d").unwrap())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn event_partitions_migration_keeps_history() {
+        let (pool, day) = upgraded().await;
+        let legacy = format!("events_p{}", day.format("%Y%m%d"));
+        let history = [
+            "ahead@events_default".to_string(),
+            format!("old@{legacy}"),
+            format!("today@{legacy}"),
+        ];
+        assert_eq!(placement(&pool).await, history);
+        // Noon of the migration's day, not `now()`: across UTC midnight that is the catch-all's.
+        event_at(&pool, "new", &format!("'{day} 12:00+00'")).await;
+        assert!(placement(&pool).await.contains(&format!("new@{legacy}")));
+
+        // A new installation is left alone.
+        let pool = own_schema().await;
+        migrate(&pool).await.unwrap();
+        let partitions: Vec<String> = sqlx::query_scalar(
+            "SELECT c.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid \
+             WHERE i.inhparent = 'events'::regclass",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(partitions, ["events_default"]);
+    }
+
+    fn noon(date: &str) -> DateTime<Utc> {
+        format!("{date}T12:00:00Z").parse().unwrap()
+    }
+
+    async fn daily_partitions(pool: &PgPool) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT c.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid \
+             WHERE i.inhparent = 'events'::regclass AND c.relname <> 'events_default' ORDER BY 1",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[test]
+    fn event_partitions_are_judged_by_strict_names() {
+        assert_eq!(event_partition_day("events_p20300615"), NaiveDate::from_ymd_opt(2030, 6, 15));
+        for name in [
+            "events_default",
+            "events_p2030615",
+            "events_p203006150",
+            "events_p20301340",
+            "events_x20300615",
+            // chrono alone reads these two as a date
+            "events_p2030 6 5",
+            "events_p-1  0615",
+        ] {
+            assert_eq!(event_partition_day(name), None, "{name:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn event_partitions_are_created_ahead_and_expired_ones_dropped() {
+        let pool = own_schema().await;
+        migrate(&pool).await.unwrap();
+        let other_tables = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM pg_tables WHERE schemaname = current_schema() AND tablename NOT LIKE 'events%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let others = other_tables().await;
+        let days = |days: &[&str]| days.iter().map(|day| format!("events_p{day}")).collect::<Vec<_>>();
+
+        event_at(&pool, "expired", "'2030-05-15 23:59:59+00'").await;
+        event_at(&pool, "gap", "'2030-06-01 12:00+00'").await;
+        event_at(&pool, "ahead", "'2030-06-17 08:00+00'").await;
+        event_at(&pool, "far", "'2030-08-01 08:00+00'").await;
+        maintain_event_partitions(&pool, 30, noon("2030-06-15")).await.unwrap();
+        assert_eq!(daily_partitions(&pool).await, days(&["20300615", "20300616", "20300617"]));
+        assert_eq!(
+            placement(&pool).await,
+            ["ahead@events_p20300617", "far@events_default", "gap@events_default"]
+        );
+
+        // A second pass changes nothing; new events go to their day's partition.
+        event_at(&pool, "today", "'2030-06-15 13:00+00'").await;
+        event_at(&pool, "cutoff", "'2030-06-16 00:00+00'").await;
+        maintain_event_partitions(&pool, 30, noon("2030-06-15")).await.unwrap();
+        assert_eq!(daily_partitions(&pool).await, days(&["20300615", "20300616", "20300617"]));
+        assert_eq!(
+            placement(&pool).await,
+            [
+                "ahead@events_p20300617",
+                "cutoff@events_p20300616",
+                "far@events_default",
+                "gap@events_default",
+                "today@events_p20300615"
+            ]
+        );
+
+        // A month on: the day before the cutoff goes, the cutoff day stays.
+        maintain_event_partitions(&pool, 30, noon("2030-07-16")).await.unwrap();
+        assert_eq!(
+            daily_partitions(&pool).await,
+            days(&["20300616", "20300617", "20300716", "20300717", "20300718"])
+        );
+        let kept = ["ahead@events_p20300617", "cutoff@events_p20300616", "far@events_default"];
+        assert_eq!(placement(&pool).await, kept);
+
+        // 0 keeps everything, a year later too.
+        maintain_event_partitions(&pool, 0, noon("2031-07-16")).await.unwrap();
+        assert_eq!(
+            daily_partitions(&pool).await,
+            days(&["20300616", "20300617", "20300716", "20300717", "20300718", "20310716", "20310717", "20310718"])
+        );
+        assert_eq!(placement(&pool).await, kept);
+
+        // An event that waited in the catch-all moves into its day's partition.
+        maintain_event_partitions(&pool, 30, noon("2030-07-31")).await.unwrap();
+        assert_eq!(
+            daily_partitions(&pool).await,
+            days(&[
+                "20300716", "20300717", "20300718", "20300731", "20300801", "20300802", "20310716", "20310717",
+                "20310718"
+            ])
+        );
+        assert_eq!(placement(&pool).await, ["far@events_p20300801"]);
+        assert_eq!(other_tables().await, others);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn event_partitions_legacy_is_dropped_whole() {
+        let (pool, day) = upgraded().await;
+        let at = |days: u64| (day + Days::new(days)).and_time(NaiveTime::MIN).and_utc();
+        maintain_event_partitions(&pool, 30, at(0)).await.unwrap();
+        maintain_event_partitions(&pool, 30, at(30)).await.unwrap();
+        assert_eq!(placement(&pool).await.len(), 3);
+        maintain_event_partitions(&pool, 30, at(31)).await.unwrap();
+        assert_eq!(placement(&pool).await, ["ahead@events_default"]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn event_partitions_pass_yields_to_a_replica_and_to_a_reader() {
+        let pool = own_schema().await;
+        migrate(&pool).await.unwrap();
+        let now = noon("2030-06-15");
+
+        // Another replica holds the advisory lock: the pass does nothing.
+        let mut replica = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_schema()))")
+            .bind(EVENT_PARTITION_LOCK)
+            .execute(&mut *replica)
+            .await
+            .unwrap();
+        maintain_event_partitions(&pool, 30, now).await.unwrap();
+        assert!(daily_partitions(&pool).await.is_empty());
+        replica.rollback().await.unwrap();
+
+        // A reader holds the parent: the pass fails at `lock_timeout` (5 s)
+        // and leaves nothing behind.
+        let mut reader = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE ONLY events IN ACCESS SHARE MODE").execute(&mut *reader).await.unwrap();
+        let pass = maintain_event_partitions(&pool, 30, now);
+        let pass = tokio::time::timeout(std::time::Duration::from_secs(20), pass).await;
+        assert!(pass.expect("the pass waits for the reader without a bound").is_err());
+        assert!(daily_partitions(&pool).await.is_empty());
+        reader.rollback().await.unwrap();
+
+        maintain_event_partitions(&pool, 30, now).await.unwrap();
+        assert_eq!(daily_partitions(&pool).await.len(), 3);
     }
 }

@@ -296,6 +296,12 @@ async fn main() -> anyhow::Result<()> {
     let store = app_state.remediations.clone();
     state::supervise("proposal_expiry", Default::default(), move || expire_stale_proposals(store.clone()));
 
+    // Daily event partitions and retention (#211). Not part of /ready: late
+    // retention must not take the API out of service.
+    let (pool, days) = (app_state.pool.clone(), config.event_retention_days);
+    tracing::info!(days, "event retention in days (0 keeps events forever)");
+    state::supervise("event_retention", Default::default(), move || maintain_events(pool.clone(), days));
+
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
         .with_context(|| format!("binding {}", config.bind))?;
@@ -319,6 +325,18 @@ async fn refresh_control(state: AppState) {
         match db::load_control_state(&state.pool).await {
             Ok(control) => state.apply_control(control.snapshot()),
             Err(error) => tracing::warn!(%error, "refreshing the remediation controls failed"),
+        }
+    }
+}
+
+/// Create the daily event partitions and remove expired events, now and
+/// then every hour (#211). The next pass retries a failed one.
+async fn maintain_events(pool: sqlx::PgPool, retention_days: u32) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+    loop {
+        tick.tick().await;
+        if let Err(error) = db::maintain_event_partitions(&pool, retention_days, chrono::Utc::now()).await {
+            tracing::error!(error = format!("{error:#}"), "event partition maintenance failed; next try in an hour");
         }
     }
 }

@@ -6,6 +6,53 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Event retention and daily partitions ([#211](https://github.com/olafkfreund/ravn-agents/issues/211))
+
+`ravn-server` now deletes old events. Read this before you upgrade the server:
+
+- The server removes events older than `RAVN_EVENT_RETENTION_DAYS` days; the
+  default is `30`. `0` keeps events forever. A value that is not a whole
+  number stops the server at startup. Set it before the upgrade, or within
+  the window after it, to keep more.
+- Days are whole UTC days on `occurred_at`: with
+  `RAVN_EVENT_RETENTION_DAYS=N`, an event is removed between `N` and `N + 1`
+  days after it occurred. The server checks at startup and every hour, by its
+  own clock: a server that starts with the clock set ahead removes events
+  early.
+- Migration `0009_event_partitions.sql` runs at the first start. It deletes
+  nothing: the events stored so far become one partition. All of it is removed
+  in one step `N` days after the upgrade (with the default: 30 days after the
+  upgrade, every event from before the upgrade goes at once). While the
+  migration runs, `events` is locked; allow about one second per million
+  events.
+- From then on events are stored in one partition per day
+  (`events_pYYYYMMDD`, created two days ahead) and expired days are dropped.
+  Events whose date has no partition (a late delivery, a wrong clock) are
+  stored in `events_default`, and removed from there when they are older than
+  the window.
+- With `0`, or a window of years, the daily partitions add up, and reading one
+  event by id or the newest events gets slower: with 900 partitions about 0.1
+  to 0.2 seconds per query, and close to a second for the first one on a
+  connection.
+- Remediation records, commands, transitions and the control audit are not
+  touched.
+- The database user must own the `events` table; it does when the server ran
+  its own migrations. Detach partitions that you attached to `events` yourself
+  before the upgrade: where one overlaps a new partition, the migration fails
+  and the server does not start, or the hourly check fails and removes
+  nothing.
+- NixOS: `systemd.services.ravn-server.environment.RAVN_EVENT_RETENTION_DAYS = "90";`.
+- Log lines: `event partition created`, `expired event partition dropped`,
+  `event partition maintenance failed` (the server tries again an hour later).
+- Rolling back: keep the migration file, as under "Rolling back" below. The
+  older server stores events in the partitions that exist and in
+  `events_default`, and removes nothing. Dropped events come back only from a
+  database backup.
+- Restoring a backup: the server removes what is older than the window again
+  as soon as it starts. To keep restored events that are older, set
+  `RAVN_EVENT_RETENTION_DAYS=0`, or enough days, before you start the server
+  on the restored database.
+
 ## Pending proposals expire ([#208](https://github.com/olafkfreund/ravn-agents/issues/208))
 
 - **A pending proposal expires** when it is older than

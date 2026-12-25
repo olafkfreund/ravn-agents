@@ -141,7 +141,13 @@ export interface RemediationRecord {
 }
 
 /** Distinguishable failure reasons for the remediation API. */
-export type RemediationErrorKind = "unreachable" | "unauthorized" | "not_found" | "server";
+export type RemediationErrorKind =
+  | "unreachable"
+  | "unauthorized"
+  | "not_found"
+  | "conflict"
+  | "locked"
+  | "server";
 
 /** A failure talking to the remediation API, tagged with its cause. */
 export class RemediationError extends Error {
@@ -161,6 +167,11 @@ export function remediationErrorMessage(error: unknown): string {
       return "Not authorized to view remediations — sign in with an account that has access.";
     case "server":
       return "The control plane returned an error loading remediations.";
+    case "conflict":
+    case "locked":
+      return error instanceof RemediationError && error.message
+        ? error.message
+        : "Action blocked by control plane state.";
     default:
       return "Couldn’t reach the control plane.";
   }
@@ -194,6 +205,23 @@ async function remediationFetch(input: string, init?: RequestInit): Promise<Resp
   if (res.status === 404) {
     throw new RemediationError("not_found", "remediation API not found (404)");
   }
+  if (res.status === 409 || res.status === 423) {
+    let msg = res.status === 423 ? "Remediation actions are frozen (423)" : "Remediation state conflict (409)";
+    try {
+      const text = await res.text();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text) as { error?: string; message?: string };
+          msg = parsed.error || parsed.message || text;
+        } catch {
+          msg = text;
+        }
+      }
+    } catch {
+      // ignore body read error
+    }
+    throw new RemediationError(res.status === 423 ? "locked" : "conflict", msg);
+  }
   if (!res.ok) {
     throw new RemediationError("server", `server error (${res.status})`);
   }
@@ -214,6 +242,64 @@ export async function approveRemediation(id: string): Promise<void> {
 /** Reject a pending remediation. */
 export async function rejectRemediation(id: string): Promise<void> {
   await remediationFetch(`/api/remediations/${id}/reject`, { method: "POST" });
+}
+
+export interface Transition {
+  id: number;
+  at: string;
+  kind: string;
+  actor: string;
+  detail?: unknown;
+}
+
+/** List append-only transitions for a remediation proposal. */
+export async function listTransitions(id: string): Promise<Transition[]> {
+  const res = await remediationFetch(`/api/remediations/${id}/transitions`);
+  return (await res.json()) as Transition[];
+}
+
+export interface ControlState {
+  auto_remediation: boolean;
+  freeze: boolean;
+  version: number;
+  updated_at: string;
+  updated_by: string;
+}
+
+export interface ControlPatch {
+  auto_remediation?: boolean;
+  freeze?: boolean;
+}
+
+/** Fetch runtime control state (kill switch + freeze). */
+export async function getControl(): Promise<ControlState> {
+  const res = await remediationFetch("/api/control");
+  return (await res.json()) as ControlState;
+}
+
+/** Update runtime control state (admin only). */
+export async function putControl(patch: ControlPatch): Promise<ControlState> {
+  const res = await remediationFetch("/api/control", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  return (await res.json()) as ControlState;
+}
+
+/** Fetch system settings with authentication. */
+export async function getSettings(): Promise<Record<string, unknown>> {
+  const res = await remediationFetch("/api/settings");
+  return (await res.json()) as Record<string, unknown>;
+}
+
+/** Update system settings with authentication. */
+export async function putSettings(payload: Record<string, unknown>): Promise<void> {
+  await remediationFetch("/api/settings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 }
 
 // ── System health / self-observability (#149) ──────────────────────────────

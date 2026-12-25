@@ -79,7 +79,10 @@ boilerplate) and plain HTTPS+WebSocket (simplest, used as the M0 fallback).
   or static admin/viewer bearer tokens. The API refuses to start on a
   non-loopback address with no authentication configured, unless
   `RAVN_INSECURE_NO_AUTH=1` is set for development (#169).
-  with viewer/admin roles.
+- Audit: every remediation state change is appended, with its actor, to a history
+  table that the database protects from update, delete and truncate; changes to
+  the kill switch and freeze are audited the same way. Approval, the signed
+  command and the history entry commit in one transaction (#169).
 
 ## Supervised self-healing (PARR)
 
@@ -96,7 +99,8 @@ Detection closes the loop, under human control by default. The cycle is
   records it in an **at-most-once** idempotency ledger so a command never runs twice.
 - **Review.** A **default-deny** policy engine plus a circuit breaker gate what may
   run; an optional policy can auto-approve low-risk actions, and a kill switch
-  disables execution entirely. Retrospectives feed a per-environment **knowledge
+  stops auto-approval at runtime; a fleet freeze also blocks approvals and
+  command delivery. Retrospectives feed a per-environment **knowledge
   base** (markdown with deterministic recall).
 
 The detection path is unchanged: the model still never decides whether something is

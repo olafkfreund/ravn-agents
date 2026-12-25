@@ -4,8 +4,9 @@
 # all. Rules are evaluated top-to-bottom; the FIRST match wins.
 #
 # Guardrails always apply on top of these rules:
-#   - the global kill switch (RAVN_REMEDIATION_AUTO, default off) forces every
-#     decision to `approve` until explicitly enabled;
+#   - the global kill switch (`auto_remediation` in PUT /api/control) and the
+#     fleet freeze force every decision to `approve`; RAVN_REMEDIATION_AUTO
+#     (default off) only seeds the switch on first start;
 #   - only the `safe` tier auto-executes: an `auto` rule for `guarded` or
 #     `dangerous` is downgraded to `approve` (and warned about at load);
 #   - a per-(host, template) circuit breaker downgrades `auto` to `approve` once

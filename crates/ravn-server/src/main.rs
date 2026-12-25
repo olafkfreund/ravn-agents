@@ -166,20 +166,23 @@ async fn main() -> anyhow::Result<()> {
         )
         .context("initializing the remediation command signing key")?,
     );
-    let command_queue = std::sync::Arc::new(command::CommandQueue::default());
+    // A command signed by a key that has left the keyring can never be verified.
+    let expired = db::expire_unverifiable(&pool, command_signer.kids())
+        .await
+        .context("expiring unverifiable commands")?;
+    if expired > 0 {
+        tracing::warn!(commands = expired, "queued commands were signed by an unknown key; closed as unverifiable");
+    }
+    let command_queue = std::sync::Arc::new(command::CommandQueue::new(pool.clone()));
 
     // Curated remediation templates (#115): loaded once at startup.
     let templates = std::sync::Arc::new(
         remediation::TemplateRegistry::load_dir(std::path::Path::new(&config.templates_dir))
             .context("loading remediation templates")?,
     );
-    // Durable remediation store (#143): backed by Postgres; rebuilds the
-    // in-memory dedup cache from any rows that survived the previous run.
-    let remediations = std::sync::Arc::new(
-        remediation::RemediationStore::new(pool.clone())
-            .await
-            .context("initialising the remediation audit store")?,
-    );
+    // Durable remediation store (#143), backed by Postgres.
+    let remediations =
+        std::sync::Arc::new(remediation::RemediationStore::new(pool.clone()));
 
     // Remediation knowledge base (#118): per-env markdown wiki for deterministic
     // recall + gap tracking. Disabled (no-op) when RAVN_KB_DIR is unset.
@@ -199,15 +202,27 @@ async fn main() -> anyhow::Result<()> {
             policy::Policy::default()
         }
     };
-    if config.policy.auto_enabled {
-        tracing::info!(
-            max = config.policy.auto_max,
-            window_secs = config.policy.auto_window_secs,
-            "remediation auto-execute ENABLED (policy-gated, circuit-broken)"
+    // Kill switch and freeze (#169): `RAVN_REMEDIATION_AUTO` only seeds the row.
+    db::seed_control_state(&pool, config.policy.auto_enabled)
+        .await
+        .context("seeding the remediation controls")?;
+    let control = db::load_control_state(&pool)
+        .await
+        .context("loading the remediation controls")?;
+    if control.auto_remediation != config.policy.auto_enabled {
+        tracing::warn!(
+            stored = control.auto_remediation,
+            env = config.policy.auto_enabled,
+            "RAVN_REMEDIATION_AUTO disagrees with the stored control state; the stored value wins (change it with PUT /api/control)"
         );
-    } else {
-        tracing::info!("remediation auto-execute disabled (kill switch) — set RAVN_REMEDIATION_AUTO=1 to enable");
     }
+    tracing::info!(
+        auto_remediation = control.auto_remediation,
+        freeze = control.freeze,
+        max = config.policy.auto_max,
+        window_secs = config.policy.auto_window_secs,
+        "remediation controls loaded"
+    );
     let policy = std::sync::Arc::new(policy::PolicyEngine::new(
         policy_doc,
         config.policy.auto_enabled,
@@ -215,13 +230,7 @@ async fn main() -> anyhow::Result<()> {
         std::time::Duration::from_secs(config.policy.auto_window_secs),
     ));
 
-    let metrics = {
-        let m = metrics::Metrics::new();
-        // #149: initialise kill-switch gauge at startup so it is visible in
-        // Grafana from the first scrape (1 = kill switch on / auto disabled).
-        m.kill_switch_active.set(if config.policy.auto_enabled { 0 } else { 1 });
-        std::sync::Arc::new(m)
-    };
+    let metrics = std::sync::Arc::new(metrics::Metrics::new());
 
     let app_state = AppState {
         pool,
@@ -253,6 +262,11 @@ async fn main() -> anyhow::Result<()> {
         settings_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
     };
 
+    // In force (and on the gauges) before anything is ingested; then follow
+    // changes made through other replicas.
+    app_state.apply_control(control.snapshot());
+    tokio::spawn(refresh_control(app_state.clone()));
+
     // Spawn the ingestion loops (events + heartbeats).
     tokio::spawn(ingest::run(app_state.clone()));
     tokio::spawn(ingest::run_heartbeats(app_state.clone()));
@@ -269,6 +283,18 @@ async fn main() -> anyhow::Result<()> {
         .context("server error")?;
 
     Ok(())
+}
+
+/// Re-read the runtime controls every 5 s. A failed read keeps the last ones.
+async fn refresh_control(state: AppState) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+    loop {
+        tick.tick().await;
+        match db::load_control_state(&state.pool).await {
+            Ok(control) => state.apply_control(control.snapshot()),
+            Err(error) => tracing::warn!(%error, "refreshing the remediation controls failed"),
+        }
+    }
 }
 
 /// Load the OIDC JWKS (from a URL or a file) and build the ingest-token

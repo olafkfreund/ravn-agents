@@ -8,6 +8,61 @@ Changes that need action when you upgrade. Newest first.
 
 ## Trust-chain hardening ([#169](https://github.com/olafkfreund/ravn-agents/issues/169))
 
+### Stop-the-world upgrade: durable commands and audit history
+
+This release adds database migration 0007. Do not do a rolling upgrade: an
+older replica writing to the migrated database would change records without
+recording them in the history.
+
+1. Back up the database.
+2. Stop approving, and wait one command TTL (`RAVN_COMMAND_TTL_SECS`, default
+   300 seconds) so agents can finish. Commands issued by the old server are not
+   carried over: a result reported for one after the upgrade is refused (403)
+   and the proposal stays approved with no result.
+3. Then stop every server replica.
+4. Start the new server. It runs the migration before it serves.
+5. Start the other replicas.
+
+The migration stops with an error, and the server does not start, if
+`remediation_records` holds a duplicated `proposal_id`. Resolve the duplicates,
+then start again. Pending proposals are kept, and existing records get history
+entries with the actor `backfill`.
+
+What changes:
+
+- **Approved commands are stored in Postgres** and survive a restart. An agent
+  receives a command on every poll until it reports a result or the command
+  expires. Set `RAVN_COMMAND_KEY`: with the default ephemeral key, outstanding
+  commands are closed as `unverifiable` when the server restarts.
+- **Approve and reject** answer 404 for an unknown proposal, 409 if it was
+  already decided, 423 while the fleet is frozen, and 500 on a database error.
+- **History is append-only.** Every state change is recorded with its actor and
+  readable at `GET /api/remediations/{id}/transitions`. The database rejects
+  updates, deletes and truncation of the history tables. A second result for a
+  command is recorded but does not replace the first.
+
+### `RAVN_REMEDIATION_AUTO` only sets the initial value
+
+The auto-remediation switch is now stored in the database. On the first start of
+the new server, `RAVN_REMEDIATION_AUTO` seeds it; after that the stored value
+wins, and the server logs a message if the variable disagrees. Changing the
+variable no longer turns auto-remediation on or off. Use the portal's Settings
+page or `PUT /api/control` (admin):
+
+```bash
+curl -X PUT http://127.0.0.1:8080/api/control \
+  -H "Authorization: Bearer $RAVN_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"auto_remediation": false}'
+```
+
+`{"freeze": true}` freezes the fleet: approvals answer 423, agents receive no
+commands, and nothing is auto-approved, until you send `{"freeze": false}`. A
+freeze does not recall a command an agent has already received. Changes are
+audited with their actor. Other replicas pick up the auto switch within 5
+seconds; approval, auto-approval and delivery check the freeze in the database,
+and auto-approval checks the switch there too.
+
 ### The API refuses to start without authentication on a public address
 
 `ravn-server` now exits at startup when it binds a non-loopback address
@@ -97,3 +152,29 @@ stored value. `settings.json` is rewritten atomically with mode `0600`. The
 unused `auto_remediation` and `risk_tier` settings fields were removed; old
 files still load. An existing `settings.json` keeps its old mode until the next save:
 run `chmod 600 settings.json` (or save the settings once) after upgrading.
+
+### Rolling back
+
+Revert the code but **keep every migration file**, and rebuild: the server
+refuses to start if a migration already applied to the database is missing from
+the binary. So a release built before these migrations will not start against
+the migrated database. The migrations only add, so the reverted code ignores the
+new columns and tables.
+
+- **Reverting the durable-command release:** first freeze with `PUT
+  /api/control`, wait one command TTL so no command is outstanding, then stop
+  every replica and start the reverted server. The reverted server ignores the
+  freeze and reads `RAVN_REMEDIATION_AUTO` again, so set it as you want it.
+  Proposals approved but never executed stay approved with no result; a fault
+  that recurs produces a new proposal.
+- **Upgrading again after that:** proposals decided by the reverted server can
+  leave a claim behind that stops the same fault being proposed again. Before
+  starting the new server, remove stale claims:
+
+  ```sql
+  DELETE FROM pending_faults p WHERE NOT EXISTS (
+    SELECT 1 FROM remediation_records r
+    WHERE r.proposal_id = p.proposal_id AND r.decision_state = 'pending');
+  ```
+- **Reverting agent tokens:** agents get 401 from a reverted server, retry once
+  with `RAVN_API_TOKEN`, and keep working.

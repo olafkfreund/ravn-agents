@@ -99,7 +99,11 @@ Progress ([#169](https://github.com/olafkfreund/ravn-agents/issues/169)), in
 review: the API refuses a public bind without auth, settings secrets are
 redacted, only `safe` templates auto-execute (PR #172); agents get their own
 API token at enrollment and the command routes accept only the matching agent
-(PR B). See [Upgrading](upgrading.md).
+(PR B); approval and its command are stored in one transaction and survive a
+restart, the remediation history is append-only and names the real actor, and the
+kill switch and fleet freeze are changed at runtime (PR C). Still open: the
+actuator checks, keyring rotation and the Kubernetes executor's transport. See
+[Upgrading](upgrading.md).
 
 ## M7 — Alert ingest, routing, incidents, silences
 

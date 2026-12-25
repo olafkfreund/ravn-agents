@@ -1,24 +1,21 @@
 //! Remediation command signing and the per-agent command channel (#114).
 //!
 //! The control plane holds an Ed25519 signing key. The orchestrator (#115)
-//! resolves a [`CommandEnvelope`], signs it with [`CommandSigner`], and enqueues
+//! resolves a [`CommandEnvelope`], signs it with [`CommandSigner`], and queues
 //! it; the agent pulls it from [`CommandQueue`] over its outbound connection,
 //! verifies the signature against the pinned public key (delivered at enrollment),
 //! executes via the actuator, and POSTs an [`ActionResult`] back.
 //!
-//! The queue is in-memory for P1: a pending command lives only until the agent
-//! pulls it. Durable audit of the whole lifecycle is the orchestrator's job
-//! (#115, Postgres `RemediationRecord`).
-
-use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+//! The queue is a Postgres table (#169): a command is delivered until the agent
+//! reports a result or it expires.
 
 use anyhow::Context;
-use ravn_core::{ActionResult, CommandEnvelope};
+use ravn_core::CommandEnvelope;
 use ravn_crypto::{
     generate_signing_key, key_id, signing_key_from_b64, signing_key_to_b64, verifying_key_from_b64,
     verifying_key_to_b64, Keyring, SigningKey,
 };
+use sqlx::PgPool;
 use uuid::Uuid;
 
 /// Holds the control plane's *active* Ed25519 signing key plus the set of
@@ -34,6 +31,8 @@ pub struct CommandSigner {
     /// The trusted keyring advertised to agents: the active key (default) plus
     /// any previous keys still inside their overlap window. JSON, precomputed.
     keyring_json: String,
+    /// Key ids in that keyring.
+    kids: Vec<String>,
 }
 
 impl CommandSigner {
@@ -105,8 +104,9 @@ impl CommandSigner {
         }
         ring.set_default(&active_kid);
         let keyring_json = ring.to_json();
+        let kids = ring.kids();
 
-        Ok(Self { key, pubkey_b64, keyring_json })
+        Ok(Self { key, pubkey_b64, keyring_json, kids })
     }
 
     /// Sign an envelope in place. Called by the orchestrator (#115) when a
@@ -127,6 +127,11 @@ impl CommandSigner {
     /// check-in and pin it, so a rotation needs no re-enrollment.
     pub fn keyring_json(&self) -> &str {
         &self.keyring_json
+    }
+
+    /// Ids of every key agents are told to trust.
+    pub fn kids(&self) -> &[String] {
+        &self.kids
     }
 }
 
@@ -168,51 +173,27 @@ fn persist_key(path: &str, key: &SigningKey) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// In-memory per-agent queue of signed commands awaiting pull, plus the reported
-/// results. Cloneable handles share one backing store via `Arc` in `AppState`.
-#[derive(Default)]
+/// The per-agent command channel: signed commands queued in Postgres (#169), so
+/// an approved command survives a restart and is visible to every replica.
 pub struct CommandQueue {
-    pending: Mutex<HashMap<Uuid, VecDeque<CommandEnvelope>>>,
-    results: Mutex<Vec<ActionResult>>,
+    pool: PgPool,
 }
 
 impl CommandQueue {
-    /// Enqueue a signed command for its target agent (called by the orchestrator).
-    #[allow(dead_code)] // wired in by the orchestrator (#115)
-    pub fn enqueue(&self, env: CommandEnvelope) {
-        self.pending
-            .lock()
-            .expect("command queue mutex poisoned")
-            .entry(env.agent_id.0)
-            .or_default()
-            .push_back(env);
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
     }
 
-    /// Take (and remove) all pending commands for an agent — the pull endpoint.
-    pub fn take_for(&self, agent_id: Uuid) -> Vec<CommandEnvelope> {
-        let mut pending = self.pending.lock().expect("command queue mutex poisoned");
-        match pending.get_mut(&agent_id) {
-            Some(q) => q.drain(..).collect(),
-            None => Vec::new(),
-        }
-    }
-
-    /// Record a result reported by an agent.
-    pub fn record_result(&self, result: ActionResult) {
-        self.results.lock().expect("results mutex poisoned").push(result);
-    }
-
-    /// All recorded results (audit/inspection; superseded by #115's DB store).
-    #[allow(dead_code)] // inspection seam; #115 persists results to Postgres
-    pub fn results(&self) -> Vec<ActionResult> {
-        self.results.lock().expect("results mutex poisoned").clone()
+    /// Outstanding commands for an agent — the pull endpoint. Not destructive.
+    pub async fn pending_for(&self, agent_id: Uuid) -> anyhow::Result<Vec<CommandEnvelope>> {
+        crate::db::pending_commands_for(&self.pool, agent_id).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ravn_core::{ActionStatus, AgentId, ApprovalRef, Capability, RiskTier};
+    use ravn_core::{AgentId, ApprovalRef, Capability, RiskTier};
     use ravn_crypto::{verify_envelope, verifying_key_from_b64};
 
     fn envelope(agent: Uuid) -> CommandEnvelope {
@@ -305,36 +286,5 @@ mod tests {
         ravn_crypto::verify_envelope_with(&ring, &env, chrono::Utc::now()).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn queue_routes_commands_per_agent() {
-        let queue = CommandQueue::default();
-        let a = Uuid::now_v7();
-        let b = Uuid::now_v7();
-        queue.enqueue(envelope(a));
-        queue.enqueue(envelope(a));
-        queue.enqueue(envelope(b));
-
-        let for_a = queue.take_for(a);
-        assert_eq!(for_a.len(), 2);
-        // Draining is destructive — a second pull is empty.
-        assert!(queue.take_for(a).is_empty());
-        assert_eq!(queue.take_for(b).len(), 1);
-        assert!(queue.take_for(Uuid::now_v7()).is_empty());
-    }
-
-    #[test]
-    fn queue_records_results() {
-        let queue = CommandQueue::default();
-        queue.record_result(ActionResult {
-            command_id: Uuid::now_v7(),
-            status: ActionStatus::Succeeded,
-            detail: None,
-            observed_state: Some("active".into()),
-            finished_at: chrono::Utc::now(),
-        });
-        assert_eq!(queue.results().len(), 1);
-        assert_eq!(queue.results()[0].status, ActionStatus::Succeeded);
     }
 }

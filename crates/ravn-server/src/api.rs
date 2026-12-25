@@ -19,7 +19,7 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
 use crate::db;
-use crate::db::{Agent, CategoryDimension, StoredEvent, Topology};
+use crate::db::{Agent, CategoryDimension, Decided, ResultOutcome, StoredEvent, Topology};
 use crate::state::AppState;
 
 /// Maximum number of events returned in one page.
@@ -423,7 +423,10 @@ async fn get_commands(
     Extension(principal): Extension<Principal>,
 ) -> Result<Json<Vec<ravn_core::CommandEnvelope>>, StatusCode> {
     principal.require_agent(&state, agent_id)?;
-    Ok(Json(state.command_queue.take_for(agent_id)))
+    state.command_queue.pending_for(agent_id).await.map(Json).map_err(|error| {
+        tracing::error!(%error, "command pull failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
 }
 
 /// Report the outcome of a command (#114): the agent POSTs an [`ActionResult`]
@@ -437,9 +440,12 @@ async fn post_command_result(
     if principal.require_agent(&state, agent_id).is_err() || result.command_id != command_id {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let (record, signature) = match state.remediations.record_result(agent_id, &result).await {
-        Ok(Some(record)) => record,
-        Ok(None) => return StatusCode::FORBIDDEN.into_response(),
+    let actor = principal.actor();
+    let (record, signature) = match state.remediations.record_result(agent_id, &actor, &result).await
+    {
+        Ok(ResultOutcome::Recorded(record, signature)) => (record, signature),
+        Ok(ResultOutcome::Duplicate) => return StatusCode::OK.into_response(),
+        Ok(ResultOutcome::NotOwner) => return StatusCode::FORBIDDEN.into_response(),
         Err(error) => return ApiError(error).into_response(),
     };
     tracing::info!(command_id = %result.command_id, status = ?result.status, "command result reported");
@@ -454,11 +460,8 @@ async fn post_command_result(
     // the per-fault entry so future occurrences recall this resolution.
     if state.knowledge.is_enabled() && !signature.is_empty() {
         let approver = match &record.decision {
-            ravn_core::Decision::Approved { by } => match by {
-                ravn_core::ApprovalRef::Human { user, .. } => user.clone(),
-                ravn_core::ApprovalRef::PolicyAuto => "policy:auto".to_string(),
-            },
-            _ => "unknown".to_string(),
+            ravn_core::Decision::Approved { by } => db::approver(by),
+            _ => "unknown",
         };
         let ttr_s = record
             .result
@@ -469,10 +472,9 @@ async fn post_command_result(
             &record.proposal,
             result.status,
             ttr_s,
-            &approver,
+            approver,
         );
     }
-    state.command_queue.record_result(result);
     StatusCode::ACCEPTED.into_response()
 }
 
@@ -483,21 +485,23 @@ async fn list_remediations(State(state): State<AppState>) -> Json<Vec<ravn_core:
 }
 
 /// Approve a pending remediation (#115): sign a command for the proposal and
-/// enqueue it for the agent to pull. Mutating → requires admin (RBAC).
-/// Writes the approval to Postgres (#143).
+/// queue it for the agent to pull. Mutating → requires admin (RBAC). Responds
+/// only after the approval and the command are committed (#169).
 async fn approve_remediation(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    let Some(proposal) = state.remediations.pending_proposal(id).await else {
-        return (StatusCode::NOT_FOUND, "no pending remediation with that id").into_response();
+    let proposal = match state.remediations.proposal(id).await {
+        Ok(Some(proposal)) => proposal,
+        Ok(None) => return decision_error(Decided::NotFound),
+        Err(error) => return ApiError(error).into_response(),
     };
     let Some(template) = state.templates.get(&proposal.template_id) else {
         return (StatusCode::CONFLICT, "template for this proposal is no longer loaded").into_response();
     };
-    let user = principal.actor();
-    let approval = ravn_core::ApprovalRef::Human { user: user.clone(), approved_at: chrono::Utc::now() };
+    let approval =
+        ravn_core::ApprovalRef::Human { user: principal.actor(), approved_at: chrono::Utc::now() };
     let envelope = match crate::remediation::build_command(
         &proposal,
         template,
@@ -509,19 +513,14 @@ async fn approve_remediation(
         Err(error) => return ApiError(error).into_response(),
     };
     let command_id = envelope.command_id;
-    let signature = envelope.sig.clone();
-    state.command_queue.enqueue(envelope);
-    state
-        .remediations
-        .approve(
-            id,
-            ravn_core::ApprovalRef::Human { user, approved_at: chrono::Utc::now() },
-            command_id,
-            signature,
-        )
-        .await;
-    tracing::info!(remediation = %id, %command_id, "remediation approved; command enqueued");
-    Json(serde_json::json!({ "approved": true, "command_id": command_id })).into_response()
+    match state.remediations.approve(id, &envelope).await {
+        Ok(Decided::Done) => {
+            tracing::info!(remediation = %id, %command_id, "remediation approved; command queued");
+            Json(serde_json::json!({ "approved": true, "command_id": command_id })).into_response()
+        }
+        Ok(refused) => decision_error(refused),
+        Err(error) => ApiError(error).into_response(),
+    }
 }
 
 /// Reject a pending remediation (#115). Mutating → requires admin (RBAC).
@@ -531,11 +530,63 @@ async fn reject_remediation(
     Path(id): Path<Uuid>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    let user = principal.actor();
-    if state.remediations.reject(id, user, None).await {
-        Json(serde_json::json!({ "rejected": true })).into_response()
-    } else {
-        (StatusCode::NOT_FOUND, "no remediation with that id").into_response()
+    match state.remediations.reject(id, &principal.actor(), None).await {
+        Ok(Decided::Done) => Json(serde_json::json!({ "rejected": true })).into_response(),
+        Ok(refused) => decision_error(refused),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+fn decision_error(refused: Decided) -> Response {
+    match refused {
+        Decided::NotFound => (StatusCode::NOT_FOUND, "no remediation with that id"),
+        Decided::Frozen => (StatusCode::LOCKED, "the fleet is frozen"),
+        // `Done` is not a refusal; callers answer it themselves.
+        Decided::NotPending | Decided::Done => {
+            (StatusCode::CONFLICT, "this remediation was already decided")
+        }
+    }
+    .into_response()
+}
+
+/// The runtime kill switch and freeze (#169), as stored.
+async fn get_control(State(state): State<AppState>) -> Response {
+    match crate::db::load_control_state(&state.pool).await {
+        Ok(control) => Json(control).into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+/// Change the kill switch or freeze. Mutating → requires admin (RBAC). Other
+/// replicas pick the change up on their next refresh; approval and delivery
+/// check the freeze in SQL, so it holds everywhere once this returns.
+async fn put_control(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Json(patch): Json<crate::db::ControlPatch>,
+) -> Response {
+    let actor = principal.actor();
+    match crate::db::update_control_state(&state.pool, &actor, patch).await {
+        Ok(control) => {
+            state.apply_control(control.snapshot());
+            tracing::warn!(
+                %actor,
+                auto_remediation = control.auto_remediation,
+                freeze = control.freeze,
+                version = control.version,
+                "remediation controls changed"
+            );
+            Json(control).into_response()
+        }
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+/// The append-only history of one remediation (#169).
+async fn list_transitions(State(state): State<AppState>, Path(id): Path<Uuid>) -> Response {
+    match state.remediations.transitions(id).await {
+        Ok(rows) => Json(rows).into_response(),
+        Err(error) => ApiError(error).into_response(),
     }
 }
 
@@ -798,6 +849,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/remediations", get(list_remediations))
         .route("/api/remediations/{id}/approve", axum::routing::post(approve_remediation))
         .route("/api/remediations/{id}/reject", axum::routing::post(reject_remediation))
+        .route("/api/remediations/{id}/transitions", get(list_transitions))
+        .route("/api/control", get(get_control).put(put_control))
         .route("/auth/config", get(auth_config))
         .route("/api/me", get(me))
         .route("/api/settings", get(get_settings).put(put_settings))
@@ -1064,10 +1117,11 @@ mod tests {
     async fn test_state(pool: sqlx::PgPool) -> AppState {
         use std::sync::Arc;
         AppState {
-            remediations: Arc::new(crate::remediation::RemediationStore::empty(pool.clone())),
+            remediations: Arc::new(crate::remediation::RemediationStore::new(pool.clone())),
             agent_lookup: crate::state::lookup_agent,
             legacy_agent_auth: false,
             legacy_warnings: Default::default(),
+            command_queue: Arc::new(crate::command::CommandQueue::new(pool.clone())),
             pool,
             nats: async_nats::ConnectOptions::new().retry_on_initial_connect()
                 .connect("127.0.0.1:0").await.unwrap(),
@@ -1078,7 +1132,7 @@ mod tests {
             ca: None, enroll_token: None, ingest_auth: None, ingest_token_review: None,
             inference: None, user_auth: None, oidc_public: None,
             command_signer: Arc::new(crate::command::CommandSigner::load_or_generate(None).unwrap()),
-            command_queue: Default::default(), templates: Default::default(),
+            templates: Default::default(),
             knowledge: Arc::new(crate::knowledge::KnowledgeBase::open(None).unwrap()),
             policy: Arc::new(crate::policy::PolicyEngine::new(Default::default(), false, 0, Default::default())),
             command_ttl_secs: 60,
@@ -1097,9 +1151,157 @@ mod tests {
         app.clone().oneshot(request).await.unwrap().status()
     }
 
+    async fn put(app: &Router, uri: &str, token: &str, body: serde_json::Value) -> StatusCode {
+        let request = Request::builder().method("PUT").uri(uri)
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn control_viewer_cannot_write() {
+        // No database behind this pool: a request that passes the guard ends in 500.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+        let app = router(test_state(pool).await);
+        let freeze = serde_json::json!({ "freeze": true });
+        assert_eq!(put(&app, "/api/control", "test-viewer", freeze.clone()).await, StatusCode::FORBIDDEN);
+        assert_eq!(put(&app, "/api/control", "test-admin", freeze).await, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(call(&app, "/api/control", "test-viewer", None).await, StatusCode::INTERNAL_SERVER_ERROR);
+        // A misspelt field must not pass for a successful no-op.
+        let typo = serde_json::json!({ "frozen": true });
+        assert_eq!(put(&app, "/api/control", "test-admin", typo).await, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn control_state_is_durable_audited_and_freezes() {
+        use crate::remediation::tests as rem;
+        use std::time::Duration;
+
+        // A scratch database: freezing would break the other live tests.
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        state.templates = std::sync::Arc::new(rem::registry());
+        state.legacy_agent_auth = true; // the admin token pulls commands below
+        let app = router(state.clone());
+
+        let (waiting, queued) = (rem::fault(), rem::fault());
+        state.remediations.insert(waiting.clone(), String::new()).await.unwrap();
+        let env = rem::envelope(&queued, &rem::signer(), ravn_core::ApprovalRef::PolicyAuto);
+        state.remediations.insert_auto_approved(queued.clone(), &env, String::new()).await.unwrap();
+        crate::db::seed_control_state(&pool, false).await.unwrap();
+        let pull = format!("/agents/{}/commands", queued.agent_id.0);
+        let pulled = || async {
+            let request = Request::builder().uri(&pull)
+                .header(AUTHORIZATION, "Bearer test-admin").body(Body::empty()).unwrap();
+            let body = app.clone().oneshot(request).await.unwrap().into_body();
+            let body = body.collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Vec<serde_json::Value>>(&body).unwrap().len()
+        };
+
+        // Flip both controls: visible here, stored, and audited.
+        let on = serde_json::json!({ "auto_remediation": true, "freeze": true });
+        assert_eq!(put(&app, "/api/control", "test-admin", on).await, StatusCode::OK);
+        assert_eq!(call(&app, "/api/control", "test-viewer", None).await, StatusCode::OK);
+        assert!(state.policy.control().freeze);
+        assert_eq!(state.metrics.fleet_frozen.get(), 1);
+        assert_eq!(state.metrics.kill_switch_active.get(), 0);
+
+        // Repeating the current values writes nothing (version and audit below).
+        for same in [serde_json::json!({}), serde_json::json!({ "freeze": true })] {
+            assert_eq!(put(&app, "/api/control", "test-admin", same).await, StatusCode::OK);
+        }
+
+        // A restarted server or another replica: the database wins over the env.
+        let replica = test_state(pool.clone()).await;
+        crate::db::seed_control_state(&pool, false).await.unwrap();
+        let stored = crate::db::load_control_state(&pool).await.unwrap();
+        replica.apply_control(stored.snapshot());
+        assert_eq!(replica.policy.control(), state.policy.control());
+        assert_eq!((stored.version, stored.updated_by.as_str()), (2, "token:admin-token"));
+
+        let (actor, old, new): (String, serde_json::Value, serde_json::Value) =
+            sqlx::query_as("SELECT actor, old, new FROM control_state_audit")
+                .fetch_one(&pool).await.unwrap();
+        assert_eq!(actor, "token:admin-token");
+        assert_eq!((&old["auto_remediation"], &old["freeze"]), (&false.into(), &false.into()));
+        assert_eq!((&new["auto_remediation"], &new["freeze"]), (&true.into(), &true.into()));
+
+        // Frozen: no approval, no delivery. Unfrozen: the held command arrives.
+        let approve = format!("/api/remediations/{}/approve", waiting.id);
+        assert_eq!(call(&app, &approve, "test-admin", Some(serde_json::json!({}))).await, StatusCode::LOCKED);
+        assert_eq!(pulled().await, 0);
+        let thaw = serde_json::json!({ "freeze": false });
+        assert_eq!(put(&app, "/api/control", "test-admin", thaw).await, StatusCode::OK);
+        assert!(state.policy.control().auto_remediation, "an absent field keeps its value");
+        assert_eq!(pulled().await, 1);
+
+        // Transitions are for viewers, not agents; a rejected proposal stays so.
+        let history = format!("/api/remediations/{}/transitions", waiting.id);
+        assert_eq!(call(&app, &history, "test-viewer", None).await, StatusCode::OK);
+        state.agent_lookup = |_, _| Box::pin(async { Ok(Some(Uuid::nil())) });
+        assert_eq!(call(&router(state.clone()), &history, "an-agent", None).await, StatusCode::FORBIDDEN);
+        let gone = rem::fault();
+        let gone = ravn_core::RemediationProposal { params: [("unit".into(), "gone.service".into())].into(), ..gone };
+        state.remediations.insert(gone.clone(), String::new()).await.unwrap();
+        for (verb, want) in [("reject", StatusCode::OK), ("approve", StatusCode::CONFLICT)] {
+            let uri = format!("/api/remediations/{}/{verb}", gone.id);
+            assert_eq!(call(&app, &uri, "test-admin", Some(serde_json::json!({}))).await, want);
+        }
+
+        // An approval that already read `freeze = false` holds a freeze back
+        // until it commits. Stall one on its record row.
+        let mut stall = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM remediation_records WHERE proposal_id = $1 FOR UPDATE")
+            .bind(waiting.id).execute(&mut *stall).await.unwrap();
+        let blocked = |n: i64| {
+            let pool = pool.clone();
+            async move {
+                for _ in 0..200 {
+                    let waiting: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM pg_stat_activity
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    )
+                    .fetch_one(&pool).await.unwrap();
+                    if waiting >= n {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!("fewer than {n} sessions blocked on a lock");
+            }
+        };
+        let approving = tokio::spawn({
+            let (app, approve) = (app.clone(), approve.clone());
+            async move { call(&app, &approve, "test-admin", Some(serde_json::json!({}))).await }
+        });
+        blocked(1).await;
+        let freezing = tokio::spawn({
+            let pool = pool.clone();
+            async move {
+                let patch = crate::db::ControlPatch { freeze: Some(true), ..Default::default() };
+                crate::db::update_control_state(&pool, "test", patch).await
+            }
+        });
+        blocked(2).await;
+        assert!(!freezing.is_finished());
+        stall.commit().await.unwrap();
+        assert_eq!(approving.await.unwrap(), StatusCode::OK);
+        assert!(freezing.await.unwrap().unwrap().freeze);
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
     #[tokio::test]
     async fn agent_routes_permissions() {
-        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/test").unwrap();
+        // No database behind this pool: a command pull that passes the guard ends in 500.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy("postgres://127.0.0.1:1/test").unwrap();
         let mut state = test_state(pool).await;
         let id = Uuid::nil();
         state.agent_lookup = |_, hash| Box::pin(async move {
@@ -1113,7 +1315,8 @@ mod tests {
         }
         let other = Uuid::now_v7();
         assert_eq!(call(&app, &format!("/agents/{other}/commands"), "test-agent", None).await, StatusCode::FORBIDDEN);
-        assert_eq!(call(&app, &uri, "test-agent", None).await, StatusCode::OK);
+        let allowed = StatusCode::INTERNAL_SERVER_ERROR;
+        assert_eq!(call(&app, &uri, "test-agent", None).await, allowed);
         assert_eq!(call(&app, "/api/me", "test-agent", None).await, StatusCode::FORBIDDEN);
         assert_eq!(call(&app, "/command-keys", "test-agent", None).await, StatusCode::OK);
         assert_eq!(call(&app, &uri, "unknown", None).await, StatusCode::UNAUTHORIZED);
@@ -1123,14 +1326,14 @@ mod tests {
         state.legacy_agent_auth = true;
         let legacy = router(state.clone());
         for _ in 0..2 {
-            assert_eq!(call(&legacy, &uri, "test-admin", None).await, StatusCode::OK);
+            assert_eq!(call(&legacy, &uri, "test-admin", None).await, allowed);
         }
         assert_eq!(state.legacy_warnings.lock().unwrap().len(), 1);
         assert_eq!(call(&legacy, &uri, "test-viewer", None).await, StatusCode::FORBIDDEN);
         state.admin_token = None;
         state.viewer_token = None;
         let insecure = router(state);
-        assert_eq!(call(&insecure, &uri, "", None).await, StatusCode::OK);
+        assert_eq!(call(&insecure, &uri, "", None).await, allowed);
         assert_eq!(call(&insecure, "/api/me", "", None).await, StatusCode::OK);
     }
 
@@ -1204,11 +1407,9 @@ mod tests {
         )).unwrap();
         let approval = ravn_core::ApprovalRef::PolicyAuto;
         let env = crate::remediation::build_command(&proposal, registry.get(&proposal.template_id).unwrap(),
-            &handler.command_signer, approval.clone(), 60).unwrap();
+            &handler.command_signer, approval, 60).unwrap();
         let cmd = env.command_id;
-        db::insert_auto_approved_remediation(&pool, &proposal, &ravn_core::Decision::Approved { by: approval },
-            cmd, env.sig.as_deref(), "").await.unwrap();
-        handler.command_queue.enqueue(env);
+        assert!(handler.remediations.insert_auto_approved(proposal, &env, String::new()).await.is_some());
         let handler = router(handler);
         let uri = format!("/agents/{}/commands", req.agent_id.0);
         let pulled = handler.clone().oneshot(Request::get(&uri)
@@ -1259,6 +1460,204 @@ mod tests {
         assert_eq!(db::agent_for_token_hash(&pool, &new_hash).await.unwrap(), Some(id.to_string()));
         assert!(db::delete_agent(&pool, id).await.unwrap());
         assert!(db::agent_for_token_hash(&pool, &new_hash).await.unwrap().is_none());
+    }
+
+    // ── Remediation store over the handlers (#169) ──────────────────────────
+
+    /// A live server state with the shipped templates and one pending proposal.
+    async fn pending_remediation() -> (AppState, ravn_core::RemediationProposal) {
+        let mut state = test_state(live_pool().await).await;
+        state.templates = std::sync::Arc::new(
+            crate::remediation::TemplateRegistry::load_dir(std::path::Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../templates"
+            )))
+            .unwrap(),
+        );
+        let proposal = ravn_core::RemediationProposal {
+            id: Uuid::now_v7(),
+            event_id: Uuid::now_v7(),
+            agent_id: ravn_core::AgentId(Uuid::now_v7()),
+            host: "store-test".into(),
+            template_id: "failed-unit-restart".into(),
+            template_version: 1,
+            risk_tier: ravn_core::RiskTier::Safe,
+            params: [("unit".into(), "test.service".into())].into(),
+            rationale: "store test".into(),
+            created_at: chrono::Utc::now(),
+        };
+        assert!(state.remediations.insert(proposal.clone(), String::new()).await.is_some());
+        (state, proposal)
+    }
+
+    fn alice() -> Principal {
+        Principal::User { subject: "alice@example.com".into(), role: Role::Admin }
+    }
+
+    async fn approve(state: &AppState, id: Uuid) -> StatusCode {
+        approve_remediation(State(state.clone()), Path(id), Extension(alice())).await.status()
+    }
+
+    async fn reject(state: &AppState, id: Uuid) -> StatusCode {
+        reject_remediation(State(state.clone()), Path(id), Extension(alice())).await.status()
+    }
+
+    async fn pull(state: &AppState, agent: Uuid) -> Vec<ravn_core::CommandEnvelope> {
+        get_commands(State(state.clone()), Path(agent), Extension(Principal::Agent { id: agent }))
+            .await
+            .expect("pull commands")
+            .0
+    }
+
+    async fn record_of(state: &AppState, id: Uuid) -> ravn_core::RemediationRecord {
+        state.remediations.list().await.into_iter().find(|r| r.proposal.id == id).expect("record")
+    }
+
+    /// `(kind, actor)` in append order.
+    async fn history(state: &AppState, id: Uuid) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT kind, actor FROM remediation_transitions WHERE proposal_id = $1 ORDER BY id",
+        )
+        .bind(id)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap()
+    }
+
+    fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+        rows.iter().map(|(k, a)| (k.to_string(), a.to_string())).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn concurrent_approve() {
+        let (state, p) = pending_remediation().await;
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let state = state.clone();
+                tokio::spawn(async move { approve(&state, p.id).await.as_u16() })
+            })
+            .collect();
+        let mut got = Vec::new();
+        for task in tasks {
+            got.push(task.await.unwrap());
+        }
+        got.sort();
+        assert_eq!(pull(&state, p.agent_id.0).await.len(), 1, "one approval yields one command: {got:?}");
+        assert_eq!(got, [200, 409, 409, 409, 409, 409, 409, 409]);
+        assert_eq!(approve(&state, Uuid::now_v7()).await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn transitions_approve_then_reject_conflicts() {
+        let (state, p) = pending_remediation().await;
+        assert_eq!(approve(&state, p.id).await, StatusCode::OK);
+        let before = record_of(&state, p.id).await;
+        assert_eq!(reject(&state, p.id).await, StatusCode::CONFLICT);
+        let after = record_of(&state, p.id).await;
+        assert_eq!(after.decision, before.decision, "a decided record never changes");
+        assert!(matches!(
+            after.decision,
+            ravn_core::Decision::Approved { by: ravn_core::ApprovalRef::Human { ref user, .. } }
+                if user == "user:alice@example.com"
+        ));
+        assert_eq!(
+            history(&state, p.id).await,
+            pairs(&[
+                ("proposed", "system"),
+                ("approved", "user:alice@example.com"),
+                ("command_issued", "user:alice@example.com"),
+            ])
+        );
+        assert_eq!(reject(&state, Uuid::now_v7()).await, StatusCode::NOT_FOUND);
+    }
+
+    async fn report(state: &AppState, agent: Uuid, command: Uuid, status: &str) -> StatusCode {
+        let result = serde_json::from_value(serde_json::json!({
+            "command_id": command, "status": status, "finished_at": chrono::Utc::now()
+        }))
+        .unwrap();
+        post_command_result(
+            State(state.clone()),
+            Extension(Principal::Agent { id: agent }),
+            Path((agent, command)),
+            Json(result),
+        )
+        .await
+        .status()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn transitions_keep_the_first_result() {
+        let (state, p) = pending_remediation().await;
+        let agent = p.agent_id.0;
+        assert_eq!(approve(&state, p.id).await, StatusCode::OK);
+        let command = pull(&state, agent).await[0].command_id;
+        assert_eq!(report(&state, Uuid::now_v7(), command, "failed").await, StatusCode::FORBIDDEN);
+        assert_eq!(report(&state, agent, command, "succeeded").await, StatusCode::ACCEPTED);
+        // Any number of repeats leaves one `duplicate_result` (rows cannot be pruned).
+        for _ in 0..2 {
+            assert_eq!(report(&state, agent, command, "failed").await, StatusCode::OK);
+        }
+        let result = record_of(&state, p.id).await.result.unwrap();
+        assert_eq!(result.status, ravn_core::ActionStatus::Succeeded);
+        let actor = format!("agent:{agent}");
+        assert_eq!(
+            history(&state, p.id).await[3..],
+            pairs(&[("result", actor.as_str()), ("duplicate_result", actor.as_str())])
+        );
+        assert!(pull(&state, agent).await.is_empty());
+        let listed = list_transitions(State(state), Path(p.id)).await;
+        let body = listed.into_body().collect().await.unwrap().to_bytes();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[1]["detail"]["by"]["user"], "user:alice@example.com");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn command_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("command.key");
+        let signer = || {
+            std::sync::Arc::new(
+                crate::command::CommandSigner::load_or_generate(key.to_str()).unwrap(),
+            )
+        };
+        let (mut state, p) = pending_remediation().await;
+        let (other, late) = pending_remediation().await;
+        state.command_signer = signer();
+        state.command_ttl_secs = 600;
+        assert_eq!(approve(&state, p.id).await, StatusCode::OK);
+        assert_eq!(approve(&other, late.id).await, StatusCode::OK);
+        sqlx::query("UPDATE remediation_commands SET expires_at = now() - interval '1 second' WHERE proposal_id = $1")
+            .bind(late.id)
+            .execute(&other.pool)
+            .await
+            .unwrap();
+        state.pool.close().await;
+        drop((state, other));
+
+        // Nothing but the database and the key file is left.
+        let mut state = test_state(live_pool().await).await;
+        state.command_signer = signer();
+        let agent = p.agent_id.0;
+        assert!(pull(&state, late.agent_id.0).await.is_empty(), "expired commands are not delivered");
+        let first = pull(&state, agent).await;
+        let ring = ravn_crypto::Keyring::from_json(state.command_signer.keyring_json()).unwrap();
+        ravn_crypto::verify_envelope_with(&ring, &first[0], chrono::Utc::now()).unwrap();
+        assert_eq!(pull(&state, agent).await[0].command_id, first[0].command_id);
+        let delivered: i32 =
+            sqlx::query_scalar("SELECT delivery_count FROM remediation_commands WHERE command_id = $1")
+                .bind(first[0].command_id)
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(delivered, 2);
+        assert_eq!(report(&state, agent, first[0].command_id, "succeeded").await, StatusCode::ACCEPTED);
+        assert!(pull(&state, agent).await.is_empty());
     }
 
     // Exercises only the stateless system routes — no DB/NATS required, so

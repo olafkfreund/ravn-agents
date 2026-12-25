@@ -7,12 +7,17 @@ use std::collections::BTreeMap;
 
 use anyhow::Context;
 use chrono::{DateTime, Duration, Utc};
-use ravn_core::{ActionResult, Decision, Heartbeat, Message, RemediationProposal, RemediationRecord};
-use serde::Serialize;
+use ravn_core::{
+    ActionResult, ApprovalRef, CommandEnvelope, Decision, Heartbeat, Message, RemediationProposal,
+    RemediationRecord,
+};
+use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{FromRow, PgExecutor, PgPool};
+use sqlx::{FromRow, PgConnection, PgExecutor, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
+
+use crate::policy::ControlSnapshot;
 
 /// A persisted event as returned by the read API.
 ///
@@ -622,53 +627,122 @@ fn decision_state_tag(d: &Decision) -> &'static str {
     }
 }
 
-/// Insert a new remediation proposal row (initial `pending` state). Idempotent:
-/// a duplicate `proposal_id` is silently ignored (ON CONFLICT DO NOTHING).
-pub async fn insert_remediation(
-    pool: &PgPool,
-    proposal: &RemediationProposal,
-    fault_signature: &str,
+/// Actor of the transitions the server writes on its own behalf for a match.
+const POLICY_ACTOR: &str = "policy:auto";
+
+/// Outcome of a human decision on a proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decided {
+    Done,
+    NotFound,
+    /// Already approved or rejected; nothing changed.
+    NotPending,
+    /// The fleet is frozen; nothing changed.
+    Frozen,
+}
+
+/// Outcome of an agent's report.
+pub enum ResultOutcome {
+    /// No command with that id was issued to this agent.
+    NotOwner,
+    /// A result was already recorded; it is kept and this one only logged.
+    Duplicate,
+    /// The closed record and its stored fault signature.
+    Recorded(Box<RemediationRecord>, String),
+}
+
+/// One row of the append-only history of a remediation (#169).
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct Transition {
+    pub id: i64,
+    pub at: DateTime<Utc>,
+    pub kind: String,
+    pub actor: String,
+    pub detail: Option<serde_json::Value>,
+}
+
+/// The actor string behind an approval (a human's `user` already is one).
+pub fn approver(by: &ApprovalRef) -> &str {
+    match by {
+        ApprovalRef::Human { user, .. } => user,
+        ApprovalRef::PolicyAuto => POLICY_ACTOR,
+    }
+}
+
+async fn append_transition(
+    conn: &mut PgConnection,
+    (proposal_id, proposal_created_at): (Uuid, DateTime<Utc>),
+    kind: &str,
+    actor: &str,
+    detail: Option<serde_json::Value>,
 ) -> anyhow::Result<()> {
     sqlx::query(
-        r#"
-        INSERT INTO remediation_records
-            (proposal_id, proposal_created_at, agent_id, host, template_id,
-             risk_tier, event_id, proposal, decision_state, decision_json, fault_signature)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $10)
-        ON CONFLICT (proposal_id, proposal_created_at) DO NOTHING
-        "#,
+        "INSERT INTO remediation_transitions
+             (proposal_id, proposal_created_at, kind, actor, detail)
+         VALUES ($1, $2, $3, $4, $5)",
     )
-    .bind(proposal.id)
-    .bind(proposal.created_at)
-    .bind(proposal.agent_id.0)
-    .bind(&proposal.host)
-    .bind(&proposal.template_id)
-    .bind(enum_str(&proposal.risk_tier))
-    .bind(proposal.event_id)
-    .bind(sqlx::types::Json(proposal))
-    // Serialize the real Decision so it round-trips on read. `Decision` is
-    // internally tagged, so Pending is `{"decision":"pending"}` — NOT the bare
-    // string `"pending"` a hardcoded literal would store (which failed to
-    // deserialize on read; caught by the remediation VM e2e).
-    .bind(sqlx::types::Json(Decision::Pending))
-    .bind(fault_signature)
-    .execute(pool)
+    .bind(proposal_id)
+    .bind(proposal_created_at)
+    .bind(kind)
+    .bind(actor)
+    .bind(detail)
+    .execute(conn)
     .await
-    .context("inserting remediation record")?;
+    .context("appending remediation transition")?;
     Ok(())
 }
 
-/// Insert a proposal that was auto-approved by policy — written already in the
-/// `approved` state with the command_id and signature. Idempotent.
-pub async fn insert_auto_approved_remediation(
-    pool: &PgPool,
+/// Claim the fault for one undecided proposal. `false` = already claimed.
+async fn claim_fault(
+    conn: &mut PgConnection,
+    dedup_key: &str,
+    proposal: &RemediationProposal,
+) -> anyhow::Result<bool> {
+    let n = sqlx::query(
+        "INSERT INTO pending_faults (dedup_key, proposal_id, proposal_created_at)
+         VALUES ($1, $2, $3) ON CONFLICT (dedup_key) DO NOTHING",
+    )
+    .bind(dedup_key)
+    .bind(proposal.id)
+    .bind(proposal.created_at)
+    .execute(&mut *conn)
+    .await
+    .context("claiming pending fault")?
+    .rows_affected();
+    if n == 0 {
+        return Ok(false);
+    }
+    // Every replica sees every event (no NATS queue group): one record per event.
+    // The claim serialises them, so this sees the winner's committed record.
+    let seen: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM remediation_records WHERE event_id = $1 AND template_id = $2)",
+    )
+    .bind(proposal.event_id)
+    .bind(&proposal.template_id)
+    .fetch_one(conn)
+    .await
+    .context("checking for a handled event")?;
+    Ok(!seen)
+}
+
+async fn release_fault(conn: &mut PgConnection, proposal_id: Uuid) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM pending_faults WHERE proposal_id = $1")
+        .bind(proposal_id)
+        .execute(conn)
+        .await
+        .context("releasing pending fault")?;
+    Ok(())
+}
+
+/// Insert the record row. `false` if this proposal already has one.
+async fn insert_record(
+    conn: &mut PgConnection,
     proposal: &RemediationProposal,
     decision: &Decision,
-    command_id: Uuid,
-    command_signature: Option<&str>,
+    command: Option<&CommandEnvelope>,
     fault_signature: &str,
-) -> anyhow::Result<()> {
-    sqlx::query(
+) -> anyhow::Result<bool> {
+    let n = sqlx::query(
         r#"
         INSERT INTO remediation_records
             (proposal_id, proposal_created_at, agent_id, host, template_id,
@@ -687,26 +761,134 @@ pub async fn insert_auto_approved_remediation(
     .bind(proposal.event_id)
     .bind(sqlx::types::Json(proposal))
     .bind(decision_state_tag(decision))
+    // Serialize the real Decision so it round-trips on read. `Decision` is
+    // internally tagged, so Pending is `{"decision":"pending"}` — NOT the bare
+    // string `"pending"` a hardcoded literal would store (which failed to
+    // deserialize on read; caught by the remediation VM e2e).
     .bind(sqlx::types::Json(decision))
-    .bind(command_id)
-    .bind(command_signature)
+    .bind(command.map(|c| c.command_id))
+    .bind(command.and_then(|c| c.sig.as_deref()))
     .bind(fault_signature)
-    .execute(pool)
+    .execute(conn)
     .await
-    .context("inserting auto-approved remediation record")?;
-    Ok(())
+    .context("inserting remediation record")?
+    .rows_affected();
+    Ok(n > 0)
 }
 
-/// Transition a record to `approved`: record the decision, command_id, and
-/// signature. Returns `false` if no `pending` record with that id exists.
+/// Queue a signed command and log its issue, inside the caller's transaction.
+async fn enqueue_command(
+    conn: &mut PgConnection,
+    proposal: (Uuid, DateTime<Utc>),
+    envelope: &CommandEnvelope,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO remediation_commands
+             (command_id, proposal_id, proposal_created_at, agent_id, envelope, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(envelope.command_id)
+    .bind(proposal.0)
+    .bind(proposal.1)
+    .bind(envelope.agent_id.0)
+    .bind(sqlx::types::Json(envelope))
+    .bind(envelope.expires_at)
+    .execute(&mut *conn)
+    .await
+    .context("queueing command")?;
+    append_transition(
+        conn,
+        proposal,
+        "command_issued",
+        approver(&envelope.approval_ref),
+        Some(serde_json::json!({
+            "command_id": envelope.command_id,
+            "expires_at": envelope.expires_at,
+        })),
+    )
+    .await
+}
+
+/// Record a new pending proposal. `false` if the same fault already awaits a
+/// decision (on this or any other replica).
+pub async fn insert_remediation(
+    pool: &PgPool,
+    proposal: &RemediationProposal,
+    dedup_key: &str,
+    fault_signature: &str,
+) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
+    if !claim_fault(&mut tx, dedup_key, proposal).await?
+        || !insert_record(&mut tx, proposal, &Decision::Pending, None, fault_signature).await?
+    {
+        return Ok(false);
+    }
+    let key = (proposal.id, proposal.created_at);
+    append_transition(&mut tx, key, "proposed", "system", None).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Record a policy-approved proposal and queue its command, atomically.
+/// `false` if nothing was auto-approved: the fault is already pending, this event
+/// or proposal was recorded before, or the database says frozen or auto off (then
+/// the proposal is left pending for a human; this replica's snapshot was stale).
+pub async fn insert_auto_approved_remediation(
+    pool: &PgPool,
+    proposal: &RemediationProposal,
+    dedup_key: &str,
+    envelope: &CommandEnvelope,
+    fault_signature: &str,
+) -> anyhow::Result<bool> {
+    let decision = Decision::Approved { by: envelope.approval_ref.clone() };
+    let mut tx = pool.begin().await?;
+    // `FOR SHARE` holds a concurrent control change back until this commits.
+    let allowed: Option<bool> = sqlx::query_scalar(
+        r#"SELECT auto_remediation AND NOT "freeze" FROM control_state WHERE id = 1 FOR SHARE"#,
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .context("reading control state")?;
+    if allowed == Some(false) {
+        drop(tx);
+        insert_remediation(pool, proposal, dedup_key, fault_signature).await?;
+        return Ok(false);
+    }
+    if !claim_fault(&mut tx, dedup_key, proposal).await?
+        || !insert_record(&mut tx, proposal, &decision, Some(envelope), fault_signature).await?
+    {
+        return Ok(false);
+    }
+    release_fault(&mut tx, proposal.id).await?;
+    let key = (proposal.id, proposal.created_at);
+    let actor = approver(&envelope.approval_ref);
+    append_transition(&mut tx, key, "proposed", actor, None).await?;
+    let detail = serde_json::to_value(&decision)?;
+    append_transition(&mut tx, key, "approved", actor, Some(detail)).await?;
+    enqueue_command(&mut tx, key, envelope).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Approve a pending proposal and queue its command, atomically: of any number
+/// of concurrent calls, one gets [`Decided::Done`].
 pub async fn approve_remediation(
     pool: &PgPool,
     proposal_id: Uuid,
-    decision: &Decision,
-    command_id: Uuid,
-    command_signature: Option<&str>,
-) -> anyhow::Result<bool> {
-    let n = sqlx::query(
+    envelope: &CommandEnvelope,
+) -> anyhow::Result<Decided> {
+    let decision = Decision::Approved { by: envelope.approval_ref.clone() };
+    let mut tx = pool.begin().await?;
+    // `FOR SHARE` holds a concurrent freeze back until this approval commits.
+    let frozen: Option<bool> =
+        sqlx::query_scalar(r#"SELECT "freeze" FROM control_state WHERE id = 1 FOR SHARE"#)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("reading control state")?;
+    if frozen == Some(true) {
+        return Ok(Decided::Frozen);
+    }
+    let created_at: Option<DateTime<Utc>> = sqlx::query_scalar(
         r#"
         UPDATE remediation_records
         SET    decision_state    = $2,
@@ -716,60 +898,95 @@ pub async fn approve_remediation(
                updated_at        = now()
         WHERE  proposal_id = $1
           AND  decision_state = 'pending'
+        RETURNING proposal_created_at
         "#,
     )
     .bind(proposal_id)
-    .bind(decision_state_tag(decision))
-    .bind(sqlx::types::Json(decision))
-    .bind(command_id)
-    .bind(command_signature)
-    .execute(pool)
+    .bind(decision_state_tag(&decision))
+    .bind(sqlx::types::Json(&decision))
+    .bind(envelope.command_id)
+    .bind(envelope.sig.as_deref())
+    .fetch_optional(&mut *tx)
     .await
-    .context("approving remediation")?
-    .rows_affected();
-    Ok(n > 0)
+    .context("approving remediation")?;
+    let Some(created_at) = created_at else {
+        return Ok(Decided::NotPending);
+    };
+    let key = (proposal_id, created_at);
+    release_fault(&mut tx, proposal_id).await?;
+    let detail = serde_json::to_value(&decision)?;
+    append_transition(&mut tx, key, "approved", approver(&envelope.approval_ref), Some(detail))
+        .await?;
+    enqueue_command(&mut tx, key, envelope).await?;
+    tx.commit().await?;
+    Ok(Decided::Done)
 }
 
-/// Transition a record to `rejected`. Returns `false` if no record matches.
+/// Reject a pending proposal. A decided one is left as it is.
 pub async fn reject_remediation(
     pool: &PgPool,
     proposal_id: Uuid,
-    decision: &Decision,
-) -> anyhow::Result<bool> {
-    let n = sqlx::query(
+    actor: &str,
+    reason: Option<String>,
+) -> anyhow::Result<Decided> {
+    let decision = Decision::Rejected { by: actor.to_string(), at: Utc::now(), reason };
+    let mut tx = pool.begin().await?;
+    let created_at: Option<DateTime<Utc>> = sqlx::query_scalar(
         r#"
         UPDATE remediation_records
         SET    decision_state = $2,
                decision_json  = $3,
                updated_at     = now()
         WHERE  proposal_id = $1
+          AND  decision_state = 'pending'
+        RETURNING proposal_created_at
         "#,
     )
     .bind(proposal_id)
-    .bind(decision_state_tag(decision))
-    .bind(sqlx::types::Json(decision))
-    .execute(pool)
+    .bind(decision_state_tag(&decision))
+    .bind(sqlx::types::Json(&decision))
+    .fetch_optional(&mut *tx)
     .await
-    .context("rejecting remediation")?
-    .rows_affected();
-    Ok(n > 0)
+    .context("rejecting remediation")?;
+    let Some(created_at) = created_at else {
+        // Give the connection back before taking another one.
+        tx.rollback().await?;
+        let exists = remediation_proposal(pool, proposal_id).await?.is_some();
+        return Ok(if exists { Decided::NotPending } else { Decided::NotFound });
+    };
+    release_fault(&mut tx, proposal_id).await?;
+    let detail = serde_json::to_value(&decision)?;
+    append_transition(&mut tx, (proposal_id, created_at), "rejected", actor, Some(detail)).await?;
+    tx.commit().await?;
+    Ok(Decided::Done)
 }
 
-/// Attach the agent-reported result to the record whose `command_id` matches.
-/// Returns the closed record and its stored fault signature so the caller can
-/// update the knowledge base. `None` if no matching record is found.
+/// Record the result of a command issued to `agent_id`. The first result wins.
 pub async fn record_remediation_result(
     pool: &PgPool,
     agent_id: Uuid,
+    actor: &str,
     result: &ActionResult,
-) -> anyhow::Result<Option<(RemediationRecord, String)>> {
-    // Single round-trip: UPDATE … RETURNING gives us the full row.
-    let maybe_row = sqlx::query_as::<_, RemediationRow>(
+) -> anyhow::Result<ResultOutcome> {
+    let mut tx = pool.begin().await?;
+    let owned: Option<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT proposal_id, proposal_created_at FROM remediation_commands
+         WHERE command_id = $1 AND agent_id = $2 FOR UPDATE",
+    )
+    .bind(result.command_id)
+    .bind(agent_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("looking up command owner")?;
+    let Some(key) = owned else {
+        return Ok(ResultOutcome::NotOwner);
+    };
+    let row = sqlx::query_as::<_, RemediationRow>(
         r#"
         UPDATE remediation_records
-        SET    result_json = $2,
+        SET    result_json = $3,
                updated_at  = now()
-        WHERE  command_id = $1 AND agent_id = $3
+        WHERE  proposal_id = $1 AND proposal_created_at = $2 AND result_json IS NULL
         RETURNING
             proposal_id, proposal_created_at, proposal,
             decision_state, decision_json,
@@ -777,21 +994,210 @@ pub async fn record_remediation_result(
             fault_signature, updated_at
         "#,
     )
-    .bind(result.command_id)
+    .bind(key.0)
+    .bind(key.1)
     .bind(sqlx::types::Json(result))
-    .bind(agent_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .context("recording remediation result")?;
-
-    match maybe_row {
-        None => Ok(None),
+    let detail = serde_json::to_value(result)?;
+    let outcome = match row {
         Some(row) => {
-            let sig = row.fault_signature.clone();
-            let record = row.into_record()?;
-            Ok(Some((record, sig)))
+            complete_command(&mut tx, result.command_id, &enum_str(&result.status)).await?;
+            append_transition(&mut tx, key, "result", actor, Some(detail)).await?;
+            let signature = row.fault_signature.clone();
+            ResultOutcome::Recorded(Box::new(row.into_record()?), signature)
+        }
+        None => {
+            // One is enough evidence, and the table cannot be pruned. The command
+            // row lock above serialises concurrent repeats.
+            let noted: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM remediation_transitions
+                 WHERE proposal_id = $1 AND kind = 'duplicate_result')",
+            )
+            .bind(key.0)
+            .fetch_one(&mut *tx)
+            .await
+            .context("looking up duplicate results")?;
+            if !noted {
+                append_transition(&mut tx, key, "duplicate_result", actor, Some(detail)).await?;
+            }
+            ResultOutcome::Duplicate
+        }
+    };
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+/// Close a command so it is no longer delivered.
+async fn complete_command(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+    outcome: &str,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE remediation_commands SET completed_at = now(), outcome = $2 WHERE command_id = $1",
+    )
+    .bind(command_id)
+    .bind(outcome)
+    .execute(conn)
+    .await
+    .context("completing command")?;
+    Ok(())
+}
+
+/// The runtime controls: the single `control_state` row (#169).
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct ControlState {
+    pub auto_remediation: bool,
+    pub freeze: bool,
+    pub version: i64,
+    pub updated_at: DateTime<Utc>,
+    pub updated_by: String,
+}
+
+impl ControlState {
+    pub fn snapshot(&self) -> ControlSnapshot {
+        ControlSnapshot {
+            auto_remediation: self.auto_remediation,
+            freeze: self.freeze,
+            version: self.version,
         }
     }
+}
+
+/// A change to the runtime controls; an absent field keeps its value.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlPatch {
+    pub auto_remediation: Option<bool>,
+    pub freeze: Option<bool>,
+}
+
+/// Create the control row on first start; afterwards the database wins.
+pub async fn seed_control_state(pool: &PgPool, auto_remediation: bool) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"INSERT INTO control_state (id, auto_remediation, "freeze", version, updated_by)
+           VALUES (1, $1, false, 1, 'system')
+           ON CONFLICT (id) DO NOTHING"#,
+    )
+    .bind(auto_remediation)
+    .execute(pool)
+    .await
+    .context("seeding control state")?;
+    Ok(())
+}
+
+pub async fn load_control_state(pool: &PgPool) -> anyhow::Result<ControlState> {
+    sqlx::query_as("SELECT * FROM control_state WHERE id = 1")
+        .fetch_one(pool)
+        .await
+        .context("reading control state")
+}
+
+/// Change the controls, bump the version and audit the change, atomically; a
+/// patch that changes nothing writes nothing. The
+/// row lock waits for approvals that hold it `FOR SHARE`.
+pub async fn update_control_state(
+    pool: &PgPool,
+    actor: &str,
+    patch: ControlPatch,
+) -> anyhow::Result<ControlState> {
+    let mut tx = pool.begin().await?;
+    let old: ControlState = sqlx::query_as("SELECT * FROM control_state WHERE id = 1 FOR UPDATE")
+        .fetch_one(&mut *tx)
+        .await
+        .context("reading control state")?;
+    let auto_remediation = patch.auto_remediation.unwrap_or(old.auto_remediation);
+    let freeze = patch.freeze.unwrap_or(old.freeze);
+    if (auto_remediation, freeze) == (old.auto_remediation, old.freeze) {
+        return Ok(old);
+    }
+    let new: ControlState = sqlx::query_as(
+        r#"UPDATE control_state
+           SET    auto_remediation = $1, "freeze" = $2, version = version + 1,
+                  updated_at = now(), updated_by = $3
+           WHERE  id = 1
+           RETURNING *"#,
+    )
+    .bind(auto_remediation)
+    .bind(freeze)
+    .bind(actor)
+    .fetch_one(&mut *tx)
+    .await
+    .context("updating control state")?;
+    sqlx::query("INSERT INTO control_state_audit (actor, old, new) VALUES ($1, $2, $3)")
+        .bind(actor)
+        .bind(sqlx::types::Json(&old))
+        .bind(sqlx::types::Json(&new))
+        .execute(&mut *tx)
+        .await
+        .context("auditing control state change")?;
+    tx.commit().await?;
+    Ok(new)
+}
+
+/// The agent's outstanding commands, oldest first; none while the fleet is
+/// frozen. They stay queued until a result arrives or they expire (the agent's
+/// ledger skips the ones it already ran).
+pub async fn pending_commands_for(
+    pool: &PgPool,
+    agent_id: Uuid,
+) -> anyhow::Result<Vec<CommandEnvelope>> {
+    let rows: Vec<sqlx::types::Json<CommandEnvelope>> = sqlx::query_scalar(
+        r#"
+        WITH delivered AS (
+            UPDATE remediation_commands
+            SET    last_delivered_at = now(), delivery_count = delivery_count + 1
+            WHERE  agent_id = $1 AND completed_at IS NULL AND expires_at > now()
+              AND  NOT EXISTS (SELECT 1 FROM control_state WHERE id = 1 AND "freeze")
+            RETURNING created_at, command_id, envelope
+        )
+        SELECT envelope FROM delivered ORDER BY created_at, command_id
+        "#,
+    )
+    .bind(agent_id)
+    .fetch_all(pool)
+    .await
+    .context("fetching pending commands")?;
+    Ok(rows.into_iter().map(|j| j.0).collect())
+}
+
+/// Close outstanding commands signed by a key no longer in the keyring: no agent
+/// could verify them. Returns how many.
+pub async fn expire_unverifiable(pool: &PgPool, keyring_kids: &[String]) -> anyhow::Result<u64> {
+    let n = sqlx::query(
+        "WITH dead AS (
+             UPDATE remediation_commands
+             SET    completed_at = now(), outcome = 'unverifiable'
+             WHERE  completed_at IS NULL AND expires_at > now()
+               AND  coalesce(envelope ->> 'kid', '') <> ALL($1)
+             RETURNING proposal_id, proposal_created_at, command_id, envelope ->> 'kid' AS kid
+         )
+         INSERT INTO remediation_transitions
+             (proposal_id, proposal_created_at, kind, actor, detail)
+         SELECT proposal_id, proposal_created_at, 'unverifiable', 'system',
+                jsonb_build_object('command_id', command_id, 'kid', kid)
+         FROM dead",
+    )
+    .bind(keyring_kids)
+    .execute(pool)
+    .await
+    .context("expiring unverifiable commands")?
+    .rows_affected();
+    Ok(n)
+}
+
+/// A remediation's history, oldest first.
+pub async fn list_transitions(pool: &PgPool, proposal_id: Uuid) -> anyhow::Result<Vec<Transition>> {
+    sqlx::query_as::<_, Transition>(
+        "SELECT id, at, kind, actor, detail FROM remediation_transitions
+         WHERE proposal_id = $1 ORDER BY id",
+    )
+    .bind(proposal_id)
+    .fetch_all(pool)
+    .await
+    .context("listing remediation transitions")
 }
 
 /// Fetch all remediation records, newest first (by proposal_created_at).
@@ -813,29 +1219,23 @@ pub async fn list_remediation_records(pool: &PgPool) -> anyhow::Result<Vec<Remed
     rows.into_iter().map(|r| r.into_record()).collect()
 }
 
-/// Return the proposal for a pending record by id, or `None`.
-pub async fn pending_remediation_proposal(
+/// Return the proposal of a record by id (decided or not), or `None`.
+pub async fn remediation_proposal(
     pool: &PgPool,
     proposal_id: Uuid,
 ) -> anyhow::Result<Option<RemediationProposal>> {
-    let maybe: Option<(serde_json::Value,)> = sqlx::query_as(
-        r#"
-        SELECT proposal
-        FROM   remediation_records
-        WHERE  proposal_id    = $1
-          AND  decision_state = 'pending'
-        "#,
-    )
-    .bind(proposal_id)
-    .fetch_optional(pool)
-    .await
-    .context("fetching pending remediation proposal")?;
+    let maybe: Option<(serde_json::Value,)> =
+        sqlx::query_as("SELECT proposal FROM remediation_records WHERE proposal_id = $1")
+            .bind(proposal_id)
+            .fetch_optional(pool)
+            .await
+            .context("fetching remediation proposal")?;
 
     match maybe {
         None => Ok(None),
         Some((json,)) => {
             let proposal: RemediationProposal =
-                serde_json::from_value(json).context("deserializing pending proposal")?;
+                serde_json::from_value(json).context("deserializing proposal")?;
             Ok(Some(proposal))
         }
     }
@@ -866,7 +1266,7 @@ mod agent_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ravn_core::{ApprovalRef, Severity, Source};
+    use ravn_core::{Severity, Source};
 
     #[test]
     fn enum_str_renders_wire_strings() {

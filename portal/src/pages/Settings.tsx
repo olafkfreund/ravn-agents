@@ -1,4 +1,15 @@
 import { useState, useEffect } from "react";
+import {
+  getControl,
+  getMe,
+  getSettings,
+  putControl,
+  putSettings,
+  type ControlState,
+  type Role,
+} from "../lib/api";
+
+const REDACTED = "__redacted__";
 
 interface McpServer {
   id: string;
@@ -9,9 +20,13 @@ interface McpServer {
 }
 
 export function Settings() {
-  // Remediation Settings
-  const [autoRemediation, setAutoRemediation] = useState(false);
-  const [riskTier, setRiskTier] = useState("safe");
+  // Control State (GET/PUT /api/control)
+  const [role, setRole] = useState<Role | null>(null);
+  const [control, setControl] = useState<ControlState | null>(null);
+  const [controlBusy, setControlBusy] = useState(false);
+  const [confirmFreeze, setConfirmFreeze] = useState(false);
+  const [controlError, setControlError] = useState("");
+  const isAdmin = role === "admin";
 
   // Inference Settings
   const [inferenceEnabled, setInferenceEnabled] = useState(true);
@@ -30,6 +45,11 @@ export function Settings() {
   const [confluenceToken, setConfluenceToken] = useState("");
   const [notionEnabled, setNotionEnabled] = useState(false);
   const [notionApiKey, setNotionApiKey] = useState("");
+  const [redactedSecrets, setRedactedSecrets] = useState({
+    backstage: false,
+    confluence: false,
+    notion: false,
+  });
 
   // Third-Party MCP Servers
   const [mcpServers, setMcpServers] = useState<McpServer[]>(() => {
@@ -55,33 +75,43 @@ export function Settings() {
     return JSON.parse(str) as McpServer[];
   }
 
-  // Fetch settings from API on mount
+  // Fetch role, control state, and settings from API on mount
   useEffect(() => {
-    fetch("/api/settings")
-      .then((res) => {
-        if (!res.ok) throw new Error("Backend settings not found");
-        return res.json();
-      })
-      .then((data) => {
-        setAutoRemediation(data.auto_remediation ?? false);
-        setRiskTier(data.risk_tier ?? "safe");
-        setInferenceEnabled(data.inference_enabled ?? true);
-        setInferenceEndpoint(data.inference_endpoint ?? "http://127.0.0.1:15000");
-        setInferenceModel(data.inference_model ?? "default");
+    getMe()
+      .then(setRole)
+      .catch((err) => console.error("Error fetching role:", err));
 
-        const k = data.knowledge;
+    getControl()
+      .then(setControl)
+      .catch((err) => console.error("Error fetching control state:", err));
+
+    getSettings()
+      .then((data: Record<string, unknown>) => {
+        setInferenceEnabled((data.inference_enabled as boolean | undefined) ?? true);
+        setInferenceEndpoint((data.inference_endpoint as string | undefined) ?? "http://127.0.0.1:15000");
+        setInferenceModel((data.inference_model as string | undefined) ?? "default");
+
+        const k = data.knowledge as Record<string, unknown> | undefined;
         if (k) {
-          setLocalRunbooksDir(k.local_runbooks_dir ?? "");
-          setGithubWikiDir(k.github_wiki_dir ?? "");
-          setBackstageEnabled(k.backstage_enabled ?? false);
-          setBackstageUrl(k.backstage_url ?? "");
-          setBackstageToken(k.backstage_token ?? "");
-          setConfluenceEnabled(k.confluence_enabled ?? false);
-          setConfluenceUrl(k.confluence_url ?? "");
-          setConfluenceUser(k.confluence_user ?? "");
-          setConfluenceToken(k.confluence_token ?? "");
-          setNotionEnabled(k.notion_enabled ?? false);
-          setNotionApiKey(k.notion_api_key ?? "");
+          setLocalRunbooksDir((k.local_runbooks_dir as string | undefined) ?? "");
+          setGithubWikiDir((k.github_wiki_dir as string | undefined) ?? "");
+          setBackstageEnabled((k.backstage_enabled as boolean | undefined) ?? false);
+          setBackstageUrl((k.backstage_url as string | undefined) ?? "");
+          const bsTok = (k.backstage_token as string | undefined) ?? "";
+          setBackstageToken(bsTok === REDACTED ? "" : bsTok);
+          setConfluenceEnabled((k.confluence_enabled as boolean | undefined) ?? false);
+          setConfluenceUrl((k.confluence_url as string | undefined) ?? "");
+          setConfluenceUser((k.confluence_user as string | undefined) ?? "");
+          const cfTok = (k.confluence_token as string | undefined) ?? "";
+          setConfluenceToken(cfTok === REDACTED ? "" : cfTok);
+          setNotionEnabled((k.notion_enabled as boolean | undefined) ?? false);
+          const nKey = (k.notion_api_key as string | undefined) ?? "";
+          setNotionApiKey(nKey === REDACTED ? "" : nKey);
+          setRedactedSecrets({
+            backstage: bsTok === REDACTED,
+            confluence: cfTok === REDACTED,
+            notion: nKey === REDACTED,
+          });
         }
       })
       .catch((err) => console.error("Error fetching settings:", err));
@@ -111,11 +141,38 @@ export function Settings() {
     ];
   }
 
+  const handleToggleAuto = async (next: boolean) => {
+    if (!isAdmin || controlBusy) return;
+    setControlBusy(true);
+    setControlError("");
+    try {
+      const updated = await putControl({ auto_remediation: next });
+      setControl(updated);
+    } catch (err) {
+      setControlError(err instanceof Error ? err.message : "Failed to update auto-remediation");
+    } finally {
+      setControlBusy(false);
+    }
+  };
+
+  const handleConfirmFreeze = async (next: boolean) => {
+    if (!isAdmin || controlBusy) return;
+    setControlBusy(true);
+    setControlError("");
+    try {
+      const updated = await putControl({ freeze: next });
+      setControl(updated);
+      setConfirmFreeze(false);
+    } catch (err) {
+      setControlError(err instanceof Error ? err.message : "Failed to update freeze state");
+    } finally {
+      setControlBusy(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     const payload = {
-      auto_remediation: autoRemediation,
-      risk_tier: riskTier,
       inference_enabled: inferenceEnabled,
       inference_endpoint: inferenceEndpoint,
       inference_model: inferenceModel,
@@ -124,28 +181,20 @@ export function Settings() {
         github_wiki_dir: githubWikiDir,
         backstage_enabled: backstageEnabled,
         backstage_url: backstageUrl,
-        backstage_token: backstageToken,
+        backstage_token: redactedSecrets.backstage && backstageToken === "" ? REDACTED : backstageToken,
         confluence_enabled: confluenceEnabled,
         confluence_url: confluenceUrl,
         confluence_user: confluenceUser,
-        confluence_token: confluenceToken,
+        confluence_token: redactedSecrets.confluence && confluenceToken === "" ? REDACTED : confluenceToken,
         notion_enabled: notionEnabled,
-        notion_api_key: notionApiKey,
-      }
+        notion_api_key: redactedSecrets.notion && notionApiKey === "" ? REDACTED : notionApiKey,
+      },
     };
 
     try {
-      const res = await fetch("/api/settings", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      if (res.ok) {
-        setSavedMessage("Configuration saved successfully ✓");
-      } else {
-        setSavedMessage("Failed to save configuration ✗");
-      }
-    } catch (err) {
+      await putSettings(payload);
+      setSavedMessage("Configuration saved successfully ✓");
+    } catch {
       setSavedMessage("Error saving configuration ✗");
     }
     setTimeout(() => setSavedMessage(""), 3000);
@@ -207,50 +256,90 @@ export function Settings() {
       </div>
 
       <form onSubmit={handleSave} className="space-y-6">
-        {/* Auto-Remediation Panel */}
+        {/* Auto-Remediation & Freeze Panel (GET/PUT /api/control) */}
         <div className="rounded-xl border border-line bg-surface p-5 shadow-card space-y-4">
           <div className="flex items-start justify-between">
             <div className="space-y-1">
-              <h3 className="font-display text-lg font-bold">Auto-Remediation & Self-Healing</h3>
-              <p className="text-xs text-fg-mute">Control if Ravn can automatically apply approved templates in response to failures.</p>
+              <h3 className="font-display text-lg font-bold">Auto-Remediation &amp; Freeze</h3>
+              <p className="text-xs text-fg-mute">
+                Runtime kill switch and emergency freeze. Changes apply immediately across all replicas.
+              </p>
             </div>
-            <label className="relative inline-flex items-center cursor-pointer select-none">
+            <label className={`relative inline-flex items-center select-none ${isAdmin && !controlBusy ? "cursor-pointer" : "cursor-not-allowed opacity-50"}`}>
               <input
                 type="checkbox"
-                checked={autoRemediation}
-                onChange={(e) => setAutoRemediation(e.target.checked)}
+                checked={control?.auto_remediation ?? false}
+                disabled={!isAdmin || controlBusy || !control}
+                onChange={(e) => handleToggleAuto(e.target.checked)}
                 className="sr-only peer"
               />
               <div className="w-11 h-6 bg-surface-2 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-fg-mute after:border-line after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-accent peer-checked:after:bg-surface"></div>
             </label>
           </div>
 
-          <div className={`space-y-3 transition-opacity duration-200 ${autoRemediation ? "opacity-100" : "opacity-50 pointer-events-none"}`}>
-            <label className="block text-xs font-mono uppercase tracking-[0.14em] text-fg-mute">
-              Maximum Risk Level for Automation
-            </label>
-            <div className="grid grid-cols-3 gap-3">
-              {(["safe", "guarded", "dangerous"] as const).map((tier) => (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-surface-2 p-3">
+            <div className="space-y-0.5">
+              <div className="text-sm font-semibold text-fg">
+                Emergency Freeze {control?.freeze ? "(Active)" : "(Inactive)"}
+              </div>
+              <p className="text-xs text-fg-mute">
+                Blocks all remediation approvals and command deliveries until thawed.
+              </p>
+            </div>
+            {!confirmFreeze ? (
+              <button
+                type="button"
+                disabled={!isAdmin || controlBusy || !control}
+                onClick={() => setConfirmFreeze(true)}
+                className={`rounded-lg border px-3 py-1.5 font-mono text-xs uppercase tracking-wider transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                  control?.freeze
+                    ? "border-accent/40 bg-accent/10 text-accent hover:bg-accent/20"
+                    : "border-sev-error/40 bg-sev-error/10 text-sev-error hover:bg-sev-error/20"
+                }`}
+              >
+                {control?.freeze ? "Thaw" : "Freeze"}
+              </button>
+            ) : (
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-fg-mute">
+                  {control?.freeze ? "Confirm thaw?" : "Confirm freeze?"}
+                </span>
                 <button
                   type="button"
-                  key={tier}
-                  onClick={() => setRiskTier(tier)}
-                  className={`flex flex-col rounded-lg border p-3 text-left transition-colors ${
-                    riskTier === tier
-                      ? "border-accent bg-accent/5"
-                      : "border-line bg-surface-2 hover:border-fg-mute"
-                  }`}
+                  disabled={controlBusy}
+                  onClick={() => handleConfirmFreeze(!(control?.freeze ?? false))}
+                  className="rounded-lg border border-sev-error/40 bg-sev-error/15 px-2.5 py-1 font-mono text-xs text-sev-error hover:bg-sev-error/25"
                 >
-                  <span className="font-mono text-xs uppercase font-bold text-fg">{tier}</span>
-                  <span className="mt-1 text-[10px] text-fg-mute leading-normal">
-                    {tier === "safe" && "Restart stalled units, safe read actions. No data loss risk."}
-                    {tier === "guarded" && "Reversible actions like NixOS rollbacks or service restarts."}
-                    {tier === "dangerous" && "Actions with potential data loss or high blast radius. Never auto-executes."}
-                  </span>
+                  Confirm
                 </button>
-              ))}
-            </div>
+                <button
+                  type="button"
+                  disabled={controlBusy}
+                  onClick={() => setConfirmFreeze(false)}
+                  className="rounded-lg border border-line bg-surface px-2.5 py-1 font-mono text-xs text-fg-mute hover:text-fg"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
           </div>
+
+          {!isAdmin && role && (
+            <p className="text-xs text-fg-mute">
+              Signed in as <span className="text-fg font-mono">{role}</span> — admin role required to change runtime controls.
+            </p>
+          )}
+
+          {controlError && (
+            <p className="text-xs text-sev-error font-mono">{controlError}</p>
+          )}
+
+          {control && (
+            <div className="text-[11px] font-mono text-fg-mute">
+              Last updated by <span className="text-fg">{control.updated_by}</span> at{" "}
+              <span className="text-fg">{new Date(control.updated_at).toLocaleString()}</span>
+            </div>
+          )}
         </div>
 
         {/* Inference Configuration */}
@@ -366,9 +455,12 @@ export function Settings() {
                   <input
                     type="password"
                     value={backstageToken}
-                    onChange={(e) => setBackstageToken(e.target.value)}
+                    onChange={(e) => {
+                      setBackstageToken(e.target.value);
+                      setRedactedSecrets((s) => ({ ...s, backstage: false }));
+                    }}
+                    placeholder={redactedSecrets.backstage ? "unchanged" : "Bearer token"}
                     className="w-full rounded-md border border-line bg-bg px-3 py-1.5 font-mono text-xs text-fg focus:border-accent focus-ring"
-                    placeholder="Bearer token"
                   />
                 </div>
               </div>
@@ -418,9 +510,12 @@ export function Settings() {
                   <input
                     type="password"
                     value={confluenceToken}
-                    onChange={(e) => setConfluenceToken(e.target.value)}
+                    onChange={(e) => {
+                      setConfluenceToken(e.target.value);
+                      setRedactedSecrets((s) => ({ ...s, confluence: false }));
+                    }}
+                    placeholder={redactedSecrets.confluence ? "unchanged" : "Atlassian API token"}
                     className="w-full rounded-md border border-line bg-bg px-3 py-1.5 font-mono text-xs text-fg focus:border-accent focus-ring"
-                    placeholder="Atlassian API token"
                   />
                 </div>
               </div>
@@ -450,9 +545,12 @@ export function Settings() {
                   <input
                     type="password"
                     value={notionApiKey}
-                    onChange={(e) => setNotionApiKey(e.target.value)}
+                    onChange={(e) => {
+                      setNotionApiKey(e.target.value);
+                      setRedactedSecrets((s) => ({ ...s, notion: false }));
+                    }}
+                    placeholder={redactedSecrets.notion ? "unchanged" : "secret_notion..."}
                     className="w-full rounded-md border border-line bg-bg px-3 py-1.5 font-mono text-xs text-fg focus:border-accent focus-ring"
-                    placeholder="secret_notion..."
                   />
                 </div>
               </div>

@@ -4,6 +4,7 @@ import {
   approveRemediation,
   getMe,
   listRemediations,
+  listTransitions,
   rejectRemediation,
   remediationErrorMessage,
   type RemediationRecord,
@@ -165,6 +166,7 @@ export function Remediations() {
   });
 
   const [historyFilter, setHistoryFilter] = useState<"all" | "auto" | "manual" | "rejected">("all");
+  const [selectedRecord, setSelectedRecord] = useState<RemediationRecord | null>(null);
 
   const isAdmin = roleQ.data === "admin";
   const records = remsQ.data ?? [];
@@ -196,6 +198,13 @@ export function Remediations() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["remediations"] }),
   });
   const busy = approve.isPending || reject.isPending;
+  const actionError = approve.error ?? reject.error;
+
+  const transitionsQ = useQuery({
+    queryKey: ["remediation-transitions", selectedRecord?.proposal.id],
+    queryFn: () => listTransitions(selectedRecord!.proposal.id),
+    enabled: Boolean(selectedRecord),
+  });
 
   return (
     <div className="space-y-5">
@@ -217,6 +226,12 @@ export function Remediations() {
         <div className="rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm text-fg-mute">
           You’re signed in as <span className="text-fg">viewer</span> — approving and rejecting
           requires the admin role.
+        </div>
+      )}
+
+      {actionError && (
+        <div className="rounded-lg border border-sev-error/40 bg-sev-error/10 px-3 py-2 text-sm text-sev-error">
+          {remediationErrorMessage(actionError)}
         </div>
       )}
 
@@ -265,7 +280,7 @@ export function Remediations() {
                   </div>
                 )}
 
-                <div className="mt-3 flex gap-2">
+                <div className="mt-3 flex flex-wrap items-center gap-2">
                   <button
                     onClick={() => approve.mutate(p.id)}
                     disabled={!isAdmin || busy}
@@ -279,6 +294,13 @@ export function Remediations() {
                     className="rounded-lg border border-line px-3 py-1.5 text-sm text-fg-dim transition-colors hover:border-fg-mute hover:text-fg focus-ring disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     Reject
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedRecord(r)}
+                    className="ml-auto rounded-lg border border-line bg-surface-2 px-3 py-1.5 font-mono text-xs text-fg-mute hover:text-fg transition-colors"
+                  >
+                    Details
                   </button>
                 </div>
               </div>
@@ -386,13 +408,84 @@ export function Remediations() {
                     </div>
                   )}
 
-                  <ExecutionStatus record={r} />
+                  <div className="mt-2 flex items-center justify-between gap-2">
+                    <div className="flex-1">
+                      <ExecutionStatus record={r} />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedRecord(r)}
+                      className="rounded-lg border border-line bg-surface-2 px-2.5 py-1 font-mono text-xs text-fg-mute hover:text-fg transition-colors"
+                    >
+                      Details
+                    </button>
+                  </div>
                 </div>
               );
             })}
           </div>
         )}
       </section>
+
+      {/* Detail drawer */}
+      {selectedRecord && (
+        <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={() => setSelectedRecord(null)}>
+          <div
+            className="h-full w-full max-w-md overflow-y-auto border-l border-line bg-surface p-5 shadow-xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="font-display text-lg font-bold">Remediation Details</h3>
+                <p className="font-mono text-xs text-fg-mute">{selectedRecord.proposal.id}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedRecord(null)}
+                className="rounded-lg border border-line bg-surface-2 px-2.5 py-1 font-mono text-xs text-fg-mute hover:text-fg"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="space-y-1 text-sm">
+              <div className="font-semibold">{selectedRecord.proposal.host}</div>
+              <div className="font-mono text-xs text-fg-mute">
+                {selectedRecord.proposal.template_id}@{selectedRecord.proposal.template_version}
+              </div>
+              <p className="text-fg-dim pt-1">{selectedRecord.proposal.rationale}</p>
+            </div>
+
+            <div className="space-y-2 border-t border-line pt-4">
+              <h4 className="font-mono text-[11px] uppercase tracking-[0.14em] text-fg-mute">
+                Transitions
+              </h4>
+              {transitionsQ.isLoading && <p className="text-xs text-fg-mute">Loading transitions…</p>}
+              {transitionsQ.isError && (
+                <p className="text-xs text-sev-error">{remediationErrorMessage(transitionsQ.error)}</p>
+              )}
+              {transitionsQ.data && transitionsQ.data.length === 0 && (
+                <p className="text-xs text-fg-mute">No transitions recorded.</p>
+              )}
+              {transitionsQ.data && transitionsQ.data.length > 0 && (
+                <ul className="space-y-2">
+                  {transitionsQ.data.map((t) => (
+                    <li key={t.id} className="rounded-lg border border-line bg-surface-2 p-2.5 text-xs space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-semibold text-fg">{t.kind}</span>
+                        <span className="font-mono text-[11px] text-fg-mute" title={absoluteTime(t.at)}>
+                          {relativeTime(t.at)}
+                        </span>
+                      </div>
+                      <div className="font-mono text-[11px] text-fg-mute">actor: {t.actor}</div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

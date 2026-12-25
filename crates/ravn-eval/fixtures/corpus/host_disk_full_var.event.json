@@ -1,0 +1,20 @@
+{
+  "id": "019ed100-1000-7000-8000-000000000007",
+  "occurred_at": "2026-06-12T01:22:40Z",
+  "observed_at": "2026-06-12T01:22:40Z",
+  "agent_id": "019ed100-0000-7000-8000-0000000000aa",
+  "host": "db-02",
+  "severity": "error",
+  "title": "postgresql.service: No space left on device",
+  "category_hints": [
+    "database",
+    "disk",
+    "journald"
+  ],
+  "payload": {
+    "kind": "journald",
+    "unit": "postgresql.service",
+    "priority": 3,
+    "message": "ERROR:  could not extend file \"base/16384/16397\" in /var/lib/postgresql/16/main: No space left on device"
+  }
+}

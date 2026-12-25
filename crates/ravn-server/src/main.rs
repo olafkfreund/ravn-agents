@@ -270,15 +270,17 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         auto_remediation = control.auto_remediation,
         freeze = control.freeze,
-        max = config.policy.auto_max,
-        window_secs = config.policy.auto_window_secs,
+        max = config.policy.limits.max_auto,
+        window_secs = config.policy.limits.window.as_secs(),
+        max_hosts = config.policy.limits.max_hosts,
+        max_percent = config.policy.limits.max_percent,
+        group_label = config.policy.limits.group_label.as_deref(),
         "remediation controls loaded"
     );
     let policy = std::sync::Arc::new(policy::PolicyEngine::new(
         policy_doc,
         config.policy.auto_enabled,
-        config.policy.auto_max,
-        std::time::Duration::from_secs(config.policy.auto_window_secs),
+        config.policy.limits.clone(),
     ));
 
     let metrics = std::sync::Arc::new(metrics::Metrics::new());

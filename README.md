@@ -4,7 +4,7 @@
 auditable remediation, and AI that explains but never decides.**
 
 Ravn watches your hosts and clusters — logs, failed services, SSH and sudo access,
-config drift, NixOS system updates, Kubernetes events and node conditions — with
+config drift, system updates (NixOS, apt, dnf), Kubernetes events and node conditions — with
 fast, deterministic detection: rules you can read, not a statistical model you have
 to trust. When something breaks, Ravn matches the fault against pre-authored,
 reviewed remediation templates; a human (or, for `safe` templates only, a policy

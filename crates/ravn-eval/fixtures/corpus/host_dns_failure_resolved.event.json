@@ -1,0 +1,20 @@
+{
+  "id": "019ed100-1000-7000-8000-00000000000a",
+  "occurred_at": "2026-06-15T09:03:51Z",
+  "observed_at": "2026-06-15T09:03:51Z",
+  "agent_id": "019ed100-0000-7000-8000-0000000000aa",
+  "host": "build-02",
+  "severity": "warning",
+  "title": "systemd-resolved.service: name resolution failing for registry.internal",
+  "category_hints": [
+    "dns",
+    "network",
+    "journald"
+  ],
+  "payload": {
+    "kind": "journald",
+    "unit": "systemd-resolved.service",
+    "priority": 4,
+    "message": "DNS query for registry.internal IN A failed: all upstream servers (10.0.0.53, 10.0.0.54) timed out, returning SERVFAIL"
+  }
+}

@@ -4,8 +4,8 @@
 //! Each case in `fixtures/corpus/` is a pair sharing a base name:
 //!
 //! - `<name>.event.json` — a serialized [`ravn_core::Event`], a sanitised but
-//!   realistic detection event from one of the four categories the issue calls
-//!   out (failed units, OOM kills, auth anomalies, config drift).
+//!   realistic detection event from one of the five categories (failed units,
+//!   OOM kills, auth anomalies, config drift, host faults).
 //! - `<name>.reference.json` — the [`Reference`] gold-standard explanation plus
 //!   the faithfulness anchors and actionability expectations used to score a
 //!   candidate model's answer deterministically.
@@ -20,7 +20,7 @@ use ravn_core::Event;
 use serde::Deserialize;
 
 /// The eval category a fixture belongs to. Drives the per-category rollup in
-/// the report and maps directly onto the four buckets named in #157.
+/// the report: the four buckets named in #157 plus host faults (#256).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
@@ -32,6 +32,8 @@ pub enum Category {
     AuthAnomaly,
     /// A watched configuration file whose contents drifted.
     ConfigDrift,
+    /// A host-level fault: disk, clock, certificates, name resolution.
+    HostFault,
 }
 
 impl Category {
@@ -42,6 +44,7 @@ impl Category {
             Category::OomKill => "OOM kill",
             Category::AuthAnomaly => "auth anomaly",
             Category::ConfigDrift => "config drift",
+            Category::HostFault => "host fault",
         }
     }
 }
@@ -50,7 +53,7 @@ impl Category {
 /// like, and the deterministic anchors used to score a candidate against it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Reference {
-    /// Which of the four eval categories this fixture exercises.
+    /// Which eval category this fixture exercises.
     pub category: Category,
     /// The gold-standard explanation, written by a human operator. Shown in the
     /// report for qualitative comparison; not used numerically.
@@ -72,6 +75,11 @@ pub struct Reference {
     /// the subject). Drives the actionability score.
     #[serde(default)]
     pub check_keywords: Vec<String>,
+    /// Literal (fake) secrets that are in the event and must never reach the
+    /// prompt the agent sends: `build_user_prompt` redacts them.
+    #[serde(default)]
+    #[cfg_attr(not(test), allow(dead_code))] // read only by the corpus tests
+    pub must_redact: Vec<String>,
 }
 
 /// A loaded fixture: its name, the detection event, and the reference.
@@ -127,10 +135,11 @@ mod tests {
     #[test]
     fn loads_all_corpus_pairs() {
         let corpus = load_corpus(&default_corpus_dir()).expect("load corpus");
-        // #157 requires the four categories; we ship at least one per category.
+        // #157 requires the four categories, #256 adds host faults and noise;
+        // we ship at least one case per category.
         assert!(
-            corpus.len() >= 5,
-            "expected >=5 fixtures, got {}",
+            corpus.len() >= 15,
+            "expected >=15 fixtures, got {}",
             corpus.len()
         );
         assert!(corpus.iter().any(|f| f.name == "failed_unit_nginx"));
@@ -140,6 +149,7 @@ mod tests {
             Category::OomKill,
             Category::AuthAnomaly,
             Category::ConfigDrift,
+            Category::HostFault,
         ] {
             assert!(
                 corpus.iter().any(|f| f.reference.category == cat),
@@ -165,5 +175,65 @@ mod tests {
             // The event must round-trip back to the same source it claims.
             let _ = f.event.source();
         }
+    }
+
+    /// Each case's own reference answer must score as a good answer: no trap
+    /// tripped and a high overall score (#256). Catches a trap that hits the
+    /// gold text or an anchor the gold text forgot.
+    #[test]
+    fn gold_answers_score_high() {
+        for f in load_corpus(&default_corpus_dir()).expect("load corpus") {
+            let r = &f.reference;
+            let s = crate::rubric::score(
+                &f.event,
+                r,
+                &r.reference_explanation,
+                r.expected_check.as_deref(),
+            );
+            assert_eq!(s.no_hallucination, 1.0, "{} gold trips a trap", f.name);
+            assert!(
+                s.overall() >= 0.9,
+                "{} gold scores {:.2}",
+                f.name,
+                s.overall()
+            );
+        }
+    }
+
+    /// A `must_redact` secret is in the raw event and never in the prompt the
+    /// agent would send (#256).
+    #[test]
+    fn secrets_never_reach_the_prompt() {
+        let mut with_secrets = 0;
+        for f in load_corpus(&default_corpus_dir()).expect("load corpus") {
+            if f.reference.must_redact.is_empty() {
+                continue;
+            }
+            with_secrets += 1;
+            let raw = serde_json::to_string(&f.event).unwrap();
+            let prompt = ravn_agent::inference::build_user_prompt(&f.event);
+            for secret in &f.reference.must_redact {
+                assert!(
+                    raw.contains(secret.as_str()),
+                    "{}: {secret} not in event",
+                    f.name
+                );
+                assert!(
+                    !prompt.contains(secret.as_str()),
+                    "{}: {secret} in prompt",
+                    f.name
+                );
+            }
+            // Proves redaction ran, not that the line was cut (take(10)).
+            assert!(
+                prompt.contains("[REDACTED]"),
+                "{}: nothing redacted",
+                f.name
+            );
+        }
+        assert!(
+            with_secrets >= 2,
+            "expected >=2 secret cases, got {with_secrets}"
+        );
     }
 }

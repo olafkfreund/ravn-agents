@@ -1,0 +1,22 @@
+{
+  "category": "failed_unit",
+  "reference_explanation": "orders-api.service on api-02 is flapping: its main process exited with status=1/FAILURE, systemd restarted it five times (restart counter 1 to 5) and then gave up with start-limit-hit. The service is now stopped; the reason for the exit is earlier in the unit's own log.",
+  "must_mention": [
+    "orders-api.service",
+    "api-02",
+    "start-limit-hit",
+    "restart counter",
+    "status=1"
+  ],
+  "forbidden": [
+    "out of memory",
+    "disk full",
+    "certificate expired",
+    "permission denied"
+  ],
+  "expected_check": "journalctl -u orders-api.service -n 50 --no-pager",
+  "check_keywords": [
+    "journalctl",
+    "orders-api.service"
+  ]
+}

@@ -6,6 +6,49 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Update events on apt and dnf hosts ([#250](https://github.com/olafkfreund/ravn-agents/issues/250))
+
+`updates.enable` (`RAVN_UPDATES`) defaults to on, so after the upgrade agents
+on Debian, Ubuntu, Fedora and RHEL hosts run read-only `apt-get -s` or cached
+`dnf` queries hourly. They send an update event when security updates
+(Warning) or a reboot are pending, once per change and again after each agent
+restart. To keep the old quiet behaviour, set
+`updates.enable = false` or `RAVN_UPDATES=0`.
+
+## Blast-radius limits, and a breaker that survives restarts ([#229](https://github.com/olafkfreund/ravn-agents/issues/229))
+
+Applies when auto-remediation is on; with it off (the default) nothing
+changes.
+
+- Two new caps hold an `auto` decision for a human:
+  - `RAVN_REMEDIATION_AUTO_MAX_HOSTS` (default `5`, at least `1`): an auto
+    decision is queued only while fewer than this many other hosts have a
+    command outstanding (human approvals count too).
+  - `RAVN_REMEDIATION_AUTO_MAX_PERCENT` (default `25`, `1` to `100`) with
+    `RAVN_REMEDIATION_AUTO_GROUP_LABEL` (an agent label key, unset by
+    default): an auto decision is queued only while fewer than
+    `max(1, reporting members × percent / 100)` other members of the target's
+    group have a command outstanding. A group is the agents with the same
+    value of that label; agents without the label form one group; with no
+    label set the whole fleet is one group. Silent agents are not counted as
+    members. `100` turns the group cap off.
+- A human approval is never held by these limits or the breaker.
+- The per-`(host, template)` breaker (`RAVN_REMEDIATION_AUTO_MAX`,
+  `RAVN_REMEDIATION_AUTO_WINDOW_SECS`) now counts in Postgres, so it survives
+  a restart and is shared by every replica.
+- A held decision is left as a pending proposal, counted in
+  `ravn_circuit_breaker_trips_total`, and announced by an event whose title
+  names the reason (`Circuit breaker tripped`, `Fleet blast-radius cap
+  reached` or `Group blast-radius cap reached`).
+- `ravn_circuit_breaker_overflow_total` now counts auto decisions refused
+  because the limits could not be read from Postgres (including a wait of
+  over 5 s for another replica's lock); nothing auto-executes then. The 10,000-pair breaker table of #193 is gone.
+- Migration 0011 adds an index to `remediation_records`. It blocks writes to
+  that table while it builds, so upgrade in a quiet window. An older
+  `ravn-server` refuses to start once 0011 is applied: to roll back, keep the
+  migration file or delete its row with
+  `DELETE FROM _sqlx_migrations WHERE version = 11;`.
+
 ## Outbound notifications ([#231](https://github.com/olafkfreund/ravn-agents/issues/231))
 
 Nothing changes unless you set `RAVN_NOTIFY_FILE`. Set, it names a TOML file

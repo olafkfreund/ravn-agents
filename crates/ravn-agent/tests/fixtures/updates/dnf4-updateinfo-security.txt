@@ -1,0 +1,5 @@
+RLSA-2026:100686 Important/Sec. curl-minimal-7.76.1-44.el9_9.1.x86_64
+RLSA-2026:115016 Important/Sec. expat-2.5.0-9.el9_9.11.x86_64
+RLSA-2026:100679 Important/Sec. expat-2.5.0-9.el9_9.8.x86_64
+RLSA-2026:109517 Moderate/Sec.  glib2-2.68.4-29.el9_9.2.x86_64
+RLSA-2026:110819 Important/Sec. glibc-2.34-290.el9_9.2.x86_64

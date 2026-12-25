@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 211
 author: olafkfreund
 spec: spec/2026-12-25-211-event-retention.md

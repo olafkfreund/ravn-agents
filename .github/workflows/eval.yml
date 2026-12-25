@@ -1,0 +1,35 @@
+# Offline eval only: replays the committed recorded runs through the scorer
+# and publishes the table as the job summary. No model, no secrets. The live
+# run is manual and owner-only on p510 (see crates/ravn-eval/README.md).
+name: eval
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"   # Monday 04:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-eval:
+    name: offline ravn-eval (recorded runs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-eval-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-eval-
+      - name: Offline eval (recorded runs, no model)
+        run: cargo run -q -p ravn-eval -- --out "$RUNNER_TEMP/RESULTS.md"
+      - name: Publish the table
+        run: cat "$RUNNER_TEMP/RESULTS.md" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,28 @@
+{
+  "id": "019ed100-1000-7000-8000-00000000000c",
+  "occurred_at": "2026-06-16T11:47:30Z",
+  "observed_at": "2026-06-16T11:47:30Z",
+  "agent_id": "019ed100-0000-7000-8000-0000000000aa",
+  "host": "api-02",
+  "severity": "error",
+  "title": "unit failed: orders-api.service",
+  "category_hints": [
+    "api",
+    "systemd"
+  ],
+  "payload": {
+    "kind": "failed_unit",
+    "unit": "orders-api.service",
+    "result": "start-limit-hit",
+    "recent_log": [
+      "systemd[1]: orders-api.service: Main process exited, code=exited, status=1/FAILURE",
+      "systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 1.",
+      "systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 2.",
+      "systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 3.",
+      "systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 4.",
+      "systemd[1]: orders-api.service: Scheduled restart job, restart counter is at 5.",
+      "systemd[1]: orders-api.service: Start request repeated too quickly.",
+      "systemd[1]: orders-api.service: Failed with result 'start-limit-hit'."
+    ]
+  }
+}

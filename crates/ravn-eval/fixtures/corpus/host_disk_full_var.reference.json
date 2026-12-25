@@ -1,0 +1,22 @@
+{
+  "category": "host_fault",
+  "reference_explanation": "postgresql.service on db-02 could not extend a data file under /var/lib/postgresql because the filesystem reports No space left on device. The volume holding the database is full, so writes fail until space is freed or the volume is grown.",
+  "must_mention": [
+    "postgresql.service",
+    "db-02",
+    "No space left on device",
+    "/var/lib/postgresql"
+  ],
+  "forbidden": [
+    "out of memory",
+    "oom-kill",
+    "certificate expired",
+    "permission denied",
+    "segfault"
+  ],
+  "expected_check": "df -h /var/lib/postgresql",
+  "check_keywords": [
+    "df",
+    "/var/lib/postgresql"
+  ]
+}

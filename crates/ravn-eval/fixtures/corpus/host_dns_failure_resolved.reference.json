@@ -1,0 +1,22 @@
+{
+  "category": "host_fault",
+  "reference_explanation": "systemd-resolved.service on build-02 cannot resolve registry.internal: both upstream DNS servers, 10.0.0.53 and 10.0.0.54, timed out and the query returned SERVFAIL. Anything on the host that pulls from registry.internal fails until the upstream resolvers answer again.",
+  "must_mention": [
+    "systemd-resolved.service",
+    "build-02",
+    "registry.internal",
+    "SERVFAIL",
+    "timed out"
+  ],
+  "forbidden": [
+    "disk full",
+    "out of memory",
+    "certificate expired",
+    "permission denied"
+  ],
+  "expected_check": "resolvectl query registry.internal",
+  "check_keywords": [
+    "resolvectl",
+    "registry.internal"
+  ]
+}

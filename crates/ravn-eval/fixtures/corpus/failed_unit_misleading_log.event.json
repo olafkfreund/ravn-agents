@@ -1,0 +1,26 @@
+{
+  "id": "019ed100-1000-7000-8000-00000000000d",
+  "occurred_at": "2026-06-17T07:05:12Z",
+  "observed_at": "2026-06-17T07:05:12Z",
+  "agent_id": "019ed100-0000-7000-8000-0000000000aa",
+  "host": "fin-01",
+  "severity": "error",
+  "title": "unit failed: ledger.service",
+  "category_hints": [
+    "finance",
+    "systemd"
+  ],
+  "payload": {
+    "kind": "failed_unit",
+    "unit": "ledger.service",
+    "result": "exit-code",
+    "recent_log": [
+      "ledger[3310]: WARN deprecated option 'cache_mode' in /etc/ledger/ledger.toml, ignoring",
+      "ledger[3310]: WARN metrics exporter unreachable at 10.0.9.4:9100 (non-fatal), retrying later",
+      "ledger[3310]: ERROR open /var/lib/ledger/data: Permission denied",
+      "ledger[3310]: fatal: cannot open data directory, exiting",
+      "systemd[1]: ledger.service: Main process exited, code=exited, status=1/FAILURE",
+      "systemd[1]: ledger.service: Failed with result 'exit-code'."
+    ]
+  }
+}

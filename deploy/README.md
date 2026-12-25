@@ -128,8 +128,11 @@ db-seed
 
 ## Security posture
 
-- **Read-only RBAC** — `get/list/watch` on `events`/`pods`/`namespaces`
-  (controller) and `nodes` (node-agent). No write verbs, no cluster-admin.
+- **Read-only RBAC** — `get/list/watch` on `events`/`pods`/`namespaces` and,
+  for the health checks (#248), `deployments`/`persistentvolumeclaims`/
+  `horizontalpodautoscalers` (controller), and `nodes` (node-agent). The opt-in
+  `controller.healthChecks.tlsSecrets` adds `list` on `secrets`. No write
+  verbs, no cluster-admin.
 - **Tight securityContext** — `runAsNonRoot`, `readOnlyRootFilesystem`,
   `allowPrivilegeEscalation: false`, all capabilities dropped, seccomp
   `RuntimeDefault`.

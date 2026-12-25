@@ -83,6 +83,34 @@ RAVN_K8S_NAMESPACE=ravn-test RAVN_CLUSTER=ravn-dev cargo run -p ravn-k8s
 | `RAVN_K8S_NAMESPACE` | Restrict the watch to one namespace | all namespaces |
 | `RAVN_BUFFER_PATH` | SQLite outbox path for queued events | `/var/lib/ravn/outbox.db` |
 | `RAVN_BUFFER_MAX` | Maximum queued entries before dropping the oldest; the queue must fit the `128Mi` `outbox` volume (10000 entries of 2 KB take about 42 MB) | `10000` |
+| `RAVN_HEALTH_PVC_PENDING_MINUTES` | Minutes a PVC may stay `Pending` after creation before `PVCPending` | `10` |
+| `RAVN_HEALTH_HPA_MAX_MINUTES` | Minutes an HPA may stay at `maxReplicas` before `HPAAtMaxReplicas` | `15` |
+| `RAVN_HEALTH_CERT_DAYS` | Days before a TLS certificate's expiry that raise `CertificateExpiring` | `14` |
+| `RAVN_HEALTH_TLS_SECRETS` | `1` or `true` (any case) enables the TLS expiry check; needs the opt-in Secrets RBAC; any value other than `0`, `false` or empty stops startup | off |
+
+### Health checks (#248)
+
+Some faults raise no Warning Event, so the controller also polls object status
+every 60 s and publishes `kube_workload` events for:
+
+- `ProgressDeadlineExceeded` (error): a Deployment past its
+  `progressDeadlineSeconds`;
+- `PVCPending`: a PVC still `Pending` `RAVN_HEALTH_PVC_PENDING_MINUTES` after
+  creation;
+- `HPAAtMaxReplicas`: an HPA at `maxReplicas` (with `minReplicas` below it) for
+  `RAVN_HEALTH_HPA_MAX_MINUTES`;
+- `CertificateExpiring` (opt-in, `RAVN_HEALTH_TLS_SECRETS`): the first
+  certificate in a `kubernetes.io/tls` Secret's `tls.crt` expires within
+  `RAVN_HEALTH_CERT_DAYS`. The event carries the expiry time only, never Secret
+  data. It needs `list` on Secrets: `controller.healthChecks.tlsSecrets=true`
+  in Helm, or `k8s/rbac/controller-tls-secrets-rbac.yaml` with the raw
+  manifests (see `SECURITY.md`).
+
+Each fault raises once and, when it goes, sends one `<reason>Cleared` event
+with severity `notice`. Faults present at startup raise too, so a restart
+re-raises active faults once and restarts the HPA timer. A check the RBAC does
+not allow logs one warning and is skipped; the Event watch and the other
+checks keep running.
 
 ## ravn-node-agent (#56)
 

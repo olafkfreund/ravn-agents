@@ -2568,19 +2568,23 @@ dependencies = [
  "async-nats",
  "chrono",
  "futures-util",
+ "http",
  "k8s-openapi",
  "kube",
  "lru",
  "ravn-actuator",
  "ravn-agent",
  "ravn-core",
+ "rcgen",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]

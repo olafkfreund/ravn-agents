@@ -205,7 +205,11 @@ pub fn kube_severity_for_reason(reason: &str) -> crate::event::Severity {
     use crate::event::Severity::*;
     match reason {
         "OOMKilled" | "Evicted" | "NodeNotReady" | "SystemOOM" => Critical,
-        "CrashLoopBackOff" | "BackOff" | "FailedMount" | "FailedCreatePodSandBox" => Error,
+        "CrashLoopBackOff"
+        | "BackOff"
+        | "FailedMount"
+        | "FailedCreatePodSandBox"
+        | "ProgressDeadlineExceeded" => Error,
         "Unhealthy" | "MemoryPressure" | "DiskPressure" | "PIDPressure" => Error,
         "FailedScheduling" | "ImagePullBackOff" | "ErrImagePull" | "ProbeWarning" => Warning,
         "Created" | "Started" | "Pulled" | "Scheduled" | "SuccessfulCreate" => Info,

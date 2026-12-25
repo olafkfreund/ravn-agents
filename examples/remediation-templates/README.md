@@ -98,7 +98,7 @@ It exits 1 when the server would make no proposal: no template matches
 (`{"template": null}`), a parameter does not resolve, or the policy says
 `forbid`. A missing directory or policy file is an error. Freeze, the stored
 kill switch and the blast-radius limits (#229: breaker, fleet and group caps)
-are not simulated. Sample events for
+are not simulated, and rules scoped by host labels (#230) see no labels. Sample events for
 the shipped templates are in `templates/fixtures/`.
 
 ## Files here

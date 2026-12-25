@@ -7,8 +7,8 @@ use std::path::Path;
 use anyhow::Context;
 use serde_json::{json, Value};
 
-use crate::policy::{BlastLimits, Policy, PolicyDecision, PolicyEngine};
-use crate::remediation::{preview_steps, resolve_params, TemplateRegistry};
+use crate::policy::{BlastLimits, Policy, PolicyDecision, PolicyEngine, Target};
+use crate::remediation::{event_field, preview_steps, resolve_params, TemplateRegistry};
 
 const USAGE: &str =
     "usage: ravn-server templates test <dir> <event.json> [--policy <file>] [--auto]";
@@ -72,7 +72,15 @@ fn run(dir: &Path, event: &Path, policy: Option<&Path>, auto: bool) -> anyhow::R
     let params = resolve_params(template, &event)?;
     // Blast-radius limits (#229) live in Postgres and are not simulated here.
     let engine = PolicyEngine::new(policy, auto, BlastLimits::default());
-    let decision = engine.evaluate(&event.host, template.risk_tier, &template.id);
+    // Host labels live in the control plane's database; the dry-run has none (#230).
+    let labels = std::collections::BTreeMap::new();
+    let target = Target {
+        host: &event.host,
+        template_id: &template.id,
+        namespace: event_field(&event, "payload.namespace"),
+        labels: &labels,
+    };
+    let decision = engine.evaluate(&target, template.risk_tier);
     let preview = preview_steps(template, &params)?;
     Ok(json!({
         "template": {
@@ -87,7 +95,7 @@ fn run(dir: &Path, event: &Path, policy: Option<&Path>, auto: bool) -> anyhow::R
             PolicyDecision::Approve => "approve",
             PolicyDecision::Forbid => "forbid",
         },
-        "note": "freeze, the stored kill switch and the blast-radius limits (breaker, fleet and group caps) are not simulated",
+        "note": "freeze, the stored kill switch and the blast-radius limits (breaker, fleet and group caps) are not simulated; rules scoped by host labels see no labels",
         "preconditions": preview.preconditions,
         "steps": preview.steps,
         "verify": preview.verify,

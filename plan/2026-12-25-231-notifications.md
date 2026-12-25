@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 231
 author: olafkfreund
 spec: spec/2026-12-25-231-notifications.md

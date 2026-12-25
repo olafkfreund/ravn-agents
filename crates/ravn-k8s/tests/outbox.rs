@@ -2,7 +2,7 @@
 //! stub control plane that can be down, refuse one event, or store.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,11 +15,14 @@ use uuid::Uuid;
 
 /// The stub control plane. While `up` is false it closes every connection
 /// unanswered; otherwise it gives the event `refuse` names that answer and any
-/// other request 202, recording an event's id.
+/// other request 202, recording an event's id. While `overloaded` is true it
+/// answers every request 503 and counts it in `turned_away`.
 struct Stub {
     url: String,
     up: Arc<AtomicBool>,
     stored: Arc<Mutex<Vec<String>>>,
+    overloaded: Arc<AtomicBool>,
+    turned_away: Arc<AtomicUsize>,
 }
 
 impl Stub {
@@ -30,6 +33,9 @@ impl Stub {
         let stored = Arc::new(Mutex::new(Vec::new()));
         let refuse = refuse.map(|(id, answer)| (id.to_string(), answer));
         let (is_up, store) = (up.clone(), stored.clone());
+        let overloaded = Arc::new(AtomicBool::new(false));
+        let turned_away = Arc::new(AtomicUsize::new(0));
+        let (is_overloaded, count) = (overloaded.clone(), turned_away.clone());
         tokio::spawn(async move {
             loop {
                 let (mut sock, _) = listener.accept().await.unwrap();
@@ -37,6 +43,13 @@ impl Stub {
                     continue;
                 }
                 let Some(body) = read_body(&mut sock).await else { continue };
+                if is_overloaded.load(Ordering::SeqCst) {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                        .await;
+                    continue;
+                }
                 // A followed redirect arrives as a GET without a body.
                 let id = serde_json::from_slice::<serde_json::Value>(&body)
                     .ok()
@@ -52,7 +65,7 @@ impl Stub {
                 let _ = sock.write_all(answer.as_bytes()).await;
             }
         });
-        Self { url, up, stored }
+        Self { url, up, stored, overloaded, turned_away }
     }
 
     fn stored(&self) -> Vec<String> {
@@ -218,6 +231,30 @@ async fn refused_entry_does_not_block_the_next() {
         })
         .await;
     }
+}
+
+/// A 503 (or 429) ends the pass and the drain backs off (#206): the outbox is
+/// not sent again in full while the control plane says it is overloaded.
+#[tokio::test]
+async fn overloaded_control_plane_is_not_hammered() {
+    let files = Files::new();
+    let stub = Stub::start(true, None).await;
+    stub.overloaded.store(true, Ordering::SeqCst);
+    // In memory: on a busy disk the file's fsyncs would time the recovery below.
+    let config = config(&stub, &files, ":memory:".into(), 100);
+    let publisher = Publisher::connect(&config).await.unwrap();
+
+    let messages: Vec<_> = (0..5).map(|_| message(config.agent_id)).collect();
+    for m in &messages {
+        publisher.publish(m).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let sent = stub.turned_away.load(Ordering::SeqCst);
+    assert!((1..=2).contains(&sent), "{sent} requests in 2 s of 503 answers");
+
+    stub.overloaded.store(false, Ordering::SeqCst);
+    // Entries tried during the overload wait for the retry tick.
+    eventually("the five events stored", || sorted(stub.stored()) == sorted(ids(&messages))).await;
 }
 
 #[tokio::test]

@@ -763,6 +763,16 @@ Vt9vQvX6zgYn5uuF1opRQi0=
         let auth = ingest_auth(&Jwks::load(JwksSource::Url(url.clone()), HOUR, HOUR).await.unwrap());
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
+        // Before any reload has used up the limit: not a JWT, no `kid`, a known
+        // `kid` (good or forged signature): none of them asks for a read.
+        assert!(auth.validate("not.a.jwt").await.is_err());
+        let key = EncodingKey::from_rsa_pem(TEST_RSA_PEM.as_bytes()).unwrap();
+        let no_kid = encode(&Header::new(Algorithm::RS256), &claims("https://kube.test", "ravn", 600), &key).unwrap();
+        assert!(auth.validate(&no_kid).await.is_err());
+        assert!(auth.validate(&token(TEST_RSA_PEM, KID)).await.is_ok());
+        assert!(auth.validate(&token(TEST_RSA_PEM_2, KID)).await.is_err(), "known kid, wrong key");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "no read for a token whose kid is known or missing");
+
         let new = token(TEST_RSA_PEM_2, "key-2");
         let results = futures_util::future::join_all((0..20).map(|_| auth.validate(&new))).await;
         assert!(results.iter().all(Result::is_err));
@@ -770,12 +780,6 @@ Vt9vQvX6zgYn5uuF1opRQi0=
 
         *doc.lock().unwrap() = Some(jwks_json("key-2", TEST_JWK_N_2));
         assert!(auth.validate(&new).await.is_err(), "no second read within the limit");
-        // Not a JWT, no `kid`, a known `kid`: none of them asks for a read.
-        assert!(auth.validate("not.a.jwt").await.is_err());
-        let key = EncodingKey::from_rsa_pem(TEST_RSA_PEM.as_bytes()).unwrap();
-        let no_kid = encode(&Header::new(Algorithm::RS256), &claims("https://kube.test", "ravn", 600), &key).unwrap();
-        assert!(auth.validate(&no_kid).await.is_err());
-        assert!(auth.validate(&token(TEST_RSA_PEM, KID)).await.is_ok());
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         // A request that its client drops during the read uses up the limit too.

@@ -68,16 +68,19 @@ impl FailedUnitTap {
         let mut tracker = GraceTracker::new();
         let mut retry = Retry::default();
         loop {
-            let started = Instant::now();
-            let Err(error) = self.poll(&tx, &mut tracker).await else {
+            let Err(error) = self.poll(&tx, &mut tracker, &mut retry).await else {
                 return; // receiver gone: shutting down
             };
-            let (delay, report) = retry.failed(started.elapsed(), self.poll_interval);
+            let (delay, report) = retry.failed(self.poll_interval);
             let error = format!("{error:#}");
             tracing::error!(%error, retry_in_secs = delay.as_secs(), "failed-unit tap stopped; retrying");
-            // One event per outage, so the control plane shows detection is down.
-            if report && tx.send(Message::new(self.down_event(&error))).await.is_err() {
-                return;
+            // So the control plane shows detection is down; `poll` reports the recovery.
+            if report {
+                let message = format!("failed-unit tap stopped, retrying: {error}");
+                let event = self.tap_event(Severity::Error, 3, "failed-unit detection is down", message);
+                if tx.send(Message::new(event)).await.is_err() {
+                    return;
+                }
             }
             // `poll` cannot see a closed receiver while the bus is unreachable.
             if tx.is_closed() {
@@ -88,7 +91,7 @@ impl FailedUnitTap {
     }
 
     /// One bus connection: connect, then poll until it fails or the receiver is gone.
-    async fn poll(&self, tx: &Sender<Message>, tracker: &mut GraceTracker) -> anyhow::Result<()> {
+    async fn poll(&self, tx: &Sender<Message>, tracker: &mut GraceTracker, retry: &mut Retry) -> anyhow::Result<()> {
         let conn = if self.user_bus {
             Connection::session().await
         } else {
@@ -104,6 +107,8 @@ impl FailedUnitTap {
             "failed-unit tap polling"
         );
 
+        // Set by the first successful poll: connecting is not healthy time (#205).
+        let mut healthy_since = None;
         loop {
             ticker.tick().await;
             if tx.is_closed() {
@@ -112,6 +117,14 @@ impl FailedUnitTap {
 
             // A lost bus never comes back on this connection: reconnect.
             let units = manager.list_units().await.context("ListUnits")?;
+            if retry.polled(healthy_since.get_or_insert_with(Instant::now).elapsed()) {
+                tracing::info!("failed-unit tap recovered");
+                let message = "failed-unit tap polling again".to_string();
+                let event = self.tap_event(Severity::Info, 6, "failed-unit detection recovered", message);
+                if tx.send(Message::new(event)).await.is_err() {
+                    return Ok(());
+                }
+            }
 
             let current_failed: HashSet<String> = units
                 .iter()
@@ -143,7 +156,8 @@ impl FailedUnitTap {
         }
     }
 
-    fn down_event(&self, error: &str) -> Event {
+    /// An event about the tap itself, shaped like a journal line of ravnd.service.
+    fn tap_event(&self, severity: Severity, priority: u8, title: &str, message: String) -> Event {
         let now = Utc::now();
         Event {
             id: Uuid::now_v7(),
@@ -151,13 +165,13 @@ impl FailedUnitTap {
             observed_at: now,
             agent_id: AgentId(self.agent_id),
             host: self.host.clone(),
-            severity: Severity::Error,
-            title: "failed-unit detection is down".to_string(),
+            severity,
+            title: title.to_string(),
             category_hints: Vec::new(),
             payload: Payload::Journald(JournaldPayload {
                 unit: Some("ravnd.service".to_string()),
-                priority: Some(3),
-                message: format!("failed-unit tap stopped, retrying: {error}"),
+                priority: Some(priority),
+                message,
                 ..Default::default()
             }),
         }
@@ -191,27 +205,40 @@ impl FailedUnitTap {
 
 /// Longest wait between reconnects.
 const RETRY_MAX: Duration = Duration::from_secs(60);
-/// A connection that lasted this long ends the outage: the next failure starts over.
+/// A connection that polled this long ends the outage: the next failure starts over.
 const HEALTHY_RUN: Duration = Duration::from_secs(60);
 
-/// Reconnect backoff. Pure, like [`GraceTracker`]: the caller passes how long
-/// the failed attempt ran.
+/// Reconnect backoff and the down and recovery reports. Pure, like
+/// [`GraceTracker`]: the caller passes how long the connection has polled.
 #[derive(Default)]
 struct Retry {
     failures: u32,
+    /// A down report is out and no recovery has followed it.
+    down: bool,
 }
 
 impl Retry {
     /// Returns the wait before the next attempt (`base` doubling to
-    /// [`RETRY_MAX`]) and whether to report the outage: once, on its second
-    /// failure, so a single lost connection that reconnects raises no event.
-    fn failed(&mut self, ran_for: Duration, base: Duration) -> (Duration, bool) {
-        if ran_for >= HEALTHY_RUN {
-            self.failures = 0;
-        }
+    /// [`RETRY_MAX`]) and whether to report detection down: from the second
+    /// failure since the last healthy run, once until a recovery. So after a
+    /// healthy run a single lost connection that reconnects raises no event.
+    fn failed(&mut self, base: Duration) -> (Duration, bool) {
         self.failures += 1;
         let delay = base.saturating_mul(1 << (self.failures - 1).min(16)).min(RETRY_MAX);
-        (delay, self.failures == 2)
+        let report = self.failures >= 2 && !self.down;
+        self.down |= report;
+        (delay, report)
+    }
+
+    /// Call after each successful poll, with the time since the connection's
+    /// first one. Returns whether to report recovery: once per down report.
+    /// The failure count, and with it the backoff, starts over only after
+    /// [`HEALTHY_RUN`], so a flapping bus cannot flood down and recovery events.
+    fn polled(&mut self, healthy_for: Duration) -> bool {
+        if healthy_for >= HEALTHY_RUN {
+            self.failures = 0;
+        }
+        std::mem::take(&mut self.down)
     }
 }
 
@@ -295,6 +322,8 @@ async fn recent_log(unit: &str, user: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
 
     fn set(names: &[&str]) -> HashSet<String> {
         names.iter().map(|s| s.to_string()).collect()
@@ -305,22 +334,73 @@ mod tests {
         let base = Duration::from_secs(5);
         let mut r = Retry::default();
         let got: Vec<(u64, bool)> = (0..6)
-            .map(|_| r.failed(Duration::ZERO, base))
+            .map(|_| r.failed(base))
             .map(|(d, report)| (d.as_secs(), report))
             .collect();
         assert_eq!(
             got,
             vec![(5, false), (10, true), (20, false), (40, false), (60, false), (60, false)]
         );
-        // A connection that held ends the outage: start over, report again.
-        assert_eq!(r.failed(HEALTHY_RUN, base), (base, false));
-        assert_eq!(r.failed(Duration::ZERO, base), (Duration::from_secs(10), true));
+        // A connection that polled long enough ends the outage: start over, report again.
+        assert!(r.polled(HEALTHY_RUN));
+        assert_eq!(r.failed(base), (base, false));
+        assert_eq!(r.failed(base), (Duration::from_secs(10), true));
+    }
+
+    #[test]
+    fn recovery_is_reported_once_per_down_report() {
+        let base = Duration::from_secs(5);
+        let short = HEALTHY_RUN - Duration::from_secs(1);
+        let secs = Duration::from_secs;
+        let mut r = Retry::default();
+        // Nothing to recover from; one lost connection raises nothing.
+        assert!(!r.polled(Duration::ZERO));
+        assert_eq!(r.failed(base), (secs(5), false));
+        assert!(!r.polled(short));
+        assert_eq!(r.failed(base), (secs(10), true));
+        // One recovery per down report.
+        assert!(r.polled(Duration::ZERO));
+        assert!(!r.polled(short));
+        // A bus that fails again is reported again, with a growing wait.
+        assert_eq!(r.failed(base), (secs(20), true));
+        assert_eq!(r.failed(base), (secs(40), false));
+        assert!(r.polled(short));
+        assert_eq!(r.failed(base), (secs(60), true));
+        // Only a healthy run starts over.
+        assert!(r.polled(HEALTHY_RUN));
+        assert_eq!(r.failed(base), (secs(5), false));
+    }
+
+    type UnitRow = (String, String, String, String, String, String, OwnedObjectPath, u32, String, OwnedObjectPath);
+
+    /// The two calls the tap makes, served on one connection without a bus daemon.
+    struct FakeBus;
+
+    #[zbus::interface(name = "org.freedesktop.DBus")]
+    impl FakeBus {
+        fn hello(&self) -> String {
+            ":1.1".to_string()
+        }
+    }
+
+    struct FakeSystemd(Arc<AtomicU32>);
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
+    impl FakeSystemd {
+        fn list_units(&self) -> Vec<UnitRow> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Vec::new()
+        }
     }
 
     #[tokio::test]
-    async fn unreachable_bus_is_retried_and_reported_once() {
-        // No bus here; this is the only test that touches this variable.
-        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/ravn-test-bus");
+    async fn outage_and_recovery_are_each_reported_once() {
+        // No bus here yet; this is the only test that touches this variable.
+        let dir = std::env::temp_dir().join(format!("ravn-test-bus-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); // left by a failed run of a process with this pid
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("bus");
+        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", socket.display()));
         let tap = FailedUnitTap {
             agent_id: Uuid::now_v7(),
             host: "host-1".into(),
@@ -344,12 +424,64 @@ mod tests {
         // Later failures of the same outage are retried but not reported again.
         assert!(tokio::time::timeout(Duration::from_millis(300), rx.recv()).await.is_err());
         assert!(!task.is_finished(), "the tap must keep retrying");
+
+        // The bus comes back: one recovery event.
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let polls = Arc::new(AtomicU32::new(0));
+        let served = polls.clone();
+        let bus = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _connection = zbus::connection::Builder::unix_stream(stream)
+                .server(zbus::Guid::generate())
+                .unwrap()
+                .p2p()
+                .serve_at("/org/freedesktop/DBus", FakeBus)
+                .unwrap()
+                .serve_at("/org/freedesktop/systemd1", FakeSystemd(served))
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            std::future::pending::<()>().await
+        });
+        let message = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("no recovery event after the bus came back")
+            .expect("tap ended");
+        assert_eq!(message.event.title, "failed-unit detection recovered");
+        assert_eq!(message.event.severity, Severity::Info);
+        assert!(matches!(message.event.payload, Payload::Journald(_)));
+        // Later polls succeed and report nothing more.
+        let seen = polls.load(Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while polls.load(Ordering::Relaxed) < seen + 5 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the tap stopped polling after the recovery event");
+        assert!(rx.try_recv().is_err());
+
+        // The bus goes away again: a new down report, and the tap keeps retrying.
+        bus.abort();
+        let message = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("no event after the bus went away again")
+            .expect("tap ended");
+        assert_eq!(message.event.title, "failed-unit detection is down");
+        // On the first failure: polling for less than HEALTHY_RUN did not start the count over.
+        let Payload::Journald(p) = &message.event.payload else {
+            panic!("unexpected payload")
+        };
+        assert!(p.message.contains("ListUnits: "), "{}", p.message);
+
         // With the receiver gone it stops, even though the bus never came back.
         drop(rx);
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .expect("the tap must stop once the receiver is gone")
             .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

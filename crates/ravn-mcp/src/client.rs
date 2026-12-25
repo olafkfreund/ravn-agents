@@ -116,9 +116,13 @@ impl ControlPlaneClient {
         self.get("/api/agents").await
     }
 
-    /// `GET /api/events?limit=N` — recent events, newest first.
-    pub async fn list_events(&self, limit: u32) -> Result<Value> {
-        self.get(&format!("/api/events?limit={limit}")).await
+    /// `GET /api/events?limit=N[&name=value…]` — events matching the filters, newest first.
+    pub async fn list_events(&self, limit: u32, filters: &[(&str, &str)]) -> Result<Value> {
+        let mut path = format!("/api/events?limit={limit}");
+        for (name, value) in filters {
+            path.push_str(&format!("&{name}={}", urlencode(value)));
+        }
+        self.get(&path).await
     }
 
     /// `GET /api/events/{id}` — one stored event.

@@ -32,6 +32,26 @@ ntfy sinks; see [`examples/notify.toml`](https://github.com/olafkfreund/ravn-age
 - A set but missing, unreadable or invalid file stops the start with a reason
   that names the sink or route. Email (#239) and Slack (#240) are follow-ups.
 
+## Event search and paging ([#236](https://github.com/olafkfreund/ravn-agents/issues/236))
+
+- `GET /api/events` takes optional filters: `host`, `severity` (one name or a
+  comma list such as `error,critical`), `source`, `since` (inclusive) and
+  `until` (exclusive) as RFC 3339 times, and `q` (case-insensitive text in the
+  title or host, at most 200 characters). For older events pass `before_at`
+  and `before_id`, the `occurred_at` and `id` of the last event of the
+  previous page. Pages follow the agent's `occurred_at`, so an event that
+  arrives late with an older time lands in a page already read; read that
+  time range again to see it. The MCP tool `list_recent_events` takes the
+  same arguments, and the portal Events page searches on the server and
+  loads older pages.
+- The response is unchanged, a JSON array of events, newest first; events with
+  the same `occurred_at` are now ordered by `id`. A request with only `limit`
+  works as before.
+- Migration 0011 builds two indexes on every event partition at the first
+  start of the new `ravn-server`. Event inserts wait while it runs (about
+  1.5 s per 700,000 events, measured); agents keep events in their outbox
+  meanwhile. When the table is large, upgrade at a quiet moment.
+
 ## The control plane follows IdP key rotation ([#215](https://github.com/olafkfreund/ravn-agents/issues/215))
 
 Applies to a `ravn-server` with a JWKS source for the portal

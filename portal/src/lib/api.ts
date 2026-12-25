@@ -1,5 +1,5 @@
 import createClient from "openapi-fetch";
-import type { components, paths } from "../api/schema";
+import type { components, operations, paths } from "../api/schema";
 import { clearToken, getToken } from "./auth.ts";
 
 /** A persisted event, as returned by the control plane. */
@@ -54,13 +54,28 @@ export async function getMe(): Promise<Role> {
   return data.role;
 }
 
-/** Fetch recent events, newest first. */
-export async function listEvents(limit = 100): Promise<StoredEvent[]> {
+/** Server-side filters and cursor of `GET /api/events` (#236). */
+export type EventFilters = NonNullable<operations["list_events"]["parameters"]["query"]>;
+export type EventCursor = { before_at: string; before_id: string };
+
+/** Fetch events, newest first, filtered on the server. */
+export async function listEvents(limit = 100, filters: EventFilters = {}): Promise<StoredEvent[]> {
   const { data, error } = await api.GET("/api/events", {
-    params: { query: { limit } },
+    params: { query: { ...filters, limit } },
   });
   if (error) throw new Error("Failed to load events");
   return data ?? [];
+}
+
+/** Cursor of the next older page. Stops on a short page, and on a server
+ *  that ignores the cursor (pre-#236), which returns the same page again. */
+export function nextEventCursor(
+  page: { occurred_at: string; id: string }[],
+  size: number,
+  prev?: EventCursor,
+): EventCursor | undefined {
+  const last = page.length === size ? page[size - 1] : undefined;
+  return !last || last.id === prev?.before_id ? undefined : { before_at: last.occurred_at, before_id: last.id };
 }
 
 /** Fetch all registered agents. */

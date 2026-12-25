@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 
 use anyhow::Context;
+use axum::http::HeaderValue;
 
 /// Control-plane configuration.
 #[derive(Debug, Clone)]
@@ -40,6 +41,9 @@ pub struct Config {
     /// Hosts each ingest ServiceAccount may report for (#178).
     /// `RAVN_INGEST_ALLOW`, required when ingest auth is configured.
     pub ingest_allow: IngestAllow,
+    /// Origins that may call the API from a browser (#210). `RAVN_CORS_ORIGINS`,
+    /// comma separated; empty: no CORS headers.
+    pub cors_origins: Vec<HeaderValue>,
     /// Shared inference endpoint for explaining K8s events (#58). `Some`
     /// enables async explanation generation.
     pub inference: Option<InferenceConfig>,
@@ -164,6 +168,50 @@ pub struct TokenReviewConfig {
     /// Audience the presented token must be valid for. `RAVN_INGEST_AUDIENCE`,
     /// default `ravn`.
     pub audience: String,
+}
+
+/// `RAVN_CORS_ORIGINS`: exact origins as a browser sends them
+/// (`https://portal.example.com`, `http://localhost:5173`). Never a wildcard.
+fn parse_cors_origins(raw: Option<&str>) -> anyhow::Result<Vec<HeaderValue>> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .map(|origin| {
+            let authority =
+                origin.strip_prefix("https://").or_else(|| origin.strip_prefix("http://"));
+            // tower-http compares byte for byte, so an entry a browser never sends is an error.
+            anyhow::ensure!(
+                authority.is_some_and(is_host_port),
+                "RAVN_CORS_ORIGINS entry {origin:?} is not an origin \
+                 (http[s]://host[:port] in lower case, no path, no wildcard)"
+            );
+            Ok(HeaderValue::from_str(origin)?)
+        })
+        .collect()
+}
+
+/// `host` or `host:port` as a browser writes it: a lower-case name or a bracketed IPv6 address.
+fn is_host_port(authority: &str) -> bool {
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.ends_with(']') => (host, Some(port)),
+        _ => (authority, None), // no port; the last `:` of `[::1]` is inside the brackets
+    };
+    let host_ok = match host.strip_prefix('[').and_then(|v6| v6.strip_suffix(']')) {
+        Some(v6) => {
+            !v6.contains(|c: char| c.is_ascii_uppercase())
+                && v6.parse::<std::net::Ipv6Addr>().is_ok()
+        }
+        None => {
+            !host.is_empty()
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-'))
+        }
+    };
+    // The round trip refuses `+80`, `080` and an empty port; no browser loads a page from port 0.
+    host_ok
+        && port.is_none_or(|port| port.parse::<u16>().is_ok_and(|n| n != 0 && n.to_string() == port))
 }
 
 /// ServiceAccount `sub` → hosts it may report for; `*` means any host.
@@ -313,6 +361,7 @@ impl Config {
             &token,
             ingest_auth.is_some() || ingest_token_review.is_some(),
         )?;
+        let cors_origins = parse_cors_origins(token("RAVN_CORS_ORIGINS").as_deref())?;
         let inference = Self::inference_from_env(&token)?;
         let oidc = Self::oidc_from_env(&token)?;
         let command_key_path = token("RAVN_COMMAND_KEY");
@@ -376,6 +425,7 @@ impl Config {
             ingest_auth,
             ingest_token_review,
             ingest_allow,
+            cors_origins,
             inference,
             oidc,
             command_key_path,
@@ -587,6 +637,44 @@ mod tests {
         for bind in ["127.0.0.1:8080", "[::1]:8080"] {
             assert!(validate_auth(bind.parse().unwrap(), false, false, false, false).is_ok());
         }
+    }
+
+    #[test]
+    fn cors_origins_are_validated() {
+        assert!(parse_cors_origins(None).unwrap().is_empty());
+        assert!(parse_cors_origins(Some("")).unwrap().is_empty());
+        let good = " https://portal.example.com, http://localhost:5173,,http://[::1]:5173,http://[::1] ";
+        assert_eq!(
+            parse_cors_origins(Some(good)).unwrap(),
+            ["https://portal.example.com", "http://localhost:5173", "http://[::1]:5173", "http://[::1]"]
+        );
+        for bad in [
+            "*",
+            "https://*.example.com",
+            "https://portal.example.com/",
+            "https://portal.example.com/app",
+            "https://Portal.example.com",
+            "portal.example.com",
+            "null",
+            "https://",
+            "https://user@portal.example.com",
+            "https://:",
+            "https://portal.example.com:",
+            "https://portal.example.com:abc",
+            "https://portal.example.com:080",
+            "https://portal.example.com:0",
+            "https://portal.example.com:99999",
+            "http://a:1:2",
+            "http://[::1",
+            "http://[zz]",
+            "http://[::A]",
+            "http://a[b]",
+        ] {
+            let error = parse_cors_origins(Some(bad)).unwrap_err().to_string();
+            assert!(error.contains(bad), "{bad}: {error}");
+        }
+        let error = parse_cors_origins(Some("https://portal.example.com,*")).unwrap_err().to_string();
+        assert!(error.contains("\"*\""), "{error}");
     }
 
     #[test]

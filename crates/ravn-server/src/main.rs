@@ -73,6 +73,9 @@ async fn main() -> anyhow::Result<()> {
     } else {
         tracing::warn!("API auth disabled — set RAVN_ADMIN_TOKEN / RAVN_VIEWER_TOKEN to enable");
     }
+    if !config.cors_origins.is_empty() {
+        tracing::info!(origins = ?config.cors_origins, "CORS enabled for the listed origins");
+    }
 
     // Agent enrollment CA (#19): build from config when configured.
     let (ca, enroll_token) = match &config.enroll {
@@ -245,6 +248,7 @@ async fn main() -> anyhow::Result<()> {
         events_tx,
         admin_token: config.admin_token.clone(),
         viewer_token: config.viewer_token.clone(),
+        cors_origins: config.cors_origins.clone(),
         agent_lookup: state::lookup_agent,
         legacy_agent_auth: config.legacy_agent_auth,
         legacy_warnings: Default::default(),

@@ -6,6 +6,28 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## CORS allow-list ([#210](https://github.com/olafkfreund/ravn-agents/issues/210))
+
+`ravn-server` no longer sends `Access-Control-Allow-Origin: *`; by default it
+sends no CORS headers. The shipped portal needs none (nginx and the Vite dev
+server proxy the API on the portal's origin), so most installs need no action.
+
+A browser page on another origin that calls the API (a portal build served
+elsewhere, a custom dashboard) stops working until its origin is listed:
+
+```sh
+RAVN_CORS_ORIGINS=https://portal.example.com,http://localhost:5173
+```
+
+- Write each origin exactly as the browser shows it: scheme, host and port,
+  lower case, no trailing slash, no default port (`:443`, `:80`).
+- A wildcard or any other value stops the server at startup with an error
+  naming the entry.
+- Cookies are never allowed; the bearer token is sent as before.
+- On NixOS:
+  `systemd.services.ravn-server.environment.RAVN_CORS_ORIGINS = "https://portal.example.com";`.
+- Agents, `curl` and the MCP server are not affected.
+
 ## Agents back off on 429 and 503 ([#206](https://github.com/olafkfreund/ravn-agents/issues/206))
 
 No action needed; agents and server can be upgraded in any order.

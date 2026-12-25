@@ -167,7 +167,7 @@ converge** — you cannot afford a long overlap, because the attacker can forge
 valid commands until the old key is retired everywhere.
 
 1. **Contain first.** Treat the control-plane host as compromised: rotate its
-   other secrets (`RAVN_ADMIN_TOKEN`, enrollment bootstrap token, mTLS CA key if
+   other secrets (`RAVN_ADMIN_TOKEN`, enrollment bootstrap token, enrollment CA key if
    exposed) per their own runbooks. Revoke access for any party who may hold the
    leaked signing key.
 
@@ -206,8 +206,11 @@ valid commands until the old key is retired everywhere.
    but assume the attacker could sign anything the old key could until retirement.
 
 7. **Post-incident.** If the compromise reached an agent's pinned keyring or the
-   actuator, also rotate the agent's mTLS identity (re-enroll) — but note key
-   rotation itself never requires re-enrollment.
+   actuator, also rotate the agent's enrollment credentials (re-enroll). An agent
+   reuses the credentials it holds, so remove its stored certificate first: the
+   commands are under "The CA key is lost" in
+   [Backup and Restore](./operations-backup.md#the-ca-key-is-lost). Key rotation
+   itself never requires re-enrollment.
 
 ---
 

@@ -81,6 +81,9 @@ pub struct Config {
     /// Remediation policy engine settings (#116): the per-env policy file plus
     /// the global auto kill switch and circuit-breaker limits.
     pub policy: PolicyConfig,
+    /// Outbound notification routing file (#231). `RAVN_NOTIFY_FILE`. Unset:
+    /// notifications are off; set but missing or invalid: the start fails.
+    pub notify_file: Option<String>,
     /// Capacity of the token bucket rate limiter for HTTP ingest.
     pub rate_limit_capacity: f64,
     /// Refill rate of the token bucket rate limiter for HTTP ingest (tokens/sec).
@@ -419,6 +422,7 @@ impl Config {
             agent_silent_secs(std::env::var("RAVN_AGENT_SILENT_SECS").ok().as_deref());
         let kb_dir = token("RAVN_KB_DIR");
 
+        let notify_file = token("RAVN_NOTIFY_FILE");
         let policy = PolicyConfig {
             file: token("RAVN_POLICY_FILE"),
             // Off unless explicitly enabled — the kill switch defaults closed.
@@ -483,6 +487,7 @@ impl Config {
             agent_silent_secs,
             kb_dir,
             policy,
+            notify_file,
             rate_limit_capacity,
             rate_limit_refill_rate,
             event_retention_days,

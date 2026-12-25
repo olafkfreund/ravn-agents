@@ -13,6 +13,7 @@ use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{routing::get, Extension, Json, Router};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
@@ -112,6 +113,22 @@ fn readiness(checks: BTreeMap<String, bool>) -> (StatusCode, Json<Readiness>) {
 pub struct ListEventsParams {
     /// Maximum number of events to return (1–500, default 50).
     pub limit: Option<i64>,
+    /// Only events from this host (exact match).
+    pub host: Option<String>,
+    /// Only events of this severity, or of any in a comma-separated list.
+    pub severity: Option<String>,
+    /// Only events from this source (exact match).
+    pub source: Option<String>,
+    /// Case-insensitive text found in the title or the host (at most 200 characters).
+    pub q: Option<String>,
+    /// Only events that occurred at or after this time (RFC 3339).
+    pub since: Option<DateTime<Utc>>,
+    /// Only events that occurred before this time (RFC 3339).
+    pub until: Option<DateTime<Utc>>,
+    /// Cursor: `occurred_at` of the last event of the previous page; needs `before_id`.
+    pub before_at: Option<DateTime<Utc>>,
+    /// Cursor: `id` of the last event of the previous page; needs `before_at`.
+    pub before_id: Option<Uuid>,
 }
 
 /// An error response.
@@ -130,21 +147,52 @@ impl<E: Into<anyhow::Error>> From<E> for ApiError {
     }
 }
 
-/// List recent events, newest first.
+/// List events matching the filters, newest first.
 #[utoipa::path(
     get,
     path = "/api/events",
     tag = "events",
     params(ListEventsParams),
-    responses((status = 200, description = "Recent events", body = [StoredEvent]))
+    responses((status = 200, description = "Events matching the filters, newest first", body = [StoredEvent]))
 )]
 async fn list_events(
     State(state): State<AppState>,
     Query(params): Query<ListEventsParams>,
-) -> Result<Json<Vec<StoredEvent>>, ApiError> {
-    let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    let events = db::recent_events(&state.pool, limit).await?;
-    Ok(Json(events))
+) -> Result<Response, ApiError> {
+    let present = |v: Option<String>| v.filter(|v| !v.is_empty());
+    let before = match (params.before_at, params.before_id) {
+        (Some(at), Some(id)) => Some((at, id)),
+        (None, None) => None,
+        _ => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                "before_at and before_id go together",
+            )
+                .into_response())
+        }
+    };
+    let text = present(params.q);
+    if text.as_ref().is_some_and(|q| q.chars().count() > 200) {
+        return Ok((StatusCode::BAD_REQUEST, "q is longer than 200 characters").into_response());
+    }
+    let query = db::EventQuery {
+        host: present(params.host),
+        severities: params
+            .severity
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+        source: present(params.source),
+        since: params.since,
+        until: params.until,
+        text,
+        before,
+        limit: params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT),
+    };
+    Ok(Json(db::list_events(&state.pool, &query).await?).into_response())
 }
 
 /// Fetch a single event.
@@ -1529,6 +1577,7 @@ mod tests {
                 crate::state::EXPLAIN_CONCURRENCY,
             )),
             tasks: Default::default(),
+            notifier: None,
         }
     }
 
@@ -2087,6 +2136,299 @@ mod tests {
         rem::drop_scratch_db(admin, pool, name).await;
     }
 
+    /// A notifier with one sink and one route that matches everything (#231);
+    /// the test reads what it queued from the returned `Delivery`.
+    fn test_notifier(state: &mut AppState) -> crate::notify::Delivery {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.toml");
+        std::fs::write(
+            &path,
+            "[[sink]]\nname = \"s\"\nkind = \"webhook\"\nurl = \"https://h.invalid/x\"\n\
+             [[route]]\nsink = \"s\"\n",
+        )
+        .unwrap();
+        let (notifier, delivery) = crate::notify::channel(crate::notify::load_file(&path).unwrap());
+        state.notifier = Some(std::sync::Arc::new(notifier));
+        delivery
+    }
+
+    /// Waits until every spawned Prepare task has finished.
+    async fn prepare_done(state: &AppState) {
+        let all = crate::state::PREPARE_CONCURRENCY as u32;
+        drop(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                state.prepare_slots.acquire_many(all),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
+    }
+
+    /// One `event` notification per stored event: none for a replay or a late
+    /// explanation; one for a raised silence (#231).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn notifies_new_events_once() {
+        use crate::ingest::{persist_message, sweep_silence, tests as ing};
+        use crate::notify::Kind;
+        use crate::remediation::tests as rem;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        let mut delivery = test_notifier(&mut state);
+
+        let mut message = ing::message(Uuid::now_v7(), "web-01");
+        assert!(persist_message(&state, &message).await);
+        assert!(persist_message(&state, &message).await);
+        message.explanation = Some(ravn_core::Explanation {
+            text: "late".into(),
+            suggested_check: None,
+            model: "test".into(),
+            generated_at: chrono::Utc::now(),
+        });
+        assert!(persist_message(&state, &message).await);
+        prepare_done(&state).await;
+        let (_, n) = delivery.rx.try_recv().expect("one notification");
+        assert_eq!(n.kind, Kind::Event);
+        assert!(delivery.rx.try_recv().is_err(), "a replay must not notify");
+
+        let silent = Uuid::now_v7();
+        db::record_heartbeat(&pool, &ing::heartbeat(silent, "web-02"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE agents SET last_seen = now() - interval '10 minutes' WHERE agent_id = $1",
+        )
+        .bind(silent)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let window = std::time::Duration::from_secs(300);
+        assert_eq!(sweep_silence(&state, window, true).await.unwrap(), 1);
+        let (_, n) = delivery.rx.try_recv().expect("the silence notifies");
+        assert_eq!(n.kind, Kind::Event);
+        assert!(delivery.rx.try_recv().is_err());
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// An approval-gated and an auto-executed remediation each notify once (#231).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn notifies_remediations() {
+        use crate::ingest::tests as ing;
+        use crate::notify::Kind;
+        use crate::remediation::tests as rem;
+        use std::sync::Arc;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        state.templates = Arc::new(rem::registry());
+        let mut delivery = test_notifier(&mut state);
+
+        // The default policy: approve.
+        crate::remediation::prepare(&state, &ing::message(Uuid::now_v7(), "web-01")).await;
+        prepare_done(&state).await;
+        let (_, n) = delivery.rx.try_recv().expect("a proposal notifies");
+        assert_eq!(n.kind, Kind::Proposal);
+        assert!(n.title.starts_with("approval needed: "), "{}", n.title);
+        assert!(delivery.rx.try_recv().is_err());
+
+        // An `auto` rule for `safe` with auto on.
+        let policy = toml::from_str("[[rule]]\ntier = \"safe\"\ndecision = \"auto\"").unwrap();
+        state.policy = Arc::new(crate::policy::PolicyEngine::new(
+            policy,
+            true,
+            5,
+            std::time::Duration::from_secs(60),
+        ));
+        crate::remediation::prepare(&state, &ing::message(Uuid::now_v7(), "web-02")).await;
+        prepare_done(&state).await;
+        let (_, n) = delivery.rx.try_recv().expect("an auto-execution notifies");
+        assert_eq!(n.kind, Kind::Auto);
+        assert!(n.title.starts_with("auto-executed: "), "{}", n.title);
+        assert!(delivery.rx.try_recv().is_err());
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// Server-side filters and keyset pages of `GET /api/events` (#236).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn event_search_filters_and_pages() {
+        use crate::remediation::tests as rem;
+        use chrono::SecondsFormat;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let now = Utc::now();
+        db::maintain_event_partitions(&pool, 30, now).await.unwrap();
+        // Tomorrow's midnight UTC: both days around it are daily partitions.
+        let midnight = (now.date_naive() + chrono::Days::new(1))
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        // (seconds from midnight, host, severity, source, title); two pairs share a time.
+        let seeds = [
+            (-40, "web-01", "info", "journald", "Disk OK"),
+            (
+                -30,
+                "web-02",
+                "error",
+                "failed_unit",
+                "nginx.service FAILED",
+            ),
+            (-20, "web-01", "critical", "journald", "Kernel Panic"),
+            (-10, "web-02", "warning", "auth", "ssh login"),
+            (-10, "web-01", "error", "journald", "OOM killer"),
+            (0, "web-02", "info", "journald", "backup done"),
+            (10, "web-01", "error", "failed_unit", "Backup failed"),
+            (20, "web-02", "critical", "auth", "root login"),
+            (30, "web-01", "notice", "journald", "update"),
+            (30, "web-02", "error", "journald", "disk full"),
+        ];
+        type Seeded = (
+            DateTime<Utc>,
+            Uuid,
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+        );
+        // (occurred_at, id, host, severity, source, title)
+        let mut events: Vec<Seeded> = Vec::new();
+        for (secs, host, severity, source, title) in seeds {
+            // Sub-second part: the cursor must round-trip at microsecond precision.
+            let at = midnight
+                + chrono::Duration::seconds(secs)
+                + chrono::Duration::microseconds(123_456);
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO events (id, occurred_at, observed_at, agent_id, host, severity, source, title, payload) \
+                 VALUES ($1, $2, $2, gen_random_uuid(), $3, $4, $5, $6, '{}')",
+            )
+            .bind(id)
+            .bind(at)
+            .bind(host)
+            .bind(severity)
+            .bind(source)
+            .bind(title)
+            .execute(&pool)
+            .await
+            .unwrap();
+            events.push((at, id, host, severity, source, title));
+        }
+        events.sort_by_key(|e| std::cmp::Reverse((e.0, e.1)));
+        let expect = |keep: &dyn Fn(&Seeded) -> bool| {
+            events
+                .iter()
+                .filter(|e| keep(e))
+                .map(|e| e.1.to_string())
+                .collect::<Vec<_>>()
+        };
+        let app = router(test_state(pool.clone()).await);
+        let get_on = |app: Router, query: String| async move {
+            let request = Request::builder()
+                .uri(format!("/api/events?{query}"))
+                .header(AUTHORIZATION, "Bearer test-viewer")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{query}");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Vec<serde_json::Value>>(&body).unwrap()
+        };
+        let get = |query: String| get_on(app.clone(), query);
+        let ids = |page: &[serde_json::Value]| {
+            page.iter()
+                .map(|e| e["id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let time = |secs: i64| {
+            (midnight + chrono::Duration::seconds(secs))
+                .to_rfc3339_opts(SecondsFormat::Micros, true)
+        };
+        let lower = |s: &str| s.to_lowercase();
+
+        assert_eq!(ids(&get("limit=500".into()).await), expect(&|_| true));
+        assert_eq!(
+            ids(&get("host=web-01".into()).await),
+            expect(&|e| e.2 == "web-01")
+        );
+        assert_eq!(
+            ids(&get("severity=error,%20critical".into()).await),
+            expect(&|e| e.3 == "error" || e.3 == "critical")
+        );
+        assert_eq!(
+            ids(&get("source=failed_unit".into()).await),
+            expect(&|e| e.4 == "failed_unit")
+        );
+        let (since, until) = (
+            midnight - chrono::Duration::seconds(20),
+            midnight + chrono::Duration::seconds(20),
+        );
+        assert_eq!(
+            ids(&get(format!("since={}&until={}", time(-20), time(20))).await),
+            expect(&|e| e.0 >= since && e.0 < until)
+        );
+        for q in ["fAiLeD", "WEB-02"] {
+            let want =
+                expect(&|e| lower(e.5).contains(&lower(q)) || lower(e.2).contains(&lower(q)));
+            assert!(!want.is_empty(), "{q}");
+            assert_eq!(ids(&get(format!("q={q}")).await), want, "{q}");
+        }
+        // Empty filters count as absent.
+        assert_eq!(
+            ids(&get("host=&severity=&source=&q=".into()).await),
+            expect(&|_| true)
+        );
+        let all = format!(
+            "host=web-01&severity=error,critical&source=failed_unit&since={}&until={}&q=FAIL",
+            time(-20),
+            time(20)
+        );
+        let want = expect(&|e| {
+            e.2 == "web-01"
+                && (e.3 == "error" || e.3 == "critical")
+                && e.4 == "failed_unit"
+                && e.0 >= since
+                && e.0 < until
+                && lower(e.5).contains("fail")
+        });
+        assert_eq!(want.len(), 1);
+        assert_eq!(ids(&get(all).await), want);
+
+        // Pages of two: through the ties at :30 and -:10 and across midnight.
+        // Again without index scans: then a Sort orders the rows, so ties only
+        // come out right if `ORDER BY` itself has the `id DESC` tie-break.
+        let sorted = sqlx::PgPool::connect_with(
+            (*pool.connect_options())
+                .clone()
+                .options([("enable_indexscan", "off"), ("enable_bitmapscan", "off")]),
+        )
+        .await
+        .unwrap();
+        for app in [app.clone(), router(test_state(sorted.clone()).await)] {
+            let (mut paged, mut cursor) = (Vec::new(), String::new());
+            loop {
+                let page = get_on(app.clone(), format!("limit=2{cursor}")).await;
+                paged.extend(ids(&page));
+                if page.len() < 2 {
+                    break;
+                }
+                let last = &page[1];
+                let at = last["occurred_at"].as_str().unwrap();
+                assert!(at.ends_with('Z'), "{at}");
+                cursor = format!("&before_at={at}&before_id={}", last["id"].as_str().unwrap());
+            }
+            assert_eq!(paged, expect(&|_| true));
+        }
+        sorted.close().await;
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
     /// Two sweeps in flight on the same agent, as two replicas are, still raise
     /// one event (#212): the claim is one atomic statement.
     #[tokio::test]
@@ -2609,6 +2951,29 @@ mod tests {
         let oidc = parse(&get_config(state).await);
         assert_eq!(oidc["enabled"], true);
         assert!(oidc.get("tokenRequired").is_none(), "{oidc}");
+    }
+
+    #[tokio::test]
+    async fn list_events_rejects_bad_input() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(100))
+            .connect_lazy("postgres://127.0.0.1:1/test")
+            .unwrap();
+        let app = router(test_state(pool).await);
+        let long = "a".repeat(201);
+        for query in [
+            "since=yesterday",
+            "before_id=x",
+            "before_at=2026-12-25T00:00:00Z",
+            "before_id=0195d4c0-0000-7000-8000-000000000000",
+            &format!("q={long}"),
+        ] {
+            assert_eq!(
+                call(&app, &format!("/api/events?{query}"), "test-viewer", None).await,
+                StatusCode::BAD_REQUEST,
+                "{query}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3839,6 +4204,22 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(state.metrics.circuit_breaker_overflow.get(), 1);
+    }
+
+    /// A circuit-breaker trip notifies as an event (#231).
+    #[tokio::test]
+    async fn breaker_trip_notifies() {
+        let mut state = test_state(unreachable_pool()).await;
+        let mut delivery = test_notifier(&mut state);
+        crate::remediation::emit_breaker_trip_event(&state, "web-01", "restart-unit");
+        let (_, n) = delivery.rx.try_recv().expect("a breaker trip notifies");
+        assert_eq!(n.kind, crate::notify::Kind::Event);
+        assert!(
+            n.title.starts_with("Circuit breaker tripped"),
+            "{}",
+            n.title
+        );
+        assert!(delivery.rx.try_recv().is_err());
     }
 
     #[tokio::test]

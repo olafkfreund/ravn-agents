@@ -187,18 +187,23 @@ Vite + Tailwind + TanStack Query, WebSocket for live updates.
   **Settings** — the auto-remediation kill switch and the fleet freeze. The
   knowledge-source card stores its values on the server, where
   `scripts/knowledge-mcp.py` reads them. There is no enrollment-token or user management in the
-  portal. *Alert routing is planned, not yet wired — see "Output / alerting"
-  below.*
+  portal. Alert routing is configured on the server with `RAVN_NOTIFY_FILE`;
+  the card says so — see "Output / alerting" below.
 
 Full-Rust alternative (Leptos/Dioxus) is viable but React Flow's maturity wins for
 the topology view.
 
 ## Output / alerting
 
-Today the control plane fans messages to the **in-app live feed** (and the metrics
-endpoint). External alert sinks (ntfy, webhook, email, Slack) with routing rules by
-severity/category are **planned for M7 and not yet wired** — there is no alert-routing
-backend endpoint or portal configuration for them yet.
+The control plane fans messages to the **in-app live feed** and the metrics
+endpoint, and, when `RAVN_NOTIFY_FILE` names a routing file, to outbound **webhook
+and ntfy sinks** (#231). Routes select by minimum severity, kind (`event` for every
+newly stored event, `proposal` for a remediation awaiting approval, `auto` for an
+auto-executed one) and host glob. Only redacted titles leave the server; delivery is
+at most once from a bounded queue, counted in `ravn_notifications_total`. The format
+is in [`examples/notify.toml`](https://github.com/olafkfreund/ravn-agents/blob/main/examples/notify.toml) and the
+[upgrade notes](upgrading.md). Email (#239) and Slack (#240) sinks are follow-ups;
+routes are not editable in the portal.
 
 ## Cross-cutting
 

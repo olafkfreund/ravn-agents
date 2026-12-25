@@ -22,6 +22,7 @@
 # Required environment (set via a drop-in or EnvironmentFile):
 #   RAVN_ACTUATOR_SOCKET=/run/ravn/actuator.sock
 #   RAVN_COMMAND_PUBKEY=<base64 Ed25519 public key from enrollment>
+#   RAVN_AGENT_ID=<this host's agent UUID, the same value ravnd.service has>
 
 [Unit]
 Description=Ravn privileged remediation actuator
@@ -46,6 +47,11 @@ RuntimeDirectory=ravn
 RuntimeDirectoryMode=0750
 UMask=0007
 
+# Replay ledger (/var/lib/ravn-actuator). Root only: with Group=ravn and
+# UMask=0007 the default mode would let group "ravn" rewrite it.
+StateDirectory=ravn-actuator
+StateDirectoryMode=0700
+
 # ---- Environment ----
 # Override these in a drop-in or via EnvironmentFile=/etc/ravn/actuator.env
 Environment=RAVN_ACTUATOR_SOCKET=/run/ravn/actuator.sock
@@ -54,6 +60,9 @@ Environment=RAVN_ACTUATOR_SOCKET=/run/ravn/actuator.sock
 #   Environment=RAVN_COMMAND_PUBKEY=MCowBQYDK2VwAyEA...
 # or use a drop-in:
 #   EnvironmentFile=/etc/ravn/actuator.env
+# RAVN_AGENT_ID is required: the actuator rejects commands for any other agent.
+# Generate it once (uuidgen) and give ravnd.service the same value:
+#   Environment=RAVN_AGENT_ID=<uuid>
 
 # ---- Hardening (mirrors nixos/modules/agent.nix ravn-actuator block) ----
 # No network at all; only AF_UNIX to systemd D-Bus and its own socket.

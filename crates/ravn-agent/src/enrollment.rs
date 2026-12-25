@@ -133,19 +133,17 @@ pub async fn ensure_enrolled(config: &Config) -> Result<Option<Identity>> {
     } else {
         false
     };
-    // Pin the control plane's command-signing public key (#114): the agent
-    // rejects any remediation command that does not verify against it. Kept for
-    // backward compatibility / as the rotation fallback.
-    std::fs::write(config.cred_dir.join("command_pubkey.b64"), &enrolled.command_signing_pubkey)
-        .with_context(|| format!("writing command_pubkey.b64 in {}", config.cred_dir.display()))?;
-    // Pin the full command-signing keyring (#150) when the control plane provides
-    // one: the active key plus any previous keys inside a rotation overlap window.
-    // The remediation pull loop refreshes this on each check-in, so a key rotates
-    // with no re-enrollment. An older control plane sends an empty string here —
-    // the agent then relies on the single pinned key above.
-    if !enrolled.command_keyring.is_empty() {
-        std::fs::write(config.cred_dir.join("command_keyring.json"), &enrolled.command_keyring)
-            .with_context(|| format!("writing command_keyring.json in {}", config.cred_dir.display()))?;
+    // Pin the control plane's command-signing public key (#114) and, when it
+    // provides one, the full keyring (#150); an older control plane sends an
+    // empty keyring. Only on first enrollment (#177): an existing pin changes
+    // solely through a signed keyring update, never by re-enrolling.
+    if crate::remediation::load_pinned_keyring(&config.cred_dir).is_none() {
+        std::fs::write(config.cred_dir.join("command_pubkey.b64"), &enrolled.command_signing_pubkey)
+            .with_context(|| format!("writing command_pubkey.b64 in {}", config.cred_dir.display()))?;
+        if !enrolled.command_keyring.is_empty() {
+            std::fs::write(config.cred_dir.join("command_keyring.json"), &enrolled.command_keyring)
+                .with_context(|| format!("writing command_keyring.json in {}", config.cred_dir.display()))?;
+        }
     }
     let _ = std::fs::remove_file(&next_token_path);
 
@@ -477,6 +475,29 @@ mod tests {
         assert_eq!(id.agent_token().as_deref(), Some("rotated-agent-tok"));
         let mode = std::fs::metadata(&id.token_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #177: enrollment is not a way to replace an existing command-key pin.
+    #[tokio::test]
+    async fn reenrollment_keeps_an_existing_pin() {
+        let dir = test_dir("keeps-pin");
+        let key = ravn_crypto::generate_signing_key().verifying_key();
+        let pinned = ravn_crypto::Keyring::single(key).to_json();
+        std::fs::write(dir.join("command_keyring.json"), &pinned).unwrap();
+
+        let mut cfg = test_config(dir.clone(), None, Some("boot-tok".into()));
+        let mut body = enroll_response_json(cfg.agent_id, Some("tok"));
+        let other = ravn_crypto::generate_signing_key().verifying_key();
+        body["command_keyring"] = ravn_crypto::Keyring::single(other).to_json().into();
+        let (endpoint, _seen, handle) = spawn_enroll_server(vec![(200, body)]).await;
+        cfg.enroll_endpoint = Some(endpoint);
+
+        ensure_enrolled(&cfg).await.unwrap().expect("enrolled");
+        handle.await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(dir.join("command_keyring.json")).unwrap(), pinned);
+        assert!(!dir.join("command_pubkey.b64").exists(), "no second pin beside the first");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

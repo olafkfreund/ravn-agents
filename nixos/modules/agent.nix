@@ -72,6 +72,21 @@ in
 
     package = mkPackageOption pkgs "ravn-agent" { };
 
+    agentId = mkOption {
+      # The placeholder stays valid so the template configs evaluate; ravnd and
+      # the actuator still refuse to start with it.
+      type = types.nullOr (types.strMatching
+        "[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|REPLACE_WITH_A_STABLE_UUID");
+      default = null;
+      example = "018f3c1e-7b2a-7c3d-9e4f-5a6b7c8d9e0f";
+      description = ''
+        This host's stable agent UUID (`RAVN_AGENT_ID`). Generate it once (for
+        example with `uuidgen`) and keep it. When unset, ravnd generates a new
+        id at every start. Required when remediation is enabled: ravnd and the
+        actuator reject commands addressed to any other agent.
+      '';
+    };
+
     server.url = mkOption {
       type = types.str;
       example = "nats://control.example.com:4222";
@@ -379,6 +394,14 @@ in
         '';
       }
       {
+        assertion = !cfg.remediation.enable || (cfg.agentId != null && cfg.agentId != "");
+        message = ''
+          services.ravn.agent.remediation requires services.ravn.agent.agentId
+          (a stable UUID for this host; commands addressed to any other agent are
+          rejected).
+        '';
+      }
+      {
         assertion = !cfg.remediation.enable || cfg.remediation.commandSigningPublicKey != null;
         message = ''
           services.ravn.agent.remediation requires
@@ -541,6 +564,8 @@ in
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
 
+      environment = optionalAttrs (cfg.agentId != null) { RAVN_AGENT_ID = cfg.agentId; };
+
       serviceConfig = {
         ExecStart = "${lib.getExe cfg.package} --config ${configFile}";
         Restart = "on-failure";
@@ -611,6 +636,7 @@ in
       environment = {
         RAVN_ACTUATOR_SOCKET = cfg.remediation.socketPath;
         RAVN_COMMAND_PUBKEY = cfg.remediation.commandSigningPublicKey;
+        RAVN_AGENT_ID = cfg.agentId;
       };
 
       serviceConfig = {
@@ -624,6 +650,10 @@ in
         Group = "ravn";
         RuntimeDirectory = "ravn";
         RuntimeDirectoryMode = "0750";
+        # The replay ledger (#180). Root only: with group `ravn` and this UMask
+        # the default mode would let group `ravn` rewrite it.
+        StateDirectory = "ravn-actuator";
+        StateDirectoryMode = "0700";
         UMask = "0007";
 
         # Hardening. No network at all; it only speaks to systemd (D-Bus over

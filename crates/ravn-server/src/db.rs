@@ -283,23 +283,73 @@ pub fn synthetic_event_to_stored(ev: &ravn_core::Event) -> StoredEvent {
     }
 }
 
-/// Fetch the most recent events, newest first.
-pub async fn recent_events(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<StoredEvent>> {
-    let rows = sqlx::query_as::<_, StoredEvent>(
-        r#"
-        SELECT id, occurred_at, observed_at, received_at, agent_id, host,
-               severity, source, title, category_hints, payload, explanation
-        FROM events
-        ORDER BY occurred_at DESC
-        LIMIT $1
-        "#,
-    )
-    .bind(limit)
-    .fetch_all(pool)
-    .await
-    .context("querying recent events")?;
+/// Filters and cursor of the event list (#236); `None` or empty is "any".
+#[derive(Debug, Default)]
+pub struct EventQuery {
+    pub host: Option<String>,
+    pub severities: Vec<String>,
+    pub source: Option<String>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+    pub text: Option<String>,
+    pub before: Option<(DateTime<Utc>, Uuid)>,
+    pub limit: i64,
+}
 
-    Ok(rows)
+/// Events matching `q`, newest first (`occurred_at DESC, id DESC`).
+pub async fn list_events(pool: &PgPool, q: &EventQuery) -> anyhow::Result<Vec<StoredEvent>> {
+    let mut sql = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "SELECT id, occurred_at, observed_at, received_at, agent_id, host, \
+         severity, source, title, category_hints, payload, explanation \
+         FROM events WHERE true",
+    );
+    // Only present filters, so each combination is planned with its values.
+    if let Some(host) = &q.host {
+        sql.push(" AND host = ").push_bind(host);
+    }
+    if !q.severities.is_empty() {
+        sql.push(" AND severity = ANY(")
+            .push_bind(&q.severities)
+            .push(")");
+    }
+    if let Some(source) = &q.source {
+        sql.push(" AND source = ").push_bind(source);
+    }
+    if let Some(since) = q.since {
+        sql.push(" AND occurred_at >= ").push_bind(since);
+    }
+    if let Some(until) = q.until {
+        sql.push(" AND occurred_at < ").push_bind(until);
+    }
+    if let Some(text) = &q.text {
+        sql.push(" AND (strpos(lower(title), lower(")
+            .push_bind(text)
+            .push(")) > 0 OR strpos(lower(host), lower(")
+            .push_bind(text)
+            .push(")) > 0)");
+    }
+    if let Some((at, id)) = q.before {
+        // The plain bound prunes newer partitions; the row compare breaks ties.
+        sql.push(" AND occurred_at <= ")
+            .push_bind(at)
+            .push(" AND (occurred_at, id) < (")
+            .push_bind(at)
+            .push(", ")
+            .push_bind(id)
+            .push(")");
+    }
+    sql.push(" ORDER BY occurred_at DESC, id DESC LIMIT ")
+        .push_bind(q.limit);
+    // Read-only: the transaction only scopes the timeout and is dropped without commit.
+    let mut tx = pool.begin().await.context("starting event list")?;
+    // shortcut: a rare `text` with no time range walks the whole index and is cut at 5 s; add pg_trgm if searches time out.
+    sqlx::query("SET LOCAL statement_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    sql.build_query_as::<StoredEvent>()
+        .fetch_all(&mut *tx)
+        .await
+        .context("listing events")
 }
 
 /// A single event, or `None` if unknown.
@@ -1664,6 +1714,80 @@ mod tests {
             .fetch_all(pool)
             .await
             .unwrap()
+    }
+
+    /// Both #236 indexes exist on `events` and every partition, and the
+    /// newest-first page, alone and per host, is read from them.
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn event_search_indexes() {
+        let (admin, pool, name) = crate::remediation::tests::migrated_scratch_db().await;
+        maintain_event_partitions(&pool, 30, Utc::now())
+            .await
+            .unwrap();
+        let on_parent: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_indexes WHERE tablename = 'events' \
+             AND indexname IN ('events_occurred_id_idx', 'events_host_occurred_id_idx')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(on_parent, 2);
+        let partitions: Vec<String> = sqlx::query_scalar(
+            "SELECT c.relname::text FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid \
+             WHERE i.inhparent = 'events'::regclass",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert!(partitions.len() > 1, "{partitions:?}");
+        for table in &partitions {
+            let defs: Vec<String> =
+                sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE tablename = $1")
+                    .bind(table)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            for cols in [
+                "(occurred_at DESC, id DESC)",
+                "(host, occurred_at DESC, id DESC)",
+            ] {
+                assert!(
+                    defs.iter().any(|d| d.ends_with(cols)),
+                    "{table} has no index on {cols}: {defs:?}"
+                );
+            }
+        }
+        // `title` is in neither index, so the plan cannot be an Index Only Scan.
+        // Every partition index of the host index also contains `occurred_at_id`.
+        for (sql, host_index) in [
+            (
+                "EXPLAIN SELECT title FROM events ORDER BY occurred_at DESC, id DESC LIMIT 50",
+                false,
+            ),
+            (
+                "EXPLAIN SELECT title FROM events WHERE host = 'h1' \
+                 ORDER BY occurred_at DESC, id DESC LIMIT 50",
+                true,
+            ),
+        ] {
+            let mut tx = pool.begin().await.unwrap();
+            for set in [
+                "SET LOCAL enable_seqscan = off",
+                "SET LOCAL enable_sort = off",
+            ] {
+                sqlx::query(set).execute(&mut *tx).await.unwrap();
+            }
+            let plan: Vec<String> = sqlx::query_scalar(sql).fetch_all(&mut *tx).await.unwrap();
+            let plan = plan.join("\n");
+            assert!(
+                plan.contains("Index Scan")
+                    && plan.contains("occurred_at_id")
+                    && plan.contains("host_occurred_at_id") == host_index,
+                "{sql}:\n{plan}"
+            );
+        }
+        crate::remediation::tests::drop_scratch_db(admin, pool, name).await;
     }
 
     /// A database from before #211 with events from 400 days ago, from today

@@ -125,7 +125,10 @@ pub fn read_only_tools() -> Vec<Tool> {
             format!(
                 "List recent detection events across the fleet, newest first. These are \
                  deterministic detections (not LLM output). Optional `limit` (1–{MAX_EVENT_LIMIT}, \
-                 default {DEFAULT_EVENT_LIMIT}). Read-only."
+                 default {DEFAULT_EVENT_LIMIT}). Optional filters: `host`, `severity`, `source`, \
+                 `since`, `until` and `q` (text in the title or host; pass `since` with it). For \
+                 older events pass `before_at` and `before_id` from the last event of the previous \
+                 page. Read-only."
             ),
             json!({
                 "type": "object",
@@ -135,7 +138,15 @@ pub fn read_only_tools() -> Vec<Tool> {
                         "minimum": 1,
                         "maximum": MAX_EVENT_LIMIT,
                         "description": "Maximum number of events to return."
-                    }
+                    },
+                    "host": { "type": "string", "description": "Only events from this host." },
+                    "severity": { "type": "string", "description": "One severity or a comma list, e.g. `error,critical`." },
+                    "source": { "type": "string", "description": "Only events from this source, e.g. `journald`." },
+                    "since": { "type": "string", "description": "RFC 3339; events at or after this time." },
+                    "until": { "type": "string", "description": "RFC 3339; events before this time." },
+                    "q": { "type": "string", "description": "Case-insensitive text in the title or host (at most 200 characters)." },
+                    "before_at": { "type": "string", "description": "The `occurred_at` of the last event of the previous page." },
+                    "before_id": { "type": "string", "description": "The `id` of the last event of the previous page." }
                 },
                 "additionalProperties": false
             }),
@@ -401,9 +412,26 @@ async fn list_recent_events(client: &ControlPlaneClient, args: &Value) -> CallTo
             None => return error_result("`limit` must be an integer"),
         },
     };
+    let mut filters = Vec::new();
+    for key in [
+        "host",
+        "severity",
+        "source",
+        "since",
+        "until",
+        "q",
+        "before_at",
+        "before_id",
+    ] {
+        match args.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(value)) => filters.push((key, value.as_str())),
+            Some(_) => return error_result(format!("`{key}` must be a string")),
+        }
+    }
     relay(
         client
-            .list_events(limit)
+            .list_events(limit, &filters)
             .await
             .map(|v| json!({ "events": v })),
     )
@@ -1045,6 +1073,38 @@ mod tests {
             *seen.lock().unwrap(),
             ["GET /api/events?limit=500 HTTP/1.1"]
         );
+    }
+
+    #[tokio::test]
+    async fn list_recent_events_sends_filters() {
+        let (client, seen) = always(json!([]));
+        let arguments = json!({
+            "limit": 2, "host": "web-01", "severity": "error,critical", "source": "journald",
+            "since": "2026-12-25T00:00:00Z", "until": "2026-12-26T00:00:00Z", "q": "disk full",
+            "before_at": "2026-12-25T12:00:00.123456Z", "before_id": "018f0000-0000-7000-8000-000000000000",
+        });
+        let result = dispatch(&client, false, names::LIST_RECENT_EVENTS, &arguments).await;
+        assert_ne!(result.unwrap().is_error, Some(true));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["GET /api/events?limit=2&host=web-01&severity=error%2Ccritical&source=journald\
+              &since=2026-12-25T00%3A00%3A00Z&until=2026-12-26T00%3A00%3A00Z&q=disk%20full\
+              &before_at=2026-12-25T12%3A00%3A00.123456Z&before_id=018f0000-0000-7000-8000-000000000000 HTTP/1.1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_recent_events_rejects_non_string_filter() {
+        let (client, seen) = always(json!([]));
+        let result = dispatch(
+            &client,
+            false,
+            names::LIST_RECENT_EVENTS,
+            &json!({ "host": 1 }),
+        )
+        .await;
+        assert_eq!(result.unwrap().is_error, Some(true));
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

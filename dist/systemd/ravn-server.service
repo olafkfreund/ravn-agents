@@ -52,6 +52,8 @@ EnvironmentFile=/etc/ravn/server.env
 #   RAVN_CA_KEY=/run/secrets/ravn-ca-key
 #   RAVN_ENROLL_TOKEN_FILE=/run/secrets/ravn-bootstrap-token
 #   RAVN_CERT_TTL_DAYS=90
+# Optional, only when a browser page on another origin calls the API (#210):
+#   RAVN_CORS_ORIGINS=https://portal.example.com
 
 # ---- Hardening (mirrors nixos/modules/control-plane.nix) ----
 NoNewPrivileges=yes

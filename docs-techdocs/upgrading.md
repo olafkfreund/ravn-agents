@@ -6,6 +6,52 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## CORS allow-list ([#210](https://github.com/olafkfreund/ravn-agents/issues/210))
+
+`ravn-server` no longer sends `Access-Control-Allow-Origin: *`; by default it
+sends no CORS headers. The shipped portal needs none (nginx and the Vite dev
+server proxy the API on the portal's origin), so most installs need no action.
+
+A browser page on another origin that calls the API (a portal build served
+elsewhere, a custom dashboard) stops working until its origin is listed:
+
+```sh
+RAVN_CORS_ORIGINS=https://portal.example.com,http://localhost:5173
+```
+
+- Write each origin exactly as the browser shows it: scheme, host and port,
+  lower case, no trailing slash, no default port (`:443`, `:80`).
+- A wildcard or any other value stops the server at startup with an error
+  naming the entry.
+- Cookies are never allowed; the bearer token is sent as before.
+- On NixOS:
+  `systemd.services.ravn-server.environment.RAVN_CORS_ORIGINS = "https://portal.example.com";`.
+- Agents, `curl` and the MCP server are not affected.
+
+## The control-plane unit denies `@resources` ([#207](https://github.com/olafkfreund/ravn-agents/issues/207))
+
+Hosts that run the control plane from `dist/systemd/ravn-server.service`:
+install the new unit and restart.
+
+```bash
+sudo install -m 644 ravn-server.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl restart ravn-server.service
+```
+
+The old unit's line `SystemCallFilter=~@privileged ~@resources` did not
+deny `@resources`: systemd ignored the second token and logged
+`System call ~@resources is not known, ignoring.` The new unit denies those
+calls, as the NixOS module always has. `ravn-server` does not use them.
+NixOS, Docker Compose and Kubernetes installs need no action.
+
+`install` replaces the unit file: move edits made in it to a drop-in
+(`systemctl edit ravn-server.service`) first. A drop-in whose `ExecStart=`
+runs the server through `nice`, `taskset`, `chrt` or `ionice` now ends in
+`status=31/SYS` and a restart loop; set `Nice=`, `CPUAffinity=`,
+`CPUSchedulingPolicy=` or `IOSchedulingClass=` instead. To go back, install
+the previous unit file, reload and restart.
+
 ## Kubernetes agents queue events ([#202](https://github.com/olafkfreund/ravn-agents/issues/202))
 
 Upgrade the **server before the agents** (`ravn-server` marks 400/413/422
@@ -228,7 +274,7 @@ This release adds database migration 0007. Do not do a rolling upgrade: an
 older replica writing to the migrated database would change records without
 recording them in the history.
 
-1. Back up the database.
+1. Back up the database ([Backup and Restore](./operations-backup.md)).
 2. Stop approving, and wait one command TTL (`RAVN_COMMAND_TTL_SECS`, default
    300 seconds) so agents can finish. Commands issued by the old server are not
    carried over: a result reported for one after the upgrade is refused (403)

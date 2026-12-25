@@ -152,6 +152,40 @@ fn verify_signature(key: &VerifyingKey, env: &CommandEnvelope) -> Result<(), Ver
         .map_err(|_| VerifyError::BadSignature)
 }
 
+/// Domain tags for detached file signatures (#244): a signature for one kind
+/// of file never verifies as another, or as a command or keyring.
+pub const TEMPLATE_SIG_DOMAIN: &[u8] = b"ravn-template-v1\n";
+pub const POLICY_SIG_DOMAIN: &[u8] = b"ravn-policy-v1\n";
+
+/// Base64 Ed25519 signature over `domain ‖ data`.
+pub fn sign_detached(key: &SigningKey, domain: &[u8], data: &[u8]) -> String {
+    B64.encode(key.sign(&[domain, data].concat()).to_bytes())
+}
+
+/// Accept `sig_b64` when any key in `ring` signed `domain ‖ data`. An empty
+/// ring never verifies (fail closed).
+pub fn verify_detached(
+    ring: &Keyring,
+    domain: &[u8],
+    data: &[u8],
+    sig_b64: &str,
+) -> Result<(), VerifyError> {
+    let bytes = B64
+        .decode(sig_b64.trim())
+        .map_err(|_| VerifyError::BadEncoding)?;
+    let arr: [u8; 64] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| VerifyError::BadEncoding)?;
+    let sig = Signature::from_bytes(&arr);
+    let msg = [domain, data].concat();
+    if ring.keys.values().any(|k| k.verify(&msg, &sig).is_ok()) {
+        Ok(())
+    } else {
+        Err(VerifyError::BadSignature)
+    }
+}
+
 /// A set of trusted command-signing public keys, indexed by `kid` (#150).
 ///
 /// Agents and the actuator verify against a keyring rather than a single key, so
@@ -446,6 +480,45 @@ mod tests {
     use chrono::Duration;
     use ravn_core::{AgentId, ApprovalRef, Capability, CommandEnvelope, RiskTier};
     use uuid::Uuid;
+
+    #[test]
+    fn detached_signature_round_trips_and_rejects_tampering() {
+        let (a, b) = (generate_signing_key(), generate_signing_key());
+        let data = b"x = 1\n";
+        let sig = sign_detached(&a, TEMPLATE_SIG_DOMAIN, data);
+        let mut ring = Keyring::single(b.verifying_key());
+        ring.insert(a.verifying_key());
+        assert_eq!(
+            verify_detached(&ring, TEMPLATE_SIG_DOMAIN, data, &sig),
+            Ok(())
+        );
+        assert_eq!(
+            verify_detached(&ring, TEMPLATE_SIG_DOMAIN, b"x = 2\n", &sig),
+            Err(VerifyError::BadSignature)
+        );
+        assert_eq!(
+            verify_detached(&ring, POLICY_SIG_DOMAIN, data, &sig),
+            Err(VerifyError::BadSignature)
+        );
+        let only_b = Keyring::single(b.verifying_key());
+        assert_eq!(
+            verify_detached(&only_b, TEMPLATE_SIG_DOMAIN, data, &sig),
+            Err(VerifyError::BadSignature)
+        );
+        assert_eq!(
+            verify_detached(&Keyring::new(), TEMPLATE_SIG_DOMAIN, data, &sig),
+            Err(VerifyError::BadSignature)
+        );
+        assert_eq!(
+            verify_detached(&ring, TEMPLATE_SIG_DOMAIN, data, "!!"),
+            Err(VerifyError::BadEncoding)
+        );
+        let short = B64.encode([0u8; 63]);
+        assert_eq!(
+            verify_detached(&ring, TEMPLATE_SIG_DOMAIN, data, &short),
+            Err(VerifyError::BadEncoding)
+        );
+    }
 
     #[test]
     fn agent_tokens_are_random_lowercase_hex_with_stable_hashes() {

@@ -217,10 +217,26 @@ async fn main() -> anyhow::Result<()> {
     }
     let command_queue = std::sync::Arc::new(command::CommandQueue::new(pool.clone()));
 
+    // Template and policy signatures (#244): an offline key, never the command key.
+    let template_keys =
+        command::template_keyring(config.template_keys_dir.as_deref(), command_signer.kids())?;
+    match &template_keys {
+        Some(ring) => tracing::info!(
+            keys = ring.len(),
+            "templates and the policy file must be signed"
+        ),
+        None => tracing::warn!(
+            "RAVN_TEMPLATE_KEYS_DIR unset — templates and the policy file are not signature-checked"
+        ),
+    }
+
     // Curated remediation templates (#115): loaded once at startup.
     let templates = std::sync::Arc::new(
-        remediation::TemplateRegistry::load_dir(std::path::Path::new(&config.templates_dir))
-            .context("loading remediation templates")?,
+        remediation::TemplateRegistry::load_dir(
+            std::path::Path::new(&config.templates_dir),
+            template_keys.as_ref(),
+        )
+        .context("loading remediation templates")?,
     );
     // Durable remediation store (#143), backed by Postgres.
     let remediations = std::sync::Arc::new(
@@ -240,7 +256,7 @@ async fn main() -> anyhow::Result<()> {
     // global auto kill switch and the circuit breaker. With no policy file and
     // the kill switch off (the defaults), every match requires approval (P1).
     let policy_doc = match &config.policy.file {
-        Some(path) => policy::Policy::load_file(std::path::Path::new(path))
+        Some(path) => policy::Policy::load_file(std::path::Path::new(path), template_keys.as_ref())
             .context("loading remediation policy")?,
         None => {
             tracing::info!(

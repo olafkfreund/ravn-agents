@@ -62,6 +62,11 @@ pub struct Config {
     /// active key is trusted). Drop the old pubkey here when rotating, remove it
     /// after the window.
     pub command_previous_keys_dir: Option<String>,
+    /// Public keys (one base64 key per file) trusted to sign the templates and
+    /// the policy file (#244). `RAVN_TEMPLATE_KEYS_DIR`. Set → every template and
+    /// the policy file need a valid `<file>.sig`, or the start fails; unset →
+    /// not checked (a warning).
+    pub template_keys_dir: Option<String>,
     /// Directory of curated remediation templates (#115). `RAVN_TEMPLATES_DIR`,
     /// default `templates`. Missing dir → no proposals.
     pub templates_dir: String,
@@ -444,6 +449,7 @@ impl Config {
         let oidc = Self::oidc_from_env(&token)?;
         let command_key_path = token("RAVN_COMMAND_KEY");
         let command_previous_keys_dir = token("RAVN_COMMAND_PREVIOUS_KEYS_DIR");
+        let template_keys_dir = token("RAVN_TEMPLATE_KEYS_DIR");
         let templates_dir = token("RAVN_TEMPLATES_DIR").unwrap_or_else(|| "templates".to_string());
         let command_ttl_secs = std::env::var("RAVN_COMMAND_TTL_SECS")
             .ok()
@@ -536,6 +542,7 @@ impl Config {
             oidc,
             command_key_path,
             command_previous_keys_dir,
+            template_keys_dir,
             templates_dir,
             command_ttl_secs,
             proposal_ttl_secs,

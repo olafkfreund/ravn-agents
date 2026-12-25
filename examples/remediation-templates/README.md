@@ -101,6 +101,29 @@ kill switch and the blast-radius limits (#229: breaker, fleet and group caps)
 are not simulated, and rules scoped by host labels (#230) see no labels. Sample events for
 the shipped templates are in `templates/fixtures/`.
 
+## Sign templates and the policy
+
+With `RAVN_TEMPLATE_KEYS_DIR` set on the control plane (#244), every template
+and the policy file need a `<file>.sig` from a trusted offline key, or the start
+fails. Make the key and sign on an offline host; the key is never the command
+key:
+
+```bash
+# On an offline host: make the key; the public key goes to stdout.
+ravn-server templates keygen offline.key > keys/offline.pub
+# Sign every template, and the policy file with its own command.
+ravn-server templates sign offline.key templates/*.toml
+ravn-server templates sign-policy offline.key policy.toml
+```
+
+Put `keys/offline.pub` in the directory `RAVN_TEMPLATE_KEYS_DIR` names; the
+server's user must not be able to write to it. Check the signatures before you
+ship with
+`ravn-server templates test <dir> <event.json> --policy policy.toml --keys keys`.
+Without `--keys` the dry-run does not check signatures and says so on stderr.
+To rotate the key, add the new public key, re-sign every file, then remove the
+old public key.
+
 ## Files here
 
 | File | Source | Tier | Action |

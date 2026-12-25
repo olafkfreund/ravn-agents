@@ -30,7 +30,8 @@ path = "src/bin/ravn-k8s-executor.rs"
 
 [dependencies]
 ravn-core.workspace = true
-# The executor's enrollment and command pull loop, shared with ravnd (#179).
+# The executor's enrollment and command pull loop (#179) and the publishers'
+# outbox and drain (#202), shared with ravnd.
 ravn-agent = { path = "../ravn-agent" }
 # Re-use the command-handling logic (precondition/verify/rollback) from the
 # host actuator crate. The host-only executor types (SystemctlExecutor, serve)

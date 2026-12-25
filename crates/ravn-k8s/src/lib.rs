@@ -12,7 +12,9 @@
 //!
 //! All three reuse [`config`] (env-driven settings) and classify with
 //! `ravn_core::kube_severity_for_reason` so signals stay consistent across
-//! sources.
+//! sources. The controller and the node-agent queue every event in the outbox
+//! they share with `ravnd` (`ravn_agent::buffer`) until the control plane has
+//! it ([`publish`], #202).
 
 pub mod config;
 pub mod executor;

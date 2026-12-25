@@ -3,7 +3,7 @@
 //! existing ingestion (`ravn.messages.*`) picks them up unchanged (#22).
 
 use anyhow::Context;
-use ravn_core::{AgentId, Message};
+use ravn_core::Message;
 
 /// Read `NATS_USER` and `NATS_PASSWORD` (or `NATS_PASSWORD_FILE`); both or neither.
 fn nats_auth(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<(String, String)>> {
@@ -41,27 +41,30 @@ pub fn connect_options() -> anyhow::Result<async_nats::ConnectOptions> {
     })
 }
 
-/// A connected outbound NATS publisher bound to the agent's subject.
+/// A connected outbound NATS publisher; each message goes out on the subject of
+/// its own `agent_id`.
 pub struct NatsPublisher {
     client: async_nats::Client,
-    subject: String,
 }
 
 impl NatsPublisher {
     /// Connect to NATS, retrying the initial connect with backoff.
-    pub async fn connect(url: &str, agent_id: AgentId) -> anyhow::Result<Self> {
+    pub async fn connect(url: &str) -> anyhow::Result<Self> {
         let client = connect_options()?
             .connect(url)
             .await
             .with_context(|| format!("connecting to NATS at {url}"))?;
-        Ok(Self { client, subject: format!("ravn.messages.{}", agent_id.0) })
+        Ok(Self { client })
     }
 
     /// Publish a message and flush, so it leaves the process before we move on.
     pub async fn publish(&self, message: &Message) -> anyhow::Result<()> {
         let payload = serde_json::to_vec(message).context("serializing message")?;
+        // The server binds the subject to the payload's agent_id (#178), and a
+        // queued message may carry an earlier container's id.
+        let subject = format!("ravn.messages.{}", message.event.agent_id.0);
         self.client
-            .publish(self.subject.clone(), payload.into())
+            .publish(subject, payload.into())
             .await
             .context("publishing to NATS")?;
         self.client.flush().await.context("flushing NATS")?;
@@ -164,5 +167,52 @@ mod tests {
             assert!(!msg.contains("super-secret-value"), "error must not leak password");
             assert!(!msg.contains("file-secret"), "error must not leak password from file");
         }
+    }
+
+    #[tokio::test]
+    async fn nats_publishes_on_the_payloads_own_id() {
+        use ravn_core::{AgentId, Event, JournaldPayload, Payload, Severity};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("nats://{}", listener.local_addr().unwrap());
+        // Ignores the client's CONNECT line; returns the subject of the first PUB.
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(b"INFO {\"max_payload\":1048576}\r\n").await.unwrap();
+            let (read, mut write) = sock.into_split();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line == "PING" {
+                    write.write_all(b"PONG\r\n").await.unwrap();
+                } else if let Some(rest) = line.strip_prefix("PUB ") {
+                    return rest.split(' ').next().unwrap().to_string();
+                }
+            }
+            panic!("no PUB received");
+        });
+
+        // Queued by an earlier container, so its id is not the running one.
+        let now = chrono::Utc::now();
+        let message = Message::new(Event {
+            id: uuid::Uuid::now_v7(),
+            occurred_at: now,
+            observed_at: now,
+            agent_id: AgentId(uuid::Uuid::now_v7()),
+            host: "h".into(),
+            severity: Severity::Warning,
+            title: "t".into(),
+            category_hints: vec![],
+            payload: Payload::Journald(JournaldPayload { message: "m".into(), ..Default::default() }),
+        });
+        let publisher = NatsPublisher::connect(&url).await.unwrap();
+        publisher.publish(&message).await.unwrap();
+
+        let want = format!("ravn.messages.{}", message.event.agent_id.0);
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, want, "a queued message must go out on its own id");
     }
 }

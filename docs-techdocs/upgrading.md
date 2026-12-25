@@ -6,6 +6,30 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Kubernetes agents queue events ([#202](https://github.com/olafkfreund/ravn-agents/issues/202))
+
+Upgrade the **server before the agents** (`ravn-server` marks 400/413/422
+rejections on `/ingest` so publishers can drop malformed events instead of
+retrying them):
+
+- Apply the updated Helm chart or Kubernetes manifests with the new image so
+  both `ravn-controller` and `ravn-node-agent` mount the `outbox` `emptyDir`
+  volume (`128Mi`) at `/var/lib/ravn` and set
+  `RAVN_BUFFER_PATH=/var/lib/ravn/outbox.db`. Without the volume, the agents
+  fall back to an in-memory queue and log a warning.
+- The queue is lost when the pod is deleted or rescheduled.
+- NATS mode stays at-most-once: an entry leaves the queue once it is written
+  to the NATS connection, so a NATS server that fails before reading it, or a
+  failure past the NATS server, still loses the event.
+- After an outage, queued events can arrive out of order; each keeps its own
+  `occurred_at`.
+- When the outbox exceeds `RAVN_BUFFER_MAX` (`10000`), the oldest entries are
+  dropped with a warning.
+- Agent logs now say `queued` instead of `published` when an event enters the
+  outbox.
+- Without `RAVN_CONTROLLER_ID` (`clusterAgentId`), an event queued before a
+  container restart arrives under the previous container's generated id.
+
 ## Outbox-first event delivery ([#190](https://github.com/olafkfreund/ravn-agents/issues/190))
 
 Upgrade the **server before the agents**:
@@ -16,7 +40,8 @@ Upgrade the **server before the agents**:
 - HTTP publishing is acknowledged after storage and retried; `nats://` and
   `ws://` remain at-most-once (the flush, or the socket write, is the only
   signal, and a failed insert drops the event), and `ravn-k8s` publishers do
-  not retry.
+  not retry *(changed by #202: `ravn-k8s` now queues and retries via the
+  outbox)*.
 - When the outbox exceeds `RAVN_BUFFER_MAX` (10000), the oldest entries are
   dropped with a warning.
 

@@ -69,8 +69,14 @@ spec:
             {{- toYaml .Values.nodeAgent.resources | nindent 12 }}
           volumeMounts:
             {{- include "ravn.tokenVolumeMount" . | nindent 12 }}
+            - name: outbox
+              mountPath: /var/lib/ravn
       volumes:
         {{- include "ravn.tokenVolume" . | nindent 8 }}
+        # Queue for undelivered events; lost when the pod is deleted.
+        - name: outbox
+          emptyDir:
+            sizeLimit: 128Mi
       {{- with .Values.nodeAgent.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

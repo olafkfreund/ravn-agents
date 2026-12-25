@@ -103,14 +103,12 @@ pub async fn run(
             }
             WatchEvent::Apply(node) => {
                 for message in reconcile(&mut active, &node, agent_id, &host, true) {
-                    match publisher.publish(&message).await {
-                        Ok(()) => tracing::info!(
-                            severity = ?message.event.severity,
-                            title = %message.event.title,
-                            "published node signal"
-                        ),
-                        Err(error) => tracing::warn!(%error, "failed to publish node signal"),
-                    }
+                    publisher.publish(&message).await;
+                    tracing::info!(
+                        severity = ?message.event.severity,
+                        title = %message.event.title,
+                        "queued node signal"
+                    );
                 }
             }
             _ => {}

@@ -24,6 +24,11 @@ ServiceAccount token (audience `ravn`). The control plane validates the token
 against the cluster's OIDC JWKS, with a Kubernetes TokenReview fallback for
 environments where the JWKS endpoint is not reachable externally.
 
+Both pods also mount an `emptyDir` volume (`outbox`, `sizeLimit: 128Mi`) at
+`/var/lib/ravn` and set `RAVN_BUFFER_PATH=/var/lib/ravn/outbox.db` so events
+raised during a control-plane outage or container restart are queued locally
+and retried. The queue is lost if the pod is deleted or rescheduled.
+
 ## Prerequisites
 
 - Kubernetes 1.21+ (projected ServiceAccount token API stable from 1.21)
@@ -239,7 +244,8 @@ this mode (no JWKS URL required when running in-cluster).
   cluster-admin, no `secrets` access.
 - **Tight securityContext** — `runAsNonRoot`, `readOnlyRootFilesystem`,
   `allowPrivilegeEscalation: false`, all capabilities dropped, seccomp
-  `RuntimeDefault`.
+  `RuntimeDefault`. The only writable path is the `outbox` `emptyDir` volume
+  (`sizeLimit: 128Mi`) mounted at `/var/lib/ravn`.
 - **No hostPath / no privileged access** by default. The optional journald /
   container-stdout taps described in the design (#56) are intentionally absent;
   they would add a tightly-scoped read-only hostPath and are left for a future
@@ -344,6 +350,19 @@ kubectl apply -f deploy/k8s/gitops/flux-helmrelease.yaml
 - Verify the credential used for `RAVN_INGEST_TOKENREVIEW_TOKEN` has
   `system:auth-delegator` RBAC. Check with:
   `kubectl auth can-i create tokenreviews --as=system:serviceaccount:ravn-system:ravn-controller`.
+
+**`outbox unavailable; using memory` in agent logs:**
+- The agent could not open `RAVN_BUFFER_PATH` (for example, the `outbox`
+  `emptyDir` volume is missing on a `readOnlyRootFilesystem` pod) and fell back
+  to an in-memory queue. Queued events will not survive a container restart.
+
+**`outbox full; dropped oldest` in agent logs:**
+- The outbox reached `RAVN_BUFFER_MAX` (default `10000`) while the control
+  plane was unreachable, so the oldest queued entries were evicted to make
+  room for new ones. The `outbox` volume is fixed at `128Mi`: 10000 entries of
+  2 KB take about 42 MB. A much higher `RAVN_BUFFER_MAX` can fill it; the
+  kubelet then evicts the pod and the queue is lost. The in-memory fall-back
+  counts against the container's memory limit instead.
 
 ## See also
 

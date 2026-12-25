@@ -6,21 +6,18 @@
 //! (epic #3) hang off this. For now the daemon emits one startup event so the
 //! agent → server → store thread is demonstrable end to end.
 
-mod buffer;
 mod config;
 mod detection;
 mod transport;
 
-use ravn_agent::{enrollment, inference, remediation};
+use ravn_agent::{buffer, enrollment, inference, remediation};
 
-use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use tokio::sync::Notify;
-use tokio::time::MissedTickBehavior;
 use ravn_core::{AgentId, Event, Heartbeat, JournaldPayload, Message, Payload, Severity};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 use uuid::Uuid;
@@ -93,18 +90,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Outbox (#21, #190): every message is stored here before it is published,
     // so it is opened before the transport connects.
-    let buffer = Arc::new(match buffer::Buffer::open(&config.buffer_path, config.buffer_max) {
-        Ok(buffer) => buffer,
-        Err(error) => {
-            tracing::warn!(%error, path = %config.buffer_path, "outbox unavailable; using memory");
-            buffer::Buffer::open(":memory:", config.buffer_max)?
-        }
-    });
-    if let Ok(n) = buffer.len() {
-        if n > 0 {
-            tracing::info!(buffered = n, "outbox has pending events");
-        }
-    }
+    let buffer = Arc::new(buffer::Buffer::open_or_memory(&config.buffer_path, config.buffer_max)?);
     let wake = Arc::new(Notify::new());
 
     let transport = Arc::new(
@@ -202,90 +188,15 @@ fn spawn_remediation(config: &Config, agent_token: Option<String>) {
     ));
 }
 
-/// Put a message in the outbox and wake the drain. If the write itself fails
-/// (full disk), publish it directly, once. That publish is awaited, so a broken
-/// outbox slows the caller instead of piling up tasks.
+/// Put a message in the outbox and wake the drain; see [`buffer::queue`].
 async fn queue(buffer: &buffer::Buffer, wake: &Notify, transport: &Transport, message: &Message) {
-    match buffer.enqueue(message) {
-        Ok(()) => wake.notify_one(),
-        Err(error) => {
-            tracing::error!(%error, event_id = %message.event.id, "outbox write failed; publishing directly");
-            if let Err(error) = transport.publish(message).await {
-                tracing::error!(%error, event_id = %message.event.id, "direct publish failed; event lost");
-            }
-        }
-    }
-}
-
-/// Publish the outbox, continuing after the first `skip` entries, so a refused
-/// entry never blocks the queue. An entry is removed only once published.
-/// A refused entry is passed over; an unreachable server ends the pass. Returns
-/// `false` when the caller should back off: unreachable, or nothing delivered.
-async fn drain<F, Fut>(buffer: &buffer::Buffer, skip: &mut usize, mut publish: F) -> bool
-where
-    F: FnMut(Message) -> Fut,
-    Fut: Future<Output = anyhow::Result<()>>,
-{
-    let (mut delivered, mut failed) = (false, false);
-    loop {
-        let batch = match buffer.drain_batch(*skip, 100) {
-            Ok(batch) if batch.is_empty() => return delivered || !failed,
-            Ok(batch) => batch,
-            Err(error) => {
-                tracing::warn!(%error, "outbox read failed");
-                return false;
-            }
-        };
-        for (id, stored, message) in batch {
-            if let Err(error) = publish(message).await {
-                *skip += 1;
-                failed = true;
-                tracing::warn!(%error, event_id = %id, "publish failed; kept in outbox");
-                if error.is::<transport::Refused>() {
-                    continue;
-                }
-                return false;
-            }
-            delivered = true;
-            // Skip it too, or a delete that keeps failing resends it every second.
-            if let Err(error) = buffer.delete(&id, &stored) {
-                *skip += 1;
-                tracing::warn!(%error, event_id = %id, "outbox delete failed");
-            }
-        }
-    }
-}
-
-/// The only publish path: drain on every wake-up; the tick retries the skipped
-/// entries.
-async fn drain_loop<F, Fut>(buffer: &buffer::Buffer, wake: &Notify, retry_every: Duration, mut publish: F)
-where
-    F: FnMut(Message) -> Fut,
-    Fut: Future<Output = anyhow::Result<()>>,
-{
-    let mut tick = tokio::time::interval(retry_every);
-    // Ticks missed during an outage must not fire back to back.
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut skip = 0;
-    loop {
-        if drain(buffer, &mut skip, &mut publish).await {
-            tokio::select! {
-                _ = wake.notified() => {}
-                _ = tick.tick() => skip = 0,
-            }
-        } else {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    }
+    buffer::queue(buffer, wake, message, || transport.publish(message)).await;
 }
 
 fn spawn_drain(transport: Arc<Transport>, buffer: Arc<buffer::Buffer>, wake: Arc<Notify>) {
-    tokio::spawn(async move {
-        drain_loop(&buffer, &wake, Duration::from_secs(10), |message| {
-            let transport = transport.clone();
-            async move { transport.publish(&message).await }
-        })
-        .await;
+    buffer::spawn_drain(buffer, wake, move |message| {
+        let transport = transport.clone();
+        async move { transport.publish(&message).await }
     });
 }
 
@@ -592,6 +503,7 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ravn_agent::buffer::{drain, drain_loop};
     use ravn_core::{Explanation, FailedUnitPayload, JournaldPayload, Source};
 
     fn ev(severity: Severity, payload: Payload) -> Event {

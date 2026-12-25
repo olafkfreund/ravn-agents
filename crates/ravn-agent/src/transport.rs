@@ -15,18 +15,9 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
-/// The server answered and did not store this payload. Any other publish error,
-/// including a gateway's 502 or 504, means the server was not reached.
-#[derive(Debug)]
-pub struct Refused(pub String);
-
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Refused {}
+// Only the tests name it; publishing judges answers through `buffer::ack`.
+#[cfg(test)]
+pub use ravn_agent::buffer::Refused;
 
 /// A connected outbound transport.
 pub enum Transport {
@@ -137,25 +128,7 @@ impl HttpTransport {
             .send()
             .await
             .with_context(|| format!("POST {url}"))?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::ACCEPTED {
-            return Ok(());
-        }
-        // Only ravn-server's own rejection can never succeed. A proxy's 400 or
-        // 413 (wrong port, body limit) must keep the alarm buffered.
-        if matches!(status.as_u16(), 400 | 413 | 422)
-            && resp.headers().contains_key("x-ravn-publish")
-        {
-            tracing::error!(status = %status, url, "control plane rejected payload; dropping");
-            return Ok(());
-        }
-        let failure = format!("POST {url} failed ({status})");
-        // A gateway that cannot reach the server. 503 is the server's own
-        // per-entry insert failure, so it stays a refusal.
-        if matches!(status.as_u16(), 502 | 504) {
-            anyhow::bail!(failure);
-        }
-        Err(Refused(failure).into())
+        ravn_agent::buffer::ack(url, &resp)
     }
 }
 

@@ -1,18 +1,23 @@
-# Default values for the Ravn agents Helm chart.
+# Default values for the Ravn Helm chart.
 # Override with --set or a custom values file.
 #
-# Quick-start (external control plane, the default design D2):
+# Quick-start (agents only, against an external control plane):
 #   helm install ravn deploy/helm/ravn \
 #     --namespace ravn-system --create-namespace \
 #     --set controlPlane.ingestUrl=https://ravn-cp.example.com/ingest \
 #     --set cluster=prod-eu
 #
-# Quick-start (in-cluster control plane — both agents and server in same cluster):
-#   helm install ravn deploy/helm/ravn \
-#     --namespace ravn-system --create-namespace \
-#     --set controlPlane.mode=inCluster \
-#     --set controlPlane.ingestUrl=http://ravn-server.ravn-system.svc:8080/ingest \
-#     --set cluster=prod-eu
+# Quick-start (the whole product: server, NATS, portal and agents in one
+# release). Create the two Secrets first; the chart never creates one:
+#   kubectl -n ravn-system create secret generic ravn-db \
+#     --from-literal=DATABASE_URL=postgres://user:pass@db:5432/ravn
+#   kubectl -n ravn-system create secret generic ravn-auth \
+#     --from-literal=admin-token=$(openssl rand -hex 32)
+#   helm install ravn deploy/helm/ravn --namespace ravn-system \
+#     --set server.enabled=true \
+#     --set server.database.existingSecret=ravn-db \
+#     --set server.auth.existingSecret=ravn-auth \
+#     --set portal.enabled=true --set cluster=prod-eu
 
 # ---------------------------------------------------------------------------
 # Namespace
@@ -31,6 +36,7 @@ image:
   # Override to a registry mirror or a SHA-pinned digest for production.
   repository: ghcr.io/olafkfreund/ravn-k8s
   tag: "0.2.0"
+  # Applies to every container the chart runs (server, NATS and portal too).
   pullPolicy: IfNotPresent
 
 # Optional image pull secrets (e.g. for a private registry).
@@ -41,13 +47,10 @@ imagePullSecrets: []
 # Control plane connectivity
 # ---------------------------------------------------------------------------
 controlPlane:
-  # mode: "external" (default) — control plane runs outside this cluster.
-  # mode: "inCluster"           — control plane runs inside this cluster.
-  # In either case, set ingestUrl to the full HTTP/HTTPS /ingest endpoint.
-  mode: external
-
   # Authenticated HTTP ingest endpoint. The agents POST events here using their
   # projected ServiceAccount token as a Bearer credential.
+  # Ignored when server.enabled=true: the agents then use the in-cluster
+  # server at http://ravn-server.<namespace>.svc:8080/ingest.
   # Required — the chart renders a validation error if this is the example value
   # and you attempt a real deploy (catch it early with: helm template … | grep placeholder).
   ingestUrl: "https://ravn-control-plane.example.com/ingest"
@@ -193,11 +196,170 @@ executor:
   extraEnv: []
 
 # ---------------------------------------------------------------------------
+# Control-plane server (opt-in)
+# ---------------------------------------------------------------------------
+# Runs ravn-server (API, ingest, /metrics) as one Deployment and ClusterIP
+# Service named ravn-server on port 8080. Off by default, so agent-only
+# installs render exactly as before. With the controller or node-agent also
+# enabled, the chart points them at this server and sets up ingest auth:
+# Kubernetes TokenReview through a ClusterRoleBinding to the built-in
+# system:auth-delegator ClusterRole, and an allowlist naming the agents'
+# ServiceAccounts.
+server:
+  enabled: false
+
+  image:
+    repository: ghcr.io/olafkfreund/ravn-server
+    # Defaults to the chart appVersion.
+    tag: ""
+
+  database:
+    # Required: an existing Secret holding the Postgres URL.
+    existingSecret: ""
+    key: DATABASE_URL
+
+  # API auth is always on; the chart has no value that turns it off.
+  # Set auth.existingSecret, or oidc.issuer, or both; rendering fails
+  # with neither.
+  auth:
+    # Existing Secret with the bearer token(s), mounted read-only.
+    existingSecret: ""
+    adminTokenKey: admin-token
+    # Optional key for a read-only viewer token.
+    viewerTokenKey: ""
+
+  # Portal OIDC sign-in. With an issuer, jwksUrl and audience are required.
+  oidc:
+    issuer: ""
+    jwksUrl: ""
+    clientId: ""
+    audience: ""
+    adminGroup: ""
+    viewerGroup: ""
+
+  # Ed25519 key that signs remediation commands. Unset: the server makes a
+  # throwaway key at each start, so enrolled executors stop trusting it
+  # after a restart. Set it before you enable the executor.
+  commandKey:
+    existingSecret: ""
+    key: command.key
+
+  # ConfigMap of curated remediation templates, mounted at
+  # /etc/ravn/templates. Unset: no templates, so the server detects and
+  # explains but proposes no remediation.
+  templatesConfigMap: ""
+
+  # The server saves the portal's Settings page (inference and knowledge
+  # settings, including their tokens) to settings.json in /var/lib/ravn.
+  # Unset: an emptyDir, so the settings are lost when the pod is replaced
+  # (every upgrade). Name an existing ReadWriteOnce PVC to keep them.
+  persistence:
+    existingClaim: ""
+
+  # Comma-separated browser origins allowed by CORS. Empty (CORS off) is
+  # right when the portal serves the UI from the same origin. The server
+  # refuses wildcards.
+  corsOrigins: ""
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+  # Extra env, e.g. RAVN_INFERENCE_ENDPOINT. With in-cluster agents on, the
+  # chart already sets RAVN_INGEST_ALLOW and RAVN_INGEST_AUDIENCE; an entry
+  # here with the same name would replace them.
+  extraEnv: []
+
+# ---------------------------------------------------------------------------
+# NATS (used only when server.enabled=true)
+# ---------------------------------------------------------------------------
+nats:
+  # true: a nats-server sidecar in the server pod, listening on 127.0.0.1
+  # only, with no Service, so nothing outside the pod can reach it.
+  # false: use the external NATS at nats.url (required then).
+  enabled: true
+
+  image:
+    repository: docker.io/library/nats
+    tag: "2.15.4-alpine"
+
+  # External NATS URL, e.g. nats://nats.example.svc:4222.
+  url: ""
+
+  auth:
+    # Optional existing Secret with keys `user` and `password` for an
+    # external NATS.
+    existingSecret: ""
+
+# ---------------------------------------------------------------------------
+# Portal (opt-in)
+# ---------------------------------------------------------------------------
+# The web UI: nginx serving the built portal and proxying /api/, /auth/config,
+# /openapi.json and /ws/ to the server. Deployment and ClusterIP Service
+# ravn-portal on port 8080; no Ingress (add your own, or port-forward).
+# Runs as nginx's uid 101 on a read-only root filesystem.
+portal:
+  enabled: false
+
+  image:
+    # Built from docker/portal.Dockerfile.
+    repository: ghcr.io/olafkfreund/ravn-portal
+    tag: ""   # defaults to the chart appVersion
+
+  # Where nginx proxies the API. The Service must exist when nginx starts;
+  # with server.enabled=false, rendering fails until you change it.
+  upstream: "http://ravn-server:8080"
+
+  resources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+    limits:
+      cpu: 200m
+      memory: 64Mi
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+# ---------------------------------------------------------------------------
+# Monitoring (each needs server.enabled)
+# ---------------------------------------------------------------------------
+# The dashboard and rules are also plain files in the chart:
+# dashboards/ravn-control-plane.json and rules/ravn-alerts.yaml. Both assume
+# the scrape job is named "ravn-server", which the ServiceMonitor gives (the
+# Service's name). With your own scrape config, name the job ravn-server.
+metrics:
+  serviceMonitor:
+    # Prometheus Operator ServiceMonitor for /metrics (needs its CRD).
+    enabled: false
+    interval: 30s
+  prometheusRule:
+    # Prometheus Operator PrometheusRule with rules/ravn-alerts.yaml.
+    enabled: false
+  grafanaDashboard:
+    # ConfigMap labelled grafana_dashboard: "1" for the Grafana sidecar.
+    enabled: false
+  # Extra labels on the three objects, for Prometheus or Grafana selectors.
+  labels: {}
+
+# ---------------------------------------------------------------------------
 # Service account
 # ---------------------------------------------------------------------------
 serviceAccount:
-  # Create ServiceAccounts for each enabled component. Set to false only if you
-  # manage ServiceAccounts externally and supply the names below.
+  # Create ServiceAccounts for each enabled component (ravn-controller,
+  # ravn-node-agent, ravn-executor, ravn-server). Set to false only if you
+  # manage ServiceAccounts with those names externally.
   create: true
   annotations: {}
 

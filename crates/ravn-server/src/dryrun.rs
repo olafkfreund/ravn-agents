@@ -1,0 +1,232 @@
+//! `ravn-server templates test` (#235): run a fixture event through the
+//! templates offline — match, parameters, policy decision and the exact steps
+//! approval would sign — with no database, NATS, signing key or network.
+
+use std::path::Path;
+
+use anyhow::Context;
+use serde_json::{json, Value};
+
+use crate::policy::{BlastLimits, Policy, PolicyDecision, PolicyEngine, Target};
+use crate::remediation::{event_field, preview_steps, resolve_params, TemplateRegistry};
+
+const USAGE: &str =
+    "usage: ravn-server templates test <dir> <event.json> [--policy <file>] [--auto]";
+
+/// Entry point for `ravn-server templates ...`; exits 1 when no proposal would be made.
+pub fn main(args: Vec<String>) -> anyhow::Result<()> {
+    let mut rest = args.iter().map(String::as_str);
+    if rest.next() != Some("test") {
+        anyhow::bail!("{USAGE}");
+    }
+    let (mut positional, mut policy, mut auto) = (Vec::new(), None, false);
+    while let Some(arg) = rest.next() {
+        match arg {
+            "--auto" => auto = true,
+            "--policy" => policy = Some(rest.next().context(USAGE)?),
+            a if a.starts_with('-') => anyhow::bail!("unknown flag {a}\n{USAGE}"),
+            a => positional.push(a),
+        }
+    }
+    let [dir, event] = positional[..] else {
+        anyhow::bail!("{USAGE}");
+    };
+    let out = run(
+        Path::new(dir),
+        Path::new(event),
+        policy.map(Path::new),
+        auto,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    if !proposes(&out) {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Whether the server would record or execute a proposal for this output.
+fn proposes(out: &Value) -> bool {
+    !out["template"].is_null() && out["policy"] != "forbid"
+}
+
+/// Build the dry-run report for one event.
+fn run(dir: &Path, event: &Path, policy: Option<&Path>, auto: bool) -> anyhow::Result<Value> {
+    // The loaders turn a missing path into an empty default; here that would hide a typo.
+    if !dir.is_dir() {
+        anyhow::bail!("templates directory {} not found", dir.display());
+    }
+    let policy = match policy {
+        Some(p) if !p.is_file() => anyhow::bail!("policy file {} not found", p.display()),
+        Some(p) => Policy::load_file(p)?,
+        None => Policy::default(),
+    };
+    let registry = TemplateRegistry::load_dir(dir)?;
+    let text =
+        std::fs::read_to_string(event).with_context(|| format!("reading {}", event.display()))?;
+    let event: ravn_core::Event =
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", event.display()))?;
+
+    let Some(template) = registry.match_event(&event) else {
+        return Ok(json!({ "template": null }));
+    };
+    let params = resolve_params(template, &event)?;
+    // Blast-radius limits (#229) live in Postgres and are not simulated here.
+    let engine = PolicyEngine::new(policy, auto, BlastLimits::default());
+    // Host labels live in the control plane's database; the dry-run has none (#230).
+    let labels = std::collections::BTreeMap::new();
+    let target = Target {
+        host: &event.host,
+        template_id: &template.id,
+        namespace: event_field(&event, "payload.namespace"),
+        labels: &labels,
+    };
+    let decision = engine.evaluate(&target, template.risk_tier);
+    let preview = preview_steps(template, &params)?;
+    Ok(json!({
+        "template": {
+            "id": template.id,
+            "version": template.version,
+            "title": template.title,
+            "risk_tier": template.risk_tier,
+        },
+        "params": params,
+        "policy": match decision {
+            PolicyDecision::Auto => "auto",
+            PolicyDecision::Approve => "approve",
+            PolicyDecision::Forbid => "forbid",
+        },
+        "note": "freeze, the stored kill switch and the blast-radius limits (breaker, fleet and group caps) are not simulated; rules scoped by host labels see no labels",
+        "preconditions": preview.preconditions,
+        "steps": preview.steps,
+        "verify": preview.verify,
+        "rollback": preview.rollback,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn repo(p: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(p)
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        repo(&format!("templates/fixtures/{name}.event.json"))
+    }
+
+    fn test(event: &Path, policy: Option<&Path>, auto: bool) -> Value {
+        run(&repo("templates"), event, policy, auto).unwrap()
+    }
+
+    #[test]
+    fn dryrun_fixtures_match_their_templates() {
+        let pairs = [
+            ("failed-unit-nginx", "failed-unit-restart"),
+            ("k8s-pod-crashloop", "k8s-pod-restart"),
+            ("k8s-pod-backoff", "k8s-pod-log-restart"),
+        ];
+        for (fixture_name, id) in pairs {
+            let out = test(&fixture(fixture_name), None, false);
+            assert_eq!(out["template"]["id"], id, "{fixture_name}");
+            assert_eq!(out["policy"], "approve", "default policy");
+            assert!(proposes(&out));
+        }
+        // Every shipped template needs a fixture above (D3).
+        for entry in std::fs::read_dir(repo("templates")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            let tpl: toml::Value =
+                toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let id = tpl["id"].as_str().unwrap();
+            assert!(
+                pairs.iter().any(|(_, i)| *i == id),
+                "{} has no fixture in templates/fixtures",
+                path.display()
+            );
+        }
+        let out = test(&fixture("failed-unit-nginx"), None, false);
+        assert_eq!(out["params"]["unit"], "nginx.service");
+        assert_eq!(out["steps"][0]["capability"], "reset_failed");
+        assert_eq!(out["steps"][1]["unit"], "nginx.service");
+    }
+
+    #[test]
+    fn dryrun_policy_auto_and_forbid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = tmp.path().join("policy.toml");
+        let event = fixture("failed-unit-nginx");
+
+        std::fs::write(&policy, "[[rule]]\ntier = \"safe\"\ndecision = \"auto\"\n").unwrap();
+        assert_eq!(test(&event, Some(&policy), true)["policy"], "auto");
+        // Kill switch off: auto falls back to approval, as on the server.
+        assert_eq!(test(&event, Some(&policy), false)["policy"], "approve");
+
+        std::fs::write(
+            &policy,
+            "[[rule]]\ntier = \"safe\"\ndecision = \"forbid\"\n",
+        )
+        .unwrap();
+        let out = test(&event, Some(&policy), true);
+        assert_eq!(out["policy"], "forbid");
+        assert!(!proposes(&out), "forbid makes no proposal");
+    }
+
+    #[test]
+    fn dryrun_no_match_is_no_proposal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let event = tmp.path().join("node.json");
+        let mut v: Value =
+            serde_json::from_str(&std::fs::read_to_string(fixture("failed-unit-nginx")).unwrap())
+                .unwrap();
+        v["payload"] = json!({ "kind": "kube_node", "node": "n1", "condition": "Ready" });
+        std::fs::write(&event, v.to_string()).unwrap();
+        let out = test(&event, None, false);
+        assert_eq!(out, json!({ "template": null }));
+        assert!(!proposes(&out));
+    }
+
+    #[test]
+    fn dryrun_missing_paths_are_errors() {
+        let event = fixture("failed-unit-nginx");
+        let err = run(&repo("no-such-dir"), &event, None, false).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+        let err = run(
+            &repo("templates"),
+            &event,
+            Some(&repo("no-such-policy.toml")),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("policy file"), "{err}");
+    }
+
+    #[test]
+    fn dryrun_args_are_strict() {
+        assert!(main(vec![]).is_err());
+        assert!(main(vec!["test".into(), "a".into()]).is_err());
+        assert!(main(vec![
+            "test".into(),
+            "a".into(),
+            "b".into(),
+            "--bogus".into()
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn dryrun_server_ignores_fixtures_dir() {
+        assert!(repo("templates/fixtures").is_dir());
+        let reg = TemplateRegistry::load_dir(&repo("templates")).unwrap();
+        for id in [
+            "failed-unit-restart",
+            "k8s-pod-restart",
+            "k8s-pod-log-restart",
+        ] {
+            assert!(reg.get(id).is_some(), "{id}");
+        }
+    }
+}

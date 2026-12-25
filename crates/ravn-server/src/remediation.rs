@@ -33,7 +33,7 @@ use uuid::Uuid;
 use crate::command::CommandSigner;
 use crate::db::{self, Decided, ResultOutcome, Transition};
 use crate::notify::{Kind, Notification};
-use crate::policy::{BlastLimits, Hold, PolicyDecision};
+use crate::policy::{BlastLimits, Hold, PolicyDecision, Target};
 
 // ---------------------------------------------------------------------------
 // Typed field accessor (#151)
@@ -479,6 +479,59 @@ pub fn build_command(
     Ok(env)
 }
 
+/// The resolved actions of a proposal, exactly as [`build_command`] would put
+/// them in the signed envelope — shown before approval and by the dry-run CLI.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct StepPreview {
+    pub preconditions: Vec<ravn_core::Condition>,
+    pub steps: Vec<ravn_core::Capability>,
+    pub verify: Option<ravn_core::Verify>,
+    pub rollback: ravn_core::Rollback,
+}
+
+/// Resolve a template's actions against `params` without signing. Mirrors the
+/// resolution in [`build_command`] (kept separate so signing code stays
+/// untouched); `preview_matches_signed_command_for_every_template` pins them.
+pub fn preview_steps(
+    template: &Template,
+    params: &BTreeMap<String, String>,
+) -> anyhow::Result<StepPreview> {
+    let steps = template
+        .steps
+        .iter()
+        .map(|c| c.resolve(params))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!("resolving steps: {e}"))?;
+    let preconditions = template
+        .preconditions
+        .iter()
+        .map(|c| {
+            Ok(ravn_core::Condition {
+                check: c.check.resolve(params)?,
+                equals: c.equals.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>, ravn_core::RenderError>>()
+        .map_err(|e| anyhow::anyhow!("resolving preconditions: {e}"))?;
+    let verify = match &template.verify {
+        Some(v) => Some(ravn_core::Verify {
+            check: v
+                .check
+                .resolve(params)
+                .map_err(|e| anyhow::anyhow!("resolving verify: {e}"))?,
+            equals: v.equals.clone(),
+            timeout_s: v.timeout_s,
+        }),
+        None => None,
+    };
+    Ok(StepPreview {
+        preconditions,
+        steps,
+        verify,
+        rollback: template.rollback,
+    })
+}
+
 // ── Dedup key ────────────────────────────────────────────────────────────────
 
 /// Dedup identity of a pending proposal: `template_id|agent_id|params JSON`
@@ -654,7 +707,8 @@ pub enum AutoOutcome {
 /// to do: `auto` signs + enqueues the command immediately and records it as
 /// approved-by-[`ApprovalRef::PolicyAuto`]; `approve` records a pending proposal
 /// for a human (the default); `forbid` produces nothing. Never errors the
-/// ingestion path.
+/// ingestion path. The policy sees the template id, the agent's labels and the
+/// K8s namespace (#230).
 ///
 /// The work runs in a spawned task, so ingestion is not delayed by its DB I/O.
 /// At most [`PREPARE_CONCURRENCY`](crate::state::PREPARE_CONCURRENCY) tasks run
@@ -704,9 +758,25 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
         proposal.rationale = format!("{} {}", proposal.rationale, note);
     }
 
-    let decision = state
-        .policy
-        .evaluate(&event.host, template.risk_tier, &template_id);
+    let labels = if state.policy.uses_labels() {
+        match db::agent_labels(&state.pool, event.agent_id.0).await {
+            Ok(labels) => labels,
+            Err(e) => {
+                // Fail closed (#230): without labels a label-scoped rule could fall through to a broader `auto`.
+                tracing::warn!(%e, template = %template_id, host = %event.host, "agent labels unreadable; remediation dropped");
+                return;
+            }
+        }
+    } else {
+        BTreeMap::new()
+    };
+    let target = Target {
+        host: &event.host,
+        template_id: &template_id,
+        namespace: event_field(event, "payload.namespace"),
+        labels: &labels,
+    };
+    let decision = state.policy.evaluate(&target, template.risk_tier);
 
     match decision {
         PolicyDecision::Forbid => {
@@ -873,6 +943,54 @@ pub(crate) mod tests {
             "/../../templates"
         )))
         .expect("load templates")
+    }
+
+    /// O2 (#235): what the preview shows is what approval signs, for every
+    /// shipped and example template.
+    #[test]
+    fn preview_matches_signed_command_for_every_template() {
+        let signer = signer();
+        let mut checked = 0;
+        for dir in ["templates", "examples/remediation-templates"] {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(dir);
+            let reg = TemplateRegistry::load_dir(&dir).expect("load templates");
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                    continue;
+                }
+                let parsed: Template =
+                    toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                let tpl = reg.get(&parsed.id).expect("loaded");
+                // A plain value, and one with spaces and shell metacharacters
+                // (Kubernetes templates refuse it: both sides must fail alike).
+                for value in ["x-1", "a b;$'\"\\`"] {
+                    let params: Vec<(&str, &str)> =
+                        tpl.parameters.keys().map(|k| (k.as_str(), value)).collect();
+                    let p = proposal(&params);
+                    let signed = build_command(&p, tpl, &signer, ApprovalRef::PolicyAuto, 600)
+                        .map(|env| StepPreview {
+                            preconditions: env.preconditions,
+                            steps: env.steps,
+                            verify: env.verify,
+                            rollback: env.rollback,
+                        })
+                        .map_err(|e| e.to_string());
+                    let preview = preview_steps(tpl, &p.params).map_err(|e| e.to_string());
+                    assert_eq!(preview, signed, "{} with {value:?}", path.display());
+                    if value == "x-1" {
+                        assert!(preview.is_ok(), "{}", path.display());
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 8,
+            "found {checked} templates; expected the 3 shipped and 5 examples"
+        );
     }
 
     #[test]

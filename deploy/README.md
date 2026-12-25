@@ -1,7 +1,8 @@
 # Deploying Ravn to Kubernetes
 
-Manifests and a Helm chart for the in-cluster agents — the workload
-**controller** (a Deployment) and the **node-agent** (a DaemonSet). Both are
+Manifests and a Helm chart for Ravn on Kubernetes. By default the chart
+deploys the in-cluster agents — the workload **controller** (a Deployment)
+and the **node-agent** (a DaemonSet). Both are
 detection-only with read-only RBAC; they publish to the control plane over the
 authenticated HTTP ingest endpoint using an audience-bound projected
 ServiceAccount token.
@@ -10,7 +11,8 @@ An opt-in **executor** component (`executor.enabled=true`) is also present for
 supervised pod healing.
 
 The control plane runs **outside** the constrained cluster by default (design
-decision D2) — these manifests deploy only the in-cluster agents.
+decision D2). The Helm chart can also run the whole product in one release:
+see [Whole product](#whole-product-server-portal-and-agents).
 
 See the full end-to-end walkthrough at
 [kubernetes-install](https://olafkfreund.github.io/ravn-agents/kubernetes-install/).
@@ -42,6 +44,51 @@ helm install ravn deploy/helm/ravn \
   --set cluster=prod-eu
 ```
 
+### Whole product: server, portal and agents
+
+`server.enabled=true` adds `ravn-server` (with a NATS sidecar listening on
+loopback only) and points the controller and node-agent at it. The chart
+wires ingest auth itself: Kubernetes TokenReview through a ClusterRoleBinding
+to `system:auth-delegator`, and an allowlist naming the agents'
+ServiceAccounts. API auth is always on, and the chart never creates a
+credential, so make the two Secrets first:
+
+```sh
+kubectl create namespace ravn-system
+kubectl -n ravn-system create secret generic ravn-db \
+  --from-literal=DATABASE_URL=postgres://ravn:<password>@<postgres-host>:5432/ravn
+kubectl -n ravn-system create secret generic ravn-auth \
+  --from-literal=admin-token=$(openssl rand -hex 32)
+
+helm install ravn deploy/helm/ravn --namespace ravn-system \
+  --set server.enabled=true \
+  --set server.database.existingSecret=ravn-db \
+  --set server.auth.existingSecret=ravn-auth \
+  --set portal.enabled=true \
+  --set cluster=prod-eu
+```
+
+Rendering fails without `server.auth.existingSecret` (or `server.oidc.issuer`)
+or without `server.database.existingSecret`. Reach the UI with
+`kubectl -n ravn-system port-forward svc/ravn-portal 8080` or your own
+Ingress; the chart ships none.
+
+For an external NATS, set `nats.enabled=false` and `nats.url` (and optionally
+`nats.auth.existingSecret` with keys `user` and `password`).
+
+Monitoring, each off by default: `metrics.serviceMonitor.enabled` and
+`metrics.prometheusRule.enabled` (Prometheus Operator CRDs), and
+`metrics.grafanaDashboard.enabled` (a ConfigMap labelled
+`grafana_dashboard: "1"` for the Grafana sidecar). The dashboard
+(`deploy/helm/ravn/dashboards/ravn-control-plane.json`) and the alert rules
+(`deploy/helm/ravn/rules/ravn-alerts.yaml`) also work on their own; both
+expect the scrape job `ravn-server`.
+
+No workflow publishes the `ravn-server` and `ravn-portal` images yet. Build
+them with `nix build .#ravn-server-image` and
+`docker build -f docker/portal.Dockerfile .`, push them to your registry, and
+set `server.image.*` and `portal.image.*`.
+
 ### Upgrade
 
 ```sh
@@ -63,6 +110,12 @@ helm upgrade ravn deploy/helm/ravn \
 | `nodeAgent.enabled` | Deploy the per-node DaemonSet | `true` |
 | `executor.enabled` | Deploy pod-healing executor | `false` |
 | `namespace.create` | Have the chart manage the Namespace (GitOps) | `false` |
+| `server.enabled` | Run `ravn-server`; the agents then use it | `false` |
+| `server.database.existingSecret` | Secret with the Postgres URL (key `DATABASE_URL`) | `""` (required with the server) |
+| `server.auth.existingSecret` | Secret with the admin token (key `admin-token`) | `""` (this or `server.oidc.issuer` required) |
+| `portal.enabled` | Run the web portal | `false` |
+| `nats.enabled` / `nats.url` | Loopback NATS sidecar, or the external NATS URL when `false` | `true` / `""` |
+| `metrics.serviceMonitor.enabled` / `metrics.prometheusRule.enabled` / `metrics.grafanaDashboard.enabled` | Monitoring objects | `false` |
 
 ### Executor
 

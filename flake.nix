@@ -41,6 +41,9 @@
               # ravn-mcp's schema test (#156) validates against the committed
               # OpenAPI doc; without it the test silently skips in the sandbox.
               || (pkgs.lib.hasSuffix "/portal/openapi.json" path)
+              # The dry-run tests (#235) load the shipped templates and their
+              # fixture events.
+              || (pkgs.lib.hasPrefix (toString ./templates) path)
               || (craneLib.filterCargoSources path type);
           };
 

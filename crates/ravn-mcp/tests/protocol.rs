@@ -169,7 +169,7 @@ fn stateless_2026_07_28_client() {
     assert!(versions.contains(&json!("2026-07-28")), "{discover}");
 
     let tools = server.request(2, "tools/list", modern(json!({})));
-    assert_eq!(tool_names(&tools).len(), 5);
+    assert_eq!(tool_names(&tools).len(), 6);
 
     let call = server.request(
         3,
@@ -213,7 +213,7 @@ fn mutating_tools_are_listed_only_when_enabled() {
     let mut server = Server::spawn(&["--allow-mutations"]);
     server.initialize("2025-11-25");
     let tools = server.request(2, "tools/list", json!({}));
-    assert_eq!(tool_names(&tools).len(), 7);
+    assert_eq!(tool_names(&tools).len(), 8);
 }
 
 #[test]

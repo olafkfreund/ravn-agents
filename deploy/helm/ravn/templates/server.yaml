@@ -1,0 +1,326 @@
+{{/*
+ravn-server — the control plane (API, ingest, /metrics), opt-in.
+
+API auth is always on: rendering fails without an admin-token Secret or an
+OIDC issuer, and no value turns auth off. With in-cluster
+agents, ingest auth uses TokenReview (system:auth-delegator) and an
+allowlist naming the agents' ServiceAccounts.
+*/}}
+{{- if .Values.server.enabled }}
+{{- if not (or .Values.server.auth.existingSecret .Values.server.oidc.issuer) }}
+{{- fail "server.enabled=true needs API auth: set server.auth.existingSecret or server.oidc.issuer" }}
+{{- end }}
+{{- $dbSecret := required "server.enabled=true needs server.database.existingSecret (a Secret holding the Postgres URL)" .Values.server.database.existingSecret }}
+{{- $inCluster := include "ravn.inClusterIngest" . }}
+{{- if .Values.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ravn-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ravn.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  {{- with .Values.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+---
+{{- end }}
+{{- if $inCluster }}
+# The server's only RBAC: create TokenReviews to validate the agents' tokens.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "ravn.fullname" . }}-server-auth-delegator
+  labels:
+    {{- include "ravn.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: ravn-server
+    namespace: {{ .Release.Namespace }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ravn-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ravn.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  replicas: 1
+  # Two servers must never run their background loops at once.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "ravn.componentSelectorLabels" (list . "server") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ravn.labels" . | nindent 8 }}
+        app.kubernetes.io/component: server
+      {{- with .Values.server.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: ravn-server
+      # The token is projected into the server container alone (below), so
+      # the nats sidecar never holds the auth-delegator credential.
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        {{- if not .Values.podSecurityContext.fsGroup }}
+        fsGroup: 65532
+        {{- end }}
+      containers:
+        {{- if .Values.nats.enabled }}
+        # Listed first so it starts first; loopback only, no Service.
+        - name: nats
+          image: "{{ .Values.nats.image.repository }}:{{ .Values.nats.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["-a", "127.0.0.1", "-p", "4222"]
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+        {{- end }}
+        - name: server
+          image: "{{ .Values.server.image.repository }}:{{ .Values.server.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # The server saves the portal settings to settings.json in its
+          # working directory; the root filesystem is read-only.
+          workingDir: /var/lib/ravn
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: RAVN_BIND
+              value: "0.0.0.0:8080"
+            - name: RAVN_LOG
+              value: {{ .Values.logLevel | quote }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $dbSecret }}
+                  key: {{ .Values.server.database.key }}
+            {{- if .Values.nats.enabled }}
+            - name: NATS_URL
+              value: "nats://127.0.0.1:4222"
+            {{- else }}
+            - name: NATS_URL
+              value: {{ required "nats.enabled=false needs nats.url (the external NATS server)" .Values.nats.url | quote }}
+            {{- with .Values.nats.auth.existingSecret }}
+            - name: NATS_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: user
+            - name: NATS_PASSWORD_FILE
+              value: /etc/ravn/nats/password
+            {{- end }}
+            {{- end }}
+            {{- with .Values.server.auth.existingSecret }}
+            - name: RAVN_ADMIN_TOKEN_FILE
+              value: /etc/ravn/auth/{{ $.Values.server.auth.adminTokenKey }}
+            {{- with $.Values.server.auth.viewerTokenKey }}
+            - name: RAVN_VIEWER_TOKEN_FILE
+              value: /etc/ravn/auth/{{ . }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.server.oidc }}
+            {{- if .issuer }}
+            - name: RAVN_OIDC_ISSUER
+              value: {{ .issuer | quote }}
+            - name: RAVN_OIDC_JWKS_URL
+              value: {{ required "server.oidc.issuer needs server.oidc.jwksUrl" .jwksUrl | quote }}
+            - name: RAVN_OIDC_AUDIENCE
+              value: {{ required "server.oidc.issuer needs server.oidc.audience" .audience | quote }}
+            {{- if .clientId }}
+            - name: RAVN_OIDC_CLIENT_ID
+              value: {{ .clientId | quote }}
+            {{- end }}
+            {{- if .adminGroup }}
+            - name: RAVN_OIDC_ADMIN_GROUP
+              value: {{ .adminGroup | quote }}
+            {{- end }}
+            {{- if .viewerGroup }}
+            - name: RAVN_OIDC_VIEWER_GROUP
+              value: {{ .viewerGroup | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.server.commandKey.existingSecret }}
+            - name: RAVN_COMMAND_KEY
+              value: /etc/ravn/command-key/{{ $.Values.server.commandKey.key }}
+            {{- end }}
+            {{- with .Values.server.templatesConfigMap }}
+            - name: RAVN_TEMPLATES_DIR
+              value: /etc/ravn/templates
+            {{- end }}
+            {{- with .Values.server.corsOrigins }}
+            - name: RAVN_CORS_ORIGINS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if $inCluster }}
+            - name: RAVN_INGEST_TOKENREVIEW_URL
+              value: "https://kubernetes.default.svc"
+            - name: RAVN_INGEST_TOKENREVIEW_TOKEN_FILE
+              value: /var/run/secrets/kubernetes.io/serviceaccount/token
+            - name: RAVN_INGEST_TOKENREVIEW_CA_FILE
+              value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+            - name: RAVN_INGEST_AUDIENCE
+              value: {{ .Values.controlPlane.tokenAudience | quote }}
+            - name: RAVN_INGEST_ALLOW
+              value: {{ include "ravn.ingestAllow" . | quote }}
+            {{- end }}
+            {{- with .Values.server.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.server.resources | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 10
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: data
+              mountPath: /var/lib/ravn
+            {{- if $inCluster }}
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            {{- end }}
+            {{- if .Values.server.auth.existingSecret }}
+            - name: auth
+              mountPath: /etc/ravn/auth
+              readOnly: true
+            {{- end }}
+            {{- if .Values.server.commandKey.existingSecret }}
+            - name: command-key
+              mountPath: /etc/ravn/command-key
+              readOnly: true
+            {{- end }}
+            {{- if .Values.server.templatesConfigMap }}
+            - name: templates
+              mountPath: /etc/ravn/templates
+              readOnly: true
+            {{- end }}
+            {{- if and (not .Values.nats.enabled) .Values.nats.auth.existingSecret }}
+            - name: nats-auth
+              mountPath: /etc/ravn/nats
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: data
+          {{- with .Values.server.persistence.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ . }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- if $inCluster }}
+        # What the automount would add, for the server container only.
+        - name: kube-api-access
+          projected:
+            defaultMode: 0444
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3607
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        {{- end }}
+        {{- with .Values.server.auth.existingSecret }}
+        - name: auth
+          secret:
+            secretName: {{ . }}
+            defaultMode: 0440
+        {{- end }}
+        {{- with .Values.server.commandKey.existingSecret }}
+        - name: command-key
+          secret:
+            secretName: {{ . }}
+            defaultMode: 0440
+        {{- end }}
+        {{- with .Values.server.templatesConfigMap }}
+        - name: templates
+          configMap:
+            name: {{ . }}
+        {{- end }}
+        {{- if and (not .Values.nats.enabled) .Values.nats.auth.existingSecret }}
+        - name: nats-auth
+          secret:
+            secretName: {{ .Values.nats.auth.existingSecret }}
+            defaultMode: 0440
+            items:
+              - key: password
+                path: password
+        {{- end }}
+      {{- with .Values.server.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ravn-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ravn.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "ravn.componentSelectorLabels" (list . "server") | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+{{- end }}

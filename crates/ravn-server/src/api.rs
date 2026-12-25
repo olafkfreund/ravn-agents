@@ -635,21 +635,10 @@ async fn approve_remediation(
         Ok(None) => return decision_error(Decided::NotFound),
         Err(error) => return ApiError(error).into_response(),
     };
-    let Some(template) = state.templates.get(&proposal.template_id) else {
-        return template_refusal(
-            &state,
-            id,
-            "template for this proposal is no longer loaded".into(),
-        )
-        .await;
+    let template = match loaded_template(&state, &proposal) {
+        Ok(template) => template,
+        Err(refusal) => return template_refusal(&state, id, refusal).await,
     };
-    if template.version != proposal.template_version {
-        let refusal = format!(
-            "template {} changed since this was proposed (version {} then, {} now); reject it and wait for a new proposal",
-            template.id, proposal.template_version, template.version
-        );
-        return template_refusal(&state, id, refusal).await;
-    }
     let approval = ravn_core::ApprovalRef::Human {
         user: principal.actor(),
         approved_at: chrono::Utc::now(),
@@ -689,6 +678,42 @@ async fn reject_remediation(
     {
         Ok(Decided::Done) => Json(serde_json::json!({ "rejected": true })).into_response(),
         Ok(refused) => decision_error(refused),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+/// The template a proposal was made from, if it is still loaded at the same
+/// version; else why not.
+fn loaded_template<'a>(
+    state: &'a AppState,
+    proposal: &ravn_core::RemediationProposal,
+) -> Result<&'a ravn_core::Template, String> {
+    let Some(template) = state.templates.get(&proposal.template_id) else {
+        return Err("template for this proposal is no longer loaded".into());
+    };
+    if template.version != proposal.template_version {
+        return Err(format!(
+            "template {} changed since this was proposed (version {} then, {} now); reject it and wait for a new proposal",
+            template.id, proposal.template_version, template.version
+        ));
+    }
+    Ok(template)
+}
+
+/// The exact steps approving a remediation would sign (#235). Read-only: it
+/// signs and writes nothing, so viewers may call it.
+async fn preview_remediation(State(state): State<AppState>, Path(id): Path<Uuid>) -> Response {
+    let proposal = match state.remediations.proposal(id).await {
+        Ok(Some(proposal)) => proposal,
+        Ok(None) => return decision_error(Decided::NotFound),
+        Err(error) => return ApiError(error).into_response(),
+    };
+    let template = match loaded_template(&state, &proposal) {
+        Ok(template) => template,
+        Err(refusal) => return (StatusCode::CONFLICT, refusal).into_response(),
+    };
+    match crate::remediation::preview_steps(template, &proposal.params) {
+        Ok(preview) => Json(preview).into_response(),
         Err(error) => ApiError(error).into_response(),
     }
 }
@@ -1246,6 +1271,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(reject_remediation),
         )
         .route("/api/remediations/{id}/transitions", get(list_transitions))
+        .route("/api/remediations/{id}/preview", get(preview_remediation))
         .route("/api/control", get(get_control).put(put_control))
         .route("/auth/config", get(auth_config))
         .route("/api/me", get(me))
@@ -2224,6 +2250,63 @@ mod tests {
         assert_eq!(n.kind, Kind::Auto);
         assert!(n.title.starts_with("auto-executed: "), "{}", n.title);
         assert!(delivery.rx.try_recv().is_err());
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// A label-scoped `auto` rule auto-runs on a labelled agent only (#230).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn label_scoped_rule_follows_agent_labels() {
+        use crate::ingest::tests as ing;
+        use crate::remediation::tests as rem;
+        use std::sync::Arc;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        state.templates = Arc::new(rem::registry());
+        let policy = toml::from_str(
+            "[[rule]]\nlabels = { role = \"web\" }\ntier = \"safe\"\ndecision = \"auto\"",
+        )
+        .unwrap();
+        state.policy = Arc::new(crate::policy::PolicyEngine::new(
+            policy,
+            true,
+            rem::no_limits(),
+        ));
+        let (web, bare) = (Uuid::now_v7(), Uuid::now_v7());
+        for (id, host) in [(web, "web-01"), (bare, "web-02")] {
+            db::record_heartbeat(&pool, &ing::heartbeat(id, host))
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO agent_labels (agent_id, key, value) VALUES ($1, 'role', 'web')")
+            .bind(web)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        for (id, host) in [(web, "web-01"), (bare, "web-02")] {
+            crate::remediation::prepare(&state, &ing::message(id, host)).await;
+            prepare_done(&state).await;
+        }
+        let commands = |id: Uuid| {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM remediation_commands WHERE agent_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+        };
+        assert_eq!(commands(web).await.unwrap(), 1);
+        assert_eq!(commands(bare).await.unwrap(), 0);
+        let state_of_bare: String = sqlx::query_scalar(
+            "SELECT decision_state FROM remediation_records WHERE agent_id = $1",
+        )
+        .bind(bare)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state_of_bare, "pending");
 
         rem::drop_scratch_db(admin, pool, name).await;
     }
@@ -3460,6 +3543,44 @@ mod tests {
             .collect()
     }
 
+    /// #235: the preview shows the steps, writes nothing, and refuses when the
+    /// template changed.
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn remediation_preview_shows_steps_and_writes_nothing() {
+        let (mut state, p) = pending_remediation().await;
+        let before = history(&state, p.id).await;
+        let response = preview_remediation(State(state.clone()), Path(p.id)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let preview: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(preview["steps"][0]["capability"], "reset_failed");
+        assert_eq!(preview["steps"][1]["capability"], "restart_unit");
+        assert_eq!(preview["steps"][1]["unit"], "test.service");
+        assert!(matches!(
+            record_of(&state, p.id).await.decision,
+            ravn_core::Decision::Pending
+        ));
+        assert_eq!(history(&state, p.id).await, before, "nothing written");
+
+        let unknown = preview_remediation(State(state.clone()), Path(Uuid::now_v7())).await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+        let dir = tempfile::tempdir().unwrap();
+        let toml = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../templates/failed-unit-restart.toml"
+        ))
+        .unwrap()
+        .replacen("version = 1", "version = 2", 1);
+        std::fs::write(dir.path().join("failed-unit-restart.toml"), toml).unwrap();
+        state.templates = std::sync::Arc::new(
+            crate::remediation::TemplateRegistry::load_dir(dir.path()).unwrap(),
+        );
+        let changed = preview_remediation(State(state.clone()), Path(p.id)).await;
+        assert_eq!(changed.status(), StatusCode::CONFLICT);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
     async fn concurrent_approve() {
@@ -4146,6 +4267,71 @@ mod tests {
         );
         assert_eq!(state.metrics.circuit_breaker_overflow.get(), 1);
         assert_eq!(state.metrics.circuit_breaker_trips.get(), 0);
+    }
+
+    /// `test_state` on an unreachable pool with the template catalog and `policy`.
+    async fn policy_state(policy: &str) -> AppState {
+        use std::sync::Arc;
+        let mut state = test_state(unreachable_pool()).await;
+        state.templates = Arc::new(crate::remediation::tests::registry());
+        state.policy = Arc::new(crate::policy::PolicyEngine::new(
+            toml::from_str(policy).unwrap(),
+            true,
+            crate::remediation::tests::no_limits(),
+        ));
+        state
+    }
+
+    fn proposed(state: &AppState, decision: &str) -> u64 {
+        state
+            .metrics
+            .remediation_proposed
+            .with_label_values(&[decision])
+            .get()
+    }
+
+    #[tokio::test]
+    async fn prepare_fails_closed_when_labels_cannot_be_read() {
+        let state = policy_state(
+            "[[rule]]\nlabels = { role = \"db\" }\ntier = \"safe\"\ndecision = \"forbid\"\n\
+             [[rule]]\ntier = \"safe\"\ndecision = \"auto\"",
+        )
+        .await;
+        let message = crate::ingest::tests::message(Uuid::now_v7(), "h");
+        crate::remediation::prepare(&state, &message).await;
+        prepare_done(&state).await;
+        assert_eq!(state.metrics.circuit_breaker_overflow.get(), 0);
+        for d in ["auto", "approve", "forbid"] {
+            assert_eq!(proposed(&state, d), 0, "{d}");
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_scopes_by_kube_namespace() {
+        let state =
+            policy_state("[[rule]]\nnamespace = \"shop\"\ntier = \"safe\"\ndecision = \"forbid\"")
+                .await;
+        let crashloop = |namespace: &str| {
+            let mut message = bare_kube_message();
+            message.event.payload =
+                ravn_core::Payload::KubeWorkload(ravn_core::KubeWorkloadPayload {
+                    namespace: namespace.into(),
+                    object_kind: "Pod".into(),
+                    name: "web-7d4b9c-x2x1z".into(),
+                    reason: "CrashLoopBackOff".into(),
+                    ..Default::default()
+                });
+            message
+        };
+        crate::remediation::prepare(&state, &crashloop("shop")).await;
+        prepare_done(&state).await;
+        assert_eq!(proposed(&state, "forbid"), 1);
+        assert_eq!(proposed(&state, "approve"), 0);
+        // The insert fails on the unreachable pool, but the metric is counted first.
+        crate::remediation::prepare(&state, &crashloop("other")).await;
+        prepare_done(&state).await;
+        assert_eq!(proposed(&state, "forbid"), 1);
+        assert_eq!(proposed(&state, "approve"), 1);
     }
 
     #[tokio::test]

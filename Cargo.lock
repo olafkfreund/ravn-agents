@@ -2540,6 +2540,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "hex",
+ "nix",
  "notify",
  "rand 0.8.6",
  "ravn-core",
@@ -2552,11 +2553,13 @@ dependencies = [
  "sha2",
  "similar",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.24.0",
  "toml",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "x509-parser",
  "zbus",
 ]
 

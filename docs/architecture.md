@@ -30,6 +30,12 @@ degrades the *wording*, never the *alerting* — a safe failure mode.
     on Fedora/RHEL, `dnf updateinfo list --security` from the cache and core
     packages installed since boot. The apt and dnf checks are read-only and
     run hourly.
+  - disk and inode usage per filesystem (`statfs`, threshold with 5-point
+    hysteresis) as `host_check` events (#249)
+  - TLS certificate expiry of PEM files and HTTPS endpoints (`host_check`)
+  - clock sync from timedated's `NTPSynchronized` over D-Bus (`host_check`)
+  - DNS/TCP reachability probes of `host:port` targets (`host_check`)
+  - kernel OOM kills from the journal's kernel transport (`oom_kill`)
 - **Normalization:** every signal becomes a typed `Event` (defined in `ravn-core`),
   with severity, source, host and timestamp.
 - **Local inference:** an OpenAI-compatible endpoint (llama.cpp's `llama-server`
@@ -119,8 +125,12 @@ boilerplate) and plain HTTPS+WebSocket (simplest, used as the M0 fallback).
     and a subject suffix matching `agent_id`; holders of the NATS password (or
     local processes on a NixOS control plane with default loopback NATS) can
     still publish as any agent.
-  - **Users** authenticate via OIDC (Authelia/Keycloak) or static
-    admin/viewer bearer tokens. The API refuses to start on a non-loopback
+  - **Users** authenticate via OIDC (Authelia/Keycloak), whose admin,
+    operator and viewer groups map to roles, or static admin and viewer bearer
+    tokens. Operators may approve and reject remediations; only admins change
+    settings, control and agents. `RAVN_SECOND_APPROVER_TIER` makes proposals
+    at or above a tier need two different approvers
+    (see `SECURITY.md`). The API refuses to start on a non-loopback
     address with no authentication configured, unless `RAVN_INSECURE_NO_AUTH=1`
     is set for development (#169). The JWKS is loaded once at startup; runtime
     refresh is planned ([#215](https://github.com/olafkfreund/ravn-agents/issues/215)).
@@ -148,11 +158,16 @@ Detection closes the loop, under human control by default. The cycle is
   exactly the typed capability (e.g. restart a unit) — never arbitrary shell.
 - **Reflect.** The actuator verifies the new state and reports a result; the agent
   records it in an **at-most-once** idempotency ledger so a command never runs twice.
+  After a success the server watches a soak window for the same fault on the same
+  host: a fault that returns marks the record `recurred`, and further auto runs of
+  that fix wait for a human until one soaks clean.
 - **Review.** A **default-deny** policy engine plus blast-radius limits kept in
   Postgres (a per-`(host, template)` circuit breaker and fleet and label-group
   caps on concurrent auto-remediation) gate what may run; an optional policy can
   auto-approve low-risk actions, and a kill switch stops auto-approval at
   runtime; a fleet freeze also blocks approvals and command delivery.
+  Operator [silences and maintenance windows](silences.md) quiet the
+  notifications of what they match and hold its auto-approvals for a human.
   Retrospectives feed a per-environment **knowledge
   base** (markdown with deterministic recall).
 

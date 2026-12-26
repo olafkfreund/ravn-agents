@@ -129,7 +129,12 @@ async fn main() -> anyhow::Result<()> {
     let any_tap = config.journald_enable
         || !config.config_drift_paths.is_empty()
         || config.failed_units_enable
-        || config.updates_enable;
+        || config.updates_enable
+        || (config.disk_enable && !config.disk_paths.is_empty())
+        || !config.cert_files.is_empty()
+        || !config.cert_endpoints.is_empty()
+        || config.clock_enable
+        || !config.probe_targets.is_empty();
     if any_tap {
         run_detection(&config, transport, health, buffer, wake).await;
     } else {
@@ -231,6 +236,7 @@ async fn run_detection(
             min_priority: config.journald_min_priority,
             auth_enable: config.auth_enable,
             skip_kernel: config.journald_skip_kernel,
+            oom_enable: config.oom_enable,
         };
         let tx = tx.clone();
         tokio::spawn(async move {
@@ -279,6 +285,52 @@ async fn run_detection(
                 tracing::error!(error = format!("{error:#}"), "update tap exited");
             }
         });
+    }
+
+    if config.disk_enable && !config.disk_paths.is_empty() {
+        let tap = detection::disk::DiskTap {
+            agent_id: config.agent_id,
+            host: config.host.clone(),
+            paths: config.disk_paths.clone(),
+            threshold_percent: config.disk_threshold_percent,
+            poll_interval: std::time::Duration::from_secs(60),
+        };
+        let tx = tx.clone();
+        tokio::spawn(async move { tap.run(tx).await });
+    }
+
+    if !config.cert_files.is_empty() || !config.cert_endpoints.is_empty() {
+        let tap = detection::cert::CertTap {
+            agent_id: config.agent_id,
+            host: config.host.clone(),
+            files: config.cert_files.clone(),
+            endpoints: config.cert_endpoints.clone(),
+            warn_days: config.cert_warn_days,
+            poll_interval: std::time::Duration::from_secs(3600),
+        };
+        let tx = tx.clone();
+        tokio::spawn(async move { tap.run(tx).await });
+    }
+
+    if config.clock_enable {
+        let tap = detection::clock::ClockTap {
+            agent_id: config.agent_id,
+            host: config.host.clone(),
+            poll_interval: std::time::Duration::from_secs(300),
+        };
+        let tx = tx.clone();
+        tokio::spawn(async move { tap.run(tx).await });
+    }
+
+    if !config.probe_targets.is_empty() {
+        let tap = detection::probe::ProbeTap {
+            agent_id: config.agent_id,
+            host: config.host.clone(),
+            targets: config.probe_targets.clone(),
+            poll_interval: std::time::Duration::from_secs(60),
+        };
+        let tx = tx.clone();
+        tokio::spawn(async move { tap.run(tx).await });
     }
 
     // Close the original sender so the loop ends once all taps stop.

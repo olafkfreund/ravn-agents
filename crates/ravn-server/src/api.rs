@@ -623,7 +623,7 @@ async fn list_remediations(
 }
 
 /// Approve a pending remediation (#115): sign a command for the proposal and
-/// queue it for the agent to pull. Mutating → requires admin (RBAC). Responds
+/// queue it for the agent to pull. Mutating → requires operator or admin (RBAC). Responds
 /// only after the approval and the command are committed (#169).
 async fn approve_remediation(
     State(state): State<AppState>,
@@ -659,12 +659,20 @@ async fn approve_remediation(
             tracing::info!(remediation = %id, %command_id, "remediation approved; command queued");
             Json(serde_json::json!({ "approved": true, "command_id": command_id })).into_response()
         }
+        Ok(Decided::AwaitingSecond) => {
+            tracing::info!(remediation = %id, "first approval recorded; a second, different approver must approve");
+            (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "approved": false, "awaiting_second_approver": true })),
+            )
+                .into_response()
+        }
         Ok(refused) => decision_error(refused),
         Err(error) => ApiError(error).into_response(),
     }
 }
 
-/// Reject a pending remediation (#115). Mutating → requires admin (RBAC).
+/// Reject a pending remediation (#115). Mutating → requires operator or admin (RBAC).
 /// Writes the rejection to Postgres (#143).
 async fn reject_remediation(
     State(state): State<AppState>,
@@ -814,8 +822,16 @@ fn decision_error(refused: Decided) -> Response {
             StatusCode::CONFLICT,
             "this proposal expired before it was decided; nothing was run. A new one is proposed when the fault fires again",
         ),
-        // `Done` is not a refusal; callers answer it themselves.
-        Decided::NotPending | Decided::Done => {
+        Decided::SameApprover => (
+            StatusCode::CONFLICT,
+            "a second, different approver must approve this",
+        ),
+        Decided::NamedApproverRequired => (
+            StatusCode::FORBIDDEN,
+            "two named users must approve this; a shared token cannot",
+        ),
+        // `Done` and `AwaitingSecond` are not refusals; callers answer them themselves.
+        Decided::NotPending | Decided::Done | Decided::AwaitingSecond => {
             (StatusCode::CONFLICT, "this remediation was already decided")
         }
     }
@@ -851,6 +867,71 @@ async fn put_control(
             );
             Json(control).into_response()
         }
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+/// Active, scheduled and recently ended silences (#233).
+async fn list_silences(State(state): State<AppState>) -> Response {
+    match crate::db::list_silences(&state.pool).await {
+        Ok(silences) => Json(silences).into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+/// Create a silence. Mutating → requires admin (RBAC); audited (#233).
+async fn create_silence(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Json(mut spec): Json<crate::silence::SilenceSpec>,
+) -> Response {
+    if let Err(message) = spec.validate(chrono::Utc::now()) {
+        return (StatusCode::BAD_REQUEST, message).into_response();
+    }
+    let actor = principal.actor();
+    match crate::db::create_silence(&state.pool, &actor, &spec).await {
+        Ok(silence) => {
+            tracing::warn!(%actor, silence = %silence.id, "silence created");
+            (StatusCode::CREATED, Json(silence)).into_response()
+        }
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+/// Replace a silence's fields. Mutating → requires admin (RBAC); audited.
+async fn update_silence(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+    Json(mut spec): Json<crate::silence::SilenceSpec>,
+) -> Response {
+    if let Err(message) = spec.validate(chrono::Utc::now()) {
+        return (StatusCode::BAD_REQUEST, message).into_response();
+    }
+    let actor = principal.actor();
+    match crate::db::update_silence(&state.pool, &actor, id, &spec).await {
+        Ok(Some(silence)) => {
+            tracing::warn!(%actor, silence = %id, "silence changed");
+            Json(silence).into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, "unknown silence").into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+/// Delete a silence. Mutating → requires admin (RBAC); the audit keeps it.
+async fn delete_silence(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let actor = principal.actor();
+    match crate::db::delete_silence(&state.pool, &actor, id).await {
+        Ok(true) => {
+            tracing::warn!(%actor, silence = %id, "silence deleted");
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => (StatusCode::NOT_FOUND, "unknown silence").into_response(),
         Err(error) => ApiError(error).into_response(),
     }
 }
@@ -1145,6 +1226,7 @@ fn is_public(path: &str) -> bool {
 async fn me(Extension(principal): Extension<Principal>) -> Response {
     let role = match principal.role() {
         Some(Role::Admin) => "admin",
+        Some(Role::Operator) => "operator",
         Some(Role::Viewer) => "viewer",
         None => return StatusCode::FORBIDDEN.into_response(),
     };
@@ -1250,10 +1332,20 @@ fn role_for(token: &str, admin: Option<&str>, viewer: Option<&str>) -> Option<Ro
     }
 }
 
-/// Whether `role` may perform a request with this method (safe methods need a
-/// viewer; mutating methods need admin).
-fn authorized(method: &axum::http::Method, role: Role) -> bool {
-    method.is_safe() || role == Role::Admin
+/// Routes an operator may call with a mutating method (#245): deciding on a
+/// proposal. Every other mutating route (settings, control, agents) needs admin.
+const OPERATOR_ROUTES: [&str; 2] = [
+    "/api/remediations/{id}/approve",
+    "/api/remediations/{id}/reject",
+];
+
+/// Whether `role` may send `method` to the route template `path`: safe methods
+/// need any role; [`OPERATOR_ROUTES`] need operator or admin; every other
+/// mutating request (including one that matched no route) needs admin.
+fn authorized(method: &axum::http::Method, path: Option<&str>, role: Role) -> bool {
+    method.is_safe()
+        || role == Role::Admin
+        || (role == Role::Operator && path.is_some_and(|p| OPERATOR_ROUTES.contains(&p)))
 }
 
 async fn auth_mw(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
@@ -1275,14 +1367,16 @@ async fn auth_mw(State(state): State<AppState>, mut req: Request, next: Next) ->
         .get(AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .is_some_and(|h| h.starts_with("Bearer "));
+    let matched = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|p| p.as_str().to_owned());
     let response = match authenticate(&state, req.headers(), req.uri(), peer).await {
         Ok(principal) => {
             let allowed = match principal.role() {
-                Some(role) => authorized(req.method(), role),
+                Some(role) => authorized(req.method(), matched.as_deref(), role),
                 None => matches!(
-                    req.extensions()
-                        .get::<axum::extract::MatchedPath>()
-                        .map(|p| p.as_str()),
+                    matched.as_deref(),
                     Some(
                         "/agents/{id}/commands"
                             | "/agents/{id}/commands/{cmd}/result"
@@ -1345,7 +1439,8 @@ async fn authenticate(
     ) {
         let name = match role {
             Role::Admin => "admin-token",
-            Role::Viewer => "viewer-token",
+            // `role_for` yields only admin or viewer: there is no operator token.
+            Role::Operator | Role::Viewer => "viewer-token",
         };
         return Ok(Principal::Token { name, role });
     }
@@ -1455,6 +1550,11 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(resolve_incident),
         )
         .route("/api/control", get(get_control).put(put_control))
+        .route("/api/silences", get(list_silences).post(create_silence))
+        .route(
+            "/api/silences/{id}",
+            axum::routing::put(update_silence).delete(delete_silence),
+        )
         .route("/auth/config", get(auth_config))
         .route("/api/me", get(me))
         .route("/api/settings", get(get_settings).put(put_settings))
@@ -2003,6 +2103,97 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn operator_decides_admin_configures() {
+        use crate::remediation::tests as rem;
+        use axum::http::Method;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        state.user_auth = Some(std::sync::Arc::new(crate::auth::tests::user_auth(
+            Some("ravn-admins"),
+            Some("ravn-ops"),
+            None,
+        )));
+        let app = router(state);
+        let operator = crate::auth::tests::user_token_as("olive", serde_json::json!(["ravn-ops"]));
+        // No body: auth runs before the JSON extractor, so an authorized
+        // request is refused by the extractor and nothing is written.
+        let send = |method: Method, uri: String, token: String| {
+            let app = app.clone();
+            async move {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap();
+                app.oneshot(request).await.unwrap()
+            }
+        };
+        let id = Uuid::now_v7();
+        let (approve, reject) = (
+            format!("/api/remediations/{id}/approve"),
+            format!("/api/remediations/{id}/reject"),
+        );
+        for uri in [&approve, &reject] {
+            assert_eq!(
+                send(Method::POST, uri.clone(), operator.clone())
+                    .await
+                    .status(),
+                StatusCode::NOT_FOUND,
+                "operator {uri}"
+            );
+        }
+        let admin_routes = [
+            (Method::PUT, "/api/settings".to_string()),
+            (Method::PUT, "/api/control".to_string()),
+            (Method::DELETE, format!("/api/agents/{id}")),
+            (Method::PUT, format!("/api/agents/{id}/labels")),
+        ];
+        for (method, uri) in &admin_routes {
+            assert_eq!(
+                send(method.clone(), uri.clone(), operator.clone())
+                    .await
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "operator {method} {uri}"
+            );
+        }
+        let me = send(Method::GET, "/api/me".into(), operator.clone()).await;
+        let body = me.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({ "role": "operator" })
+        );
+        for uri in [&approve, &reject] {
+            assert_eq!(
+                send(Method::POST, uri.clone(), "test-viewer".into())
+                    .await
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "viewer {uri}"
+            );
+        }
+        assert_eq!(
+            send(Method::POST, approve.clone(), "test-admin".into())
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        for (method, uri) in admin_routes {
+            assert_ne!(
+                send(method.clone(), uri.clone(), "test-admin".into())
+                    .await
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "admin {method} {uri}"
+            );
+        }
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
     async fn control_state_is_durable_audited_and_freezes() {
         use crate::remediation::tests as rem;
         use std::time::Duration;
@@ -2024,7 +2215,13 @@ mod tests {
         assert!(matches!(
             state
                 .remediations
-                .insert_auto_approved(queued.clone(), &env, String::new(), &rem::no_limits())
+                .insert_auto_approved(
+                    queued.clone(),
+                    &env,
+                    String::new(),
+                    &rem::no_limits(),
+                    &rem::no_silence()
+                )
                 .await,
             crate::remediation::AutoOutcome::Queued(_)
         ));
@@ -2577,6 +2774,165 @@ mod tests {
         rem::drop_scratch_db(admin, pool, name).await;
     }
 
+    /// Admins write silences, viewers only read them; bad bodies get 400 and
+    /// every write is audited (#233).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn silences_api_is_admin_only_validated_and_audited() {
+        use crate::remediation::tests as rem;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let app = router(test_state(pool.clone()).await);
+        let send = |method: &str, uri: String, token: &str, body: Option<serde_json::Value>| {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(AUTHORIZATION, format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&body).ok(),
+                )
+            }
+        };
+        let ends_at = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let body = |reason: &str| serde_json::json!({"matchers": {"host": "web-*"}, "ends_at": ends_at, "reason": reason});
+        let list = "/api/silences".to_string();
+        let one = |id: &str| format!("/api/silences/{id}");
+        let random = Uuid::now_v7().to_string();
+
+        for (method, uri) in [
+            ("POST", list.clone()),
+            ("PUT", one(&random)),
+            ("DELETE", one(&random)),
+        ] {
+            let (status, _) = send(method, uri, "test-viewer", Some(body("x"))).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "viewer {method}");
+        }
+        assert_eq!(
+            send("GET", list.clone(), "test-viewer", None).await.0,
+            StatusCode::OK
+        );
+
+        let empty = serde_json::json!({"matchers": {}, "ends_at": ends_at, "reason": "r"});
+        assert_eq!(
+            send("POST", list.clone(), "test-admin", Some(empty))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let typo =
+            serde_json::json!({"matchers": {"hots": "h"}, "ends_at": ends_at, "reason": "r"});
+        let status = send("POST", list.clone(), "test-admin", Some(typo)).await.0;
+        assert!(
+            [StatusCode::BAD_REQUEST, StatusCode::UNPROCESSABLE_ENTITY].contains(&status),
+            "{status}"
+        );
+
+        let (status, made) = send("POST", list.clone(), "test-admin", Some(body("patching"))).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let made = made.unwrap();
+        let id = made["id"].as_str().unwrap().to_string();
+        assert_eq!(made["created_by"], "token:admin-token");
+        let (status, changed) = send("PUT", one(&id), "test-admin", Some(body("longer"))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(changed.unwrap()["reason"], "longer");
+        let (_, listed) = send("GET", list.clone(), "test-viewer", None).await;
+        assert_eq!(listed.unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(
+            send("DELETE", one(&id), "test-admin", None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            send("PUT", one(&random), "test-admin", Some(body("x")))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            send("DELETE", one(&id), "test-admin", None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (_, listed) = send("GET", list.clone(), "test-viewer", None).await;
+        assert!(listed.unwrap().as_array().unwrap().is_empty());
+
+        let actors: Vec<String> = sqlx::query_scalar("SELECT actor FROM silence_audit ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(actors, ["token:admin-token"; 3]);
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// A silenced event is stored, marked and quiet; an unmatched one, or one
+    /// outside a silence's window, still notifies (#233).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn silenced_event_is_stored_marked_and_quiet() {
+        use crate::ingest::{persist_message, tests as ing};
+        use crate::notify::Kind;
+        use crate::remediation::tests as rem;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        let mut delivery = test_notifier(&mut state);
+        let mut live = state.events_tx.subscribe();
+        let spec = crate::silence::SilenceSpec {
+            kind: crate::silence::Kind::Maintenance,
+            matchers: serde_json::from_value(serde_json::json!({"host": "web-0*"})).unwrap(),
+            starts_at: None,
+            ends_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            reason: "reboot".into(),
+        };
+        let silence = db::create_silence(&pool, "test-admin", &spec)
+            .await
+            .unwrap();
+        // Scheduled and ended silences on the other host match nothing now.
+        sqlx::query(
+            "INSERT INTO silences (id, kind, matchers, starts_at, ends_at, reason, created_by) VALUES \
+             (gen_random_uuid(), 'silence', '{\"host\":\"db-01\"}', now() + interval '1 hour', now() + interval '2 hours', 'later', 't'), \
+             (gen_random_uuid(), 'silence', '{\"host\":\"db-01\"}', now() - interval '2 hours', now() - interval '1 hour', 'over', 't')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let quiet = ing::message(Uuid::now_v7(), "web-01");
+        assert!(persist_message(&state, &quiet).await);
+        let stored = db::get_event(&pool, quiet.event.id).await.unwrap().unwrap();
+        assert_eq!(stored.silenced_by, Some(silence.id));
+        assert_eq!(live.try_recv().unwrap().silenced_by, Some(silence.id));
+        assert!(
+            delivery.rx.try_recv().is_err(),
+            "a silenced event must not notify"
+        );
+        assert_eq!(
+            state
+                .metrics
+                .notifications
+                .with_label_values(&["silenced"])
+                .get(),
+            1
+        );
+
+        let loud = ing::message(Uuid::now_v7(), "db-01");
+        assert!(persist_message(&state, &loud).await);
+        let stored = db::get_event(&pool, loud.event.id).await.unwrap().unwrap();
+        assert_eq!(stored.silenced_by, None);
+        let (_, n) = delivery.rx.try_recv().expect("an unmatched event notifies");
+        assert_eq!(n.kind, Kind::Event);
+        assert!(delivery.rx.try_recv().is_err());
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
     /// An approval-gated and an auto-executed remediation each notify once (#231).
     #[tokio::test]
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
@@ -2612,6 +2968,79 @@ mod tests {
         assert_eq!(n.kind, Kind::Auto);
         assert!(n.title.starts_with("auto-executed: "), "{}", n.title);
         assert!(delivery.rx.try_recv().is_err());
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// A matching silence holds an `auto` decision as a pending proposal with
+    /// no command and no notification (#233).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn silence_holds_auto_and_quiets_notifications() {
+        use crate::ingest::tests as ing;
+        use crate::notify::Kind;
+        use crate::remediation::tests as rem;
+        use std::sync::Arc;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        state.templates = Arc::new(rem::registry());
+        let mut delivery = test_notifier(&mut state);
+        let policy = toml::from_str("[[rule]]\ntier = \"safe\"\ndecision = \"auto\"").unwrap();
+        state.policy = Arc::new(crate::policy::PolicyEngine::new(
+            policy,
+            true,
+            rem::no_limits(),
+        ));
+        let spec = crate::silence::SilenceSpec {
+            kind: crate::silence::Kind::Silence,
+            matchers: serde_json::from_value(serde_json::json!({"host": "web-01"})).unwrap(),
+            starts_at: None,
+            ends_at: chrono::Utc::now() + chrono::Duration::hours(1),
+            reason: "patching".into(),
+        };
+        let silence = db::create_silence(&pool, "test-admin", &spec)
+            .await
+            .unwrap();
+        let count = |sql: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(sql)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            }
+        };
+        let silenced = || {
+            state
+                .metrics
+                .notifications
+                .with_label_values(&["silenced"])
+                .get()
+        };
+
+        crate::remediation::prepare(&state, &ing::message(Uuid::now_v7(), "web-01")).await;
+        prepare_done(&state).await;
+        assert_eq!(count("SELECT count(*) FROM remediation_commands").await, 0);
+        let pending = state.remediations.list(10, None, true).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        let rationale = &pending[0].proposal.rationale;
+        assert!(
+            rationale.ends_with(&format!("auto-execution held by silence {}", silence.id)),
+            "{rationale}"
+        );
+        assert!(
+            delivery.rx.try_recv().is_err(),
+            "a silenced proposal must not notify"
+        );
+        assert_eq!(silenced(), 1);
+
+        // Without a matching silence the same fault is queued and notifies.
+        crate::remediation::prepare(&state, &ing::message(Uuid::now_v7(), "web-02")).await;
+        prepare_done(&state).await;
+        assert_eq!(count("SELECT count(*) FROM remediation_commands").await, 1);
+        let (_, n) = delivery.rx.try_recv().expect("an auto-execution notifies");
+        assert_eq!(n.kind, Kind::Auto);
 
         rem::drop_scratch_db(admin, pool, name).await;
     }
@@ -3451,7 +3880,7 @@ mod tests {
                 ..Default::default()
             }),
         });
-        db::insert_message(&pool, &msg).await.unwrap();
+        db::insert_message(&pool, &msg, None).await.unwrap();
         let app = router(test_state(pool).await);
         let get = |id: Uuid| {
             app.clone().oneshot(
@@ -3479,10 +3908,10 @@ mod tests {
     async fn retried_event_is_acted_on_once() {
         let mut state = test_state(live_pool().await).await;
         state.templates = std::sync::Arc::new(
-            crate::remediation::TemplateRegistry::load_dir(std::path::Path::new(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../templates"
-            )))
+            crate::remediation::TemplateRegistry::load_dir(
+                std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates")),
+                None,
+            )
             .unwrap(),
         );
         state.events_tx = tokio::sync::broadcast::channel(16).0;
@@ -3622,9 +4051,10 @@ mod tests {
             rationale: "agent ownership test".into(),
             created_at: chrono::Utc::now(),
         };
-        let registry = crate::remediation::TemplateRegistry::load_dir(std::path::Path::new(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates"),
-        ))
+        let registry = crate::remediation::TemplateRegistry::load_dir(
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates")),
+            None,
+        )
         .unwrap();
         let approval = ravn_core::ApprovalRef::PolicyAuto;
         let env = crate::remediation::build_command(
@@ -3643,7 +4073,8 @@ mod tests {
                     proposal,
                     &env,
                     String::new(),
-                    &crate::remediation::tests::no_limits()
+                    &crate::remediation::tests::no_limits(),
+                    &crate::remediation::tests::no_silence()
                 )
                 .await,
             crate::remediation::AutoOutcome::Queued(_)
@@ -3818,10 +4249,10 @@ mod tests {
     async fn pending_remediation() -> (AppState, ravn_core::RemediationProposal) {
         let mut state = test_state(live_pool().await).await;
         state.templates = std::sync::Arc::new(
-            crate::remediation::TemplateRegistry::load_dir(std::path::Path::new(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../templates"
-            )))
+            crate::remediation::TemplateRegistry::load_dir(
+                std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates")),
+                None,
+            )
             .unwrap(),
         );
         let proposal = ravn_core::RemediationProposal {
@@ -3937,7 +4368,7 @@ mod tests {
         .replacen("version = 1", "version = 2", 1);
         std::fs::write(dir.path().join("failed-unit-restart.toml"), toml).unwrap();
         state.templates = std::sync::Arc::new(
-            crate::remediation::TemplateRegistry::load_dir(dir.path()).unwrap(),
+            crate::remediation::TemplateRegistry::load_dir(dir.path(), None).unwrap(),
         );
         let changed = preview_remediation(State(state.clone()), Path(p.id)).await;
         assert_eq!(changed.status(), StatusCode::CONFLICT);
@@ -4363,16 +4794,46 @@ mod tests {
     }
 
     #[test]
-    fn rbac_by_method() {
+    fn rbac_by_route() {
         use axum::http::Method;
+        let approve = Some("/api/remediations/{id}/approve");
+        let reject = Some("/api/remediations/{id}/reject");
+        let admin_only = [
+            (Method::PUT, Some("/api/settings")),
+            (Method::PUT, Some("/api/control")),
+            (Method::DELETE, Some("/api/agents/{id}")),
+            (Method::PUT, Some("/api/agents/{id}/labels")),
+            (Method::POST, Some("/api/silences")), // any other route: default-deny
+            (Method::POST, None),                  // matched no route
+        ];
         // Viewer: read-only.
-        assert!(authorized(&Method::GET, Role::Viewer));
-        assert!(!authorized(&Method::PUT, Role::Viewer));
-        assert!(!authorized(&Method::DELETE, Role::Viewer));
+        assert!(authorized(
+            &Method::GET,
+            Some("/api/settings"),
+            Role::Viewer
+        ));
+        assert!(!authorized(&Method::POST, approve, Role::Viewer));
+        assert!(!authorized(&Method::POST, reject, Role::Viewer));
+        // Operator: reads, approves and rejects; nothing else.
+        assert!(authorized(
+            &Method::GET,
+            Some("/api/settings"),
+            Role::Operator
+        ));
+        assert!(authorized(&Method::POST, approve, Role::Operator));
+        assert!(authorized(&Method::POST, reject, Role::Operator));
+        for (method, path) in &admin_only {
+            assert!(
+                !authorized(method, *path, Role::Operator),
+                "{method} {path:?}"
+            );
+        }
         // Admin: everything.
-        assert!(authorized(&Method::GET, Role::Admin));
-        assert!(authorized(&Method::PUT, Role::Admin));
-        assert!(authorized(&Method::DELETE, Role::Admin));
+        assert!(authorized(&Method::GET, None, Role::Admin));
+        assert!(authorized(&Method::POST, approve, Role::Admin));
+        for (method, path) in &admin_only {
+            assert!(authorized(method, *path, Role::Admin), "{method} {path:?}");
+        }
     }
 
     fn write_legacy_settings_0644(path: &std::path::Path) {
@@ -4597,8 +5058,10 @@ mod tests {
             .unwrap()
     }
 
+    /// An unreadable database holds `auto` at the silence read (#233, D7),
+    /// before the limits are read, so nothing reaches the auto transaction.
     #[tokio::test]
-    async fn prepare_fails_closed_when_the_limits_cannot_be_read() {
+    async fn prepare_fails_closed_when_the_database_cannot_be_read() {
         use std::{sync::Arc, time::Duration};
         let mut state = test_state(unreachable_pool()).await;
         state.templates = Arc::new(crate::remediation::tests::registry());
@@ -4627,6 +5090,24 @@ mod tests {
             .unwrap()
             .unwrap(),
         );
+        assert_eq!(proposed(&state, "auto"), 0);
+        assert_eq!(proposed(&state, "approve"), 1);
+        assert_eq!(state.metrics.circuit_breaker_trips.get(), 0);
+    }
+
+    /// A failed auto transaction (lock or limits unreadable) counts as an
+    /// overflow and notifies nothing; the store test covers how it fails.
+    #[tokio::test]
+    async fn failed_auto_counts_as_breaker_overflow() {
+        let state = test_state(unreachable_pool()).await;
+        let out = crate::remediation::record_auto_outcome(
+            &state,
+            crate::remediation::AutoOutcome::Failed,
+            Uuid::now_v7(),
+            "t",
+            "h",
+        );
+        assert_eq!(out, None);
         assert_eq!(state.metrics.circuit_breaker_overflow.get(), 1);
         assert_eq!(state.metrics.circuit_breaker_trips.get(), 0);
     }

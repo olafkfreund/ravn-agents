@@ -51,6 +51,10 @@ pub enum Source {
     /// Synthetic event emitted by the control plane itself for self-observability
     /// (#149): circuit-breaker trips, kill-switch activations, etc.
     RavnInternal,
+    /// Host health check from the agent (#249): disk, inodes, cert, clock, probe.
+    HostCheck,
+    /// Kernel OOM kill seen in the journal by the agent (#249).
+    OomKill,
 }
 
 /// A normalized detection event.

@@ -26,6 +26,126 @@ Action needed only if you route `event` notifications.
   incidents and incident links older than the cutoff; an incident idle for a
   day is resolved first.
 
+## An operator role and a second approver ([#245](https://github.com/olafkfreund/ravn-agents/issues/245))
+
+No action needed: with neither new variable set, roles and approval work as
+before. See `SECURITY.md`.
+
+- `RAVN_OIDC_OPERATOR_GROUP` (Helm `server.oidc.operatorGroup`): members may
+  approve and reject remediations but not change settings, control or agents.
+  `/api/me` can now answer `operator`.
+- `RAVN_SECOND_APPROVER_TIER` (`guarded` or `dangerous`; any other value stops
+  the server at start): a proposal at or above that tier needs two named OIDC
+  users. The first approval answers **202** `{"approved": false,
+  "awaiting_second_approver": true}` and queues nothing, so scripts that take
+  any 2xx as "queued" are wrong; static tokens, `insecure` and `ravn-mcp` with
+  a static token get 403 on such a proposal.
+- Set the tier only once every replica runs this version: an older replica
+  queues on the first approval.
+- To roll back, unset both variables: the old server ignores them, so
+  operators get viewer access. A `first_approval` row left in
+  `remediation_transitions` is inert: the old server approves on the next click.
+
+## Signed templates and policy ([#244](https://github.com/olafkfreund/ravn-agents/issues/244))
+
+No action needed; signing is opt-in.
+
+To turn it on:
+
+```bash
+# On an offline host: make the key; the public key goes to stdout.
+ravn-server templates keygen offline.key > keys/offline.pub
+# Sign every template, and the policy file with its own command.
+ravn-server templates sign offline.key templates/*.toml
+ravn-server templates sign-policy offline.key policy.toml
+```
+
+Ship each `<file>.sig` beside its file, copy the public key files into a
+directory on the control plane and set `RAVN_TEMPLATE_KEYS_DIR` to it. From
+then on the start fails, naming the file, when a template or the policy file
+has no valid signature. The key must be a separate offline key: the start also
+fails when the directory holds the command-signing key. The server's user must
+not be able to write to the directory. NixOS: set
+`systemd.services.ravn-server.environment.RAVN_TEMPLATE_KEYS_DIR`. Helm: not
+supported yet; the chart cannot mount a keys directory. Without the variable
+nothing changes, and the start logs one warning.
+
+To rotate the key: add the new public key file to the directory, re-sign every
+file with the new key, then remove the old public key file.
+
+`RAVN_COMMAND_PREVIOUS_KEYS_DIR` now follows symlinks, as Kubernetes Secret
+mounts use: a symlinked key there is now trusted, and a dangling or unreadable
+entry stops the start.
+
+## Host taps ([#249](https://github.com/olafkfreund/ravn-agents/issues/249))
+
+Agents gain five taps and two event kinds: `host_check` (disk and inode
+usage, TLS certificate expiry, clock sync, DNS/TCP probes) and `oom_kill`
+(kernel OOM kills, which used to arrive as generic `journald` lines).
+
+- Upgrade the control plane first, then the agents. An older server cannot
+  decode the new kinds and drops those messages.
+- New events appear on upgrade: disk, clock and OOM detection are on by
+  default. A filesystem already over 90 % raises once when the agent starts.
+  Certificates and probes stay idle until you list files, endpoints or
+  targets.
+- Turn a tap off in the agent's TOML (on NixOS, under
+  `services.ravn.agent.settings.detection`): `disk.enable = false`,
+  `clock.enable = false`, `oom.enable = false`; empty `certs.files`,
+  `certs.endpoints` and `probes.targets` keep those idle. See
+  [Host checks](./host-quickstart.md#host-checks-249) for every setting and
+  the sandbox limits.
+- No change to the `ravnd` unit or the NixOS module.
+
+## Silences and maintenance windows ([#233](https://github.com/olafkfreund/ravn-agents/issues/233))
+
+No configuration change. See [Silences and maintenance windows](silences.md).
+
+- Migration `0015_silences.sql` adds the `silences` table, the append-only
+  `silence_audit` table and a nullable `events.silenced_by` column. The column
+  has no default, so Postgres only changes metadata, even on a large
+  `events` table.
+- New endpoints: `GET`, `POST /api/silences` and `PUT`, `DELETE
+  /api/silences/{id}`. Writes need an admin.
+- Ravn sends no `event`, `proposal` or `auto` notification for what a silence
+  matches, and holds a matched `auto` for approval. With no silence, nothing
+  changes.
+- `ravn_notifications_total` has a new outcome, `silenced`.
+- MCP: an eighth read-only tool, `list_silences`. Clients that pin the tool
+  count must allow for it.
+- Rolling upgrades: a replica still on the older server ignores silences and
+  can auto-run a remediation a silence matches. Finish the upgrade before you
+  rely on a silence.
+- Backups: `silence_audit` is checked by `scripts/backup-restore-check.sh`
+  like the other audit tables.
+- Rollback: an older `ravn-server` ignores the tables and the column, but the
+  migration must stay applied (the migrator refuses a missing migration).
+  Silences do nothing under the older server.
+
+## A fix counts only if the fault stays away ([#234](https://github.com/olafkfreund/ravn-agents/issues/234))
+
+- After a remediation reports `succeeded`, the server watches
+  `RAVN_REMEDIATION_SOAK_SECS` (default `900`, `60` to `86400`) for the same
+  fault on the same host. If it returns inside that window, the record is
+  marked `recurred`; otherwise it reads `effective` once the window passes.
+  Records in `GET /api/remediations` gain an `effectiveness` field
+  (`soaking`, `effective` or `recurred`), shown in the portal.
+- With auto-remediation on: once `RAVN_REMEDIATION_RECUR_MAX` (default `1`, at
+  least `1`) remediations of one fault on one host with one template have
+  recurred since the last effective one, auto decisions for that fault wait
+  for a human. The hold is announced by a `Remediation ineffective` event and
+  counted in `ravn_circuit_breaker_trips_total`; a human-approved run that
+  soaks clean lets auto run again. If the recurrence check itself fails, that
+  event's auto decision also waits for a human and is counted in
+  `ravn_circuit_breaker_overflow_total`. With auto off (the default) only the
+  record and the knowledge base's recall change.
+- Migration 0014 adds two nullable columns to `remediation_records` (nothing
+  to backfill), but checking the new column's constraint scans the table
+  under a lock that blocks reads and writes, and building its index then
+  blocks writes, so upgrade in a quiet window. An older `ravn-server` refuses
+  to start once 0014 is applied: to roll back, keep the migration file or
+  delete its row with `DELETE FROM _sqlx_migrations WHERE version = 14;`.
+
 ## ravn-mcp over HTTP, and a system-health tool ([#257](https://github.com/olafkfreund/ravn-agents/issues/257))
 
 No action needed; stdio stays the default and HTTP is opt-in.

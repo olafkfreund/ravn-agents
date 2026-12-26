@@ -161,6 +161,10 @@ spec:
             - name: RAVN_OIDC_ADMIN_GROUP
               value: {{ .adminGroup | quote }}
             {{- end }}
+            {{- if .operatorGroup }}
+            - name: RAVN_OIDC_OPERATOR_GROUP
+              value: {{ .operatorGroup | quote }}
+            {{- end }}
             {{- if .viewerGroup }}
             - name: RAVN_OIDC_VIEWER_GROUP
               value: {{ .viewerGroup | quote }}

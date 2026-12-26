@@ -6,6 +6,7 @@ import { Topology } from "./pages/Topology";
 import { Remediations } from "./pages/Remediations";
 import { Incidents } from "./pages/Incidents";
 import { Settings } from "./pages/Settings";
+import { Silences } from "./pages/Silences";
 
 export function App() {
   return (
@@ -18,6 +19,7 @@ export function App() {
         <Route path="/incidents" element={<Incidents />} />
         <Route path="/remediations" element={<Remediations />} />
         <Route path="/settings" element={<Settings />} />
+        <Route path="/silences" element={<Silences />} />
         <Route path="*" element={<Navigate to="/events" replace />} />
       </Route>
     </Routes>

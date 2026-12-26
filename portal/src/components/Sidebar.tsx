@@ -14,6 +14,7 @@ const NAV: NavItem[] = [
   { to: "/incidents", label: "Incidents", glyph: "◆" },
   { to: "/remediations", label: "Remediations", glyph: "⟳" },
   { to: "/settings", label: "Settings", glyph: "⚙" },
+  { to: "/silences", label: "Silences", glyph: "⊘" },
 ];
 
 export function Sidebar({ open, onClose }: { open: boolean; onClose: () => void }) {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  approveRemediation,
   capabilityText,
   incidentErrorMessage,
   listIncidents,
@@ -71,4 +72,24 @@ test("listIncidents asks for a status and incident errors name incidents", async
   const err = await listIncidents().catch((e: unknown) => e);
   assert.equal(seen[1], "/api/incidents");
   assert.equal(incidentErrorMessage(err), "already resolved");
+});
+
+test("approveRemediation reports a pending second approval", async (t) => {
+  const { fetch, sessionStorage } = globalThis;
+  t.after(() => Object.assign(globalThis, { fetch, sessionStorage }));
+  Object.assign(globalThis, {
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  });
+  const seen: string[] = [];
+  const replies = [
+    Response.json({ approved: false, awaiting_second_approver: true }, { status: 202 }),
+    Response.json({ approved: true, command_id: "c" }),
+  ];
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    seen.push(`${init?.method} ${String(input)}`);
+    return replies.shift()!;
+  };
+  assert.equal(await approveRemediation("p1"), true);
+  assert.equal(await approveRemediation("p1"), false);
+  assert.deepEqual(seen, ["POST /api/remediations/p1/approve", "POST /api/remediations/p1/approve"]);
 });

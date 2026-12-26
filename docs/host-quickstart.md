@@ -188,6 +188,65 @@ On first start `ravnd` enrolls: it receives its certificate and its own API
 token, stored under `/var/lib/ravn-agent/credentials/` (mode 0600). After
 that the bootstrap token is only needed to enroll new agents.
 
+### Host checks (#249)
+
+Five more taps watch the host itself. Disk, clock and OOM detection are on by
+default; certificates and probes stay idle until you list something. Add any of
+these tables to `/etc/ravn/ravn-agent.toml` (on NixOS, under
+`services.ravn.agent.settings.detection`):
+
+```toml
+[detection.disk]
+enable = true                              # default
+paths = ["/", "/boot", "/nix", "/var"]     # default; missing paths and read-only images (squashfs, erofs, composefs) are skipped
+threshold_percent = 90                     # default, 6 to 100; bytes and inodes
+[detection.certs]
+files = []                                 # PEM files; default none
+endpoints = []                             # "host:port", HTTPS; default none
+warn_days = 14                             # default
+[detection.clock]
+enable = true                              # default
+[detection.probes]
+targets = []                               # "host:port"; default none
+[detection.oom]
+enable = true                              # default
+```
+
+| Tap | Event | Raised when | Cleared when |
+|-----|-------|-------------|--------------|
+| disk | `host_check`, check `disk` / `inodes` | usage at or above `threshold_percent` (`Error`) | usage 5 points below the threshold (`Info`) |
+| certs | `host_check`, check `cert` | fewer than `warn_days` left (`Warning`), expired (`Critical`), unreadable or unreachable (`Warning`) | renewed (`Info`) |
+| clock | `host_check`, check `clock` | timedated reports `NTPSynchronized=false` for two polls, 5 min apart (`Warning`) | synchronized for two polls (`Info`) |
+| probes | `host_check`, check `probe` | DNS or TCP connect fails for two polls, 1 min apart (`Error`) | succeeds for two polls (`Info`) |
+| oom | `oom_kill` | each kernel OOM kill in the journal (`Error`) | point event, no recovery |
+
+The `ravnd` sandbox is unchanged, so each tap works within it:
+
+- `ProtectHome=yes` hides `/home`, `/root` and `/run/user`: the disk tap
+  cannot watch them.
+- A certificate file the `ravnd` user cannot read (for example under
+  `/var/lib/acme`, mode 0750) reports `certificate check failed`. Give
+  `ravnd` the file's group with a drop-in:
+
+  ```bash
+  sudo mkdir -p /etc/systemd/system/ravnd.service.d
+  sudo tee /etc/systemd/system/ravnd.service.d/certs.conf >/dev/null <<'EOF'
+  [Service]
+  SupplementaryGroups=acme
+  EOF
+  sudo systemctl daemon-reload && sudo systemctl restart ravnd
+  ```
+
+  On NixOS: `systemd.services.ravnd.serviceConfig.SupplementaryGroups = [ "acme" ];`
+  (keep the groups the module already sets).
+- Endpoints are read over HTTPS without verifying trust (the tap only reads
+  the leaf certificate's expiry, so an expired one must still be readable).
+  A TLS service on another protocol (SMTPS, LDAPS) reports an error.
+- `ProtectClock=yes` blocks `adjtimex`, so the clock tap asks timedated over
+  the system bus instead; it reports sync state, not the offset.
+- OOM kills come from the journal; `RAVN_JOURNALD_SKIP_KERNEL` and
+  `journald.enable = false` turn them off too.
+
 ---
 
 ## Step 4 — Install and start the systemd unit
@@ -347,6 +406,7 @@ sudo systemctl daemon-reload
 | `ravnd` fails to start | `journalctl -u ravnd -n 50` — config parse errors appear here |
 | Agent not visible in portal | Verify `server.url` is the final URL (no redirects) and port 18090 is reachable; check `journalctl -u ravnd` for enrollment or HTTP errors |
 | `ProtectSystem=strict` blocks a write | Add a `ReadWritePaths=` drop-in for the specific path |
+| Portal shows `clock not NTP-synchronized` on a host without time sync (a VM synced by its hypervisor, for example) | `timedatectl` shows `System clock synchronized: no`. Enable timesyncd or chrony, or set `detection.clock.enable = false` |
 | Actuator not healing | Confirm `RAVN_COMMAND_PUBKEY` matches the key on the control plane; check `journalctl -u ravn-actuator` |
 | The log shows `failed-unit tap stopped; retrying ... connecting to D-Bus: I/O error: failed to read from socket` or the portal shows `failed-unit detection is down` | Usually the `ravnd` user is missing (`grep '^ravnd:' /etc/passwd` prints nothing): stop `ravnd`, run the `useradd` line of Step 4, and start `ravnd`. Otherwise the system bus is unreachable; the error in `journalctl -u ravnd` names the cause. When the tap reaches systemd again without a restart, the portal shows `failed-unit detection recovered`. After a restart of `ravnd` no recovery event is sent; `failed-unit tap polling` in the log with no `failed-unit tap stopped` after it confirms that detection works |
 

@@ -20,13 +20,13 @@ pub use heartbeat::Heartbeat;
 pub use message::{Explanation, Message};
 pub use payload::{
     kube_severity_for_reason, AgentSilencePayload, AlertPayload, AlertStatus, AuthPayload,
-    CircuitBreakerTripPayload, ConfigDriftPayload, Extra, FailedUnitPayload, JournaldPayload,
-    KubeNodePayload, KubeWorkloadPayload, Payload, UpdatePayload,
+    CircuitBreakerTripPayload, ConfigDriftPayload, Extra, FailedUnitPayload, HostCheckPayload,
+    JournaldPayload, KubeNodePayload, KubeWorkloadPayload, OomKillPayload, Payload, UpdatePayload,
 };
 pub use redact::redact;
 pub use remediation::{
     is_valid_k8s_label, is_valid_k8s_subdomain, ActionResult, ActionStatus, ApprovalRef,
-    Capability, CommandEnvelope, Condition, Decision, ParamType, ParameterSpec,
+    Capability, CommandEnvelope, Condition, Decision, Effectiveness, ParamType, ParameterSpec,
     RemediationProposal, RemediationRecord, RenderError, RiskTier, Rollback, Template,
     TemplateError, TemplateMatch, Verify,
 };
@@ -143,6 +143,41 @@ mod tests {
         let msg: Message = serde_json::from_str(json).expect("old-schema message must still parse");
         assert_eq!(msg.event.source(), Source::Journald);
         assert!(msg.explanation.is_none());
+    }
+
+    #[test]
+    fn host_check_and_oom_kill_round_trip() {
+        // The two host-tap kinds (#249) keep their wire names and sources.
+        for (payload, kind, source) in [
+            (
+                Payload::HostCheck(HostCheckPayload {
+                    check: "disk".into(),
+                    target: "/".into(),
+                    detail: "93.1% used (threshold 90%)".into(),
+                    value: Some(93.1),
+                    ..Default::default()
+                }),
+                r#""kind":"host_check""#,
+                Source::HostCheck,
+            ),
+            (
+                Payload::OomKill(OomKillPayload {
+                    process: "argocd-applicat".into(),
+                    pid: Some(1610336),
+                    message: "Out of memory: Killed process 1610336 (argocd-applicat)".into(),
+                    ..Default::default()
+                }),
+                r#""kind":"oom_kill""#,
+                Source::OomKill,
+            ),
+        ] {
+            let msg = Message::new(sample_event(payload));
+            let json = serde_json::to_string(&msg).unwrap();
+            assert!(json.contains(kind), "{json}");
+            let back: Message = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, msg);
+            assert_eq!(back.event.source(), source);
+        }
     }
 
     #[test]

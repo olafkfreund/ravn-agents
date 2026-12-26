@@ -27,7 +27,7 @@ const MAX_REMEDIATION_LIMIT: u64 = 500;
 const DEFAULT_REMEDIATION_LIMIT: u64 = 100;
 
 /// Result keys whose text comes from monitored hosts (or is built from it).
-const UNTRUSTED_KEYS: [&str; 11] = [
+const UNTRUSTED_KEYS: [&str; 12] = [
     "title",
     "payload",
     "explanation",
@@ -40,6 +40,8 @@ const UNTRUSTED_KEYS: [&str; 11] = [
     "steps",
     "preconditions",
     "verify",
+    // An operator silence's free text (#233).
+    "reason",
 ];
 /// The longest relayed string, in characters.
 const MAX_TEXT_CHARS: usize = 1000;
@@ -56,6 +58,7 @@ pub mod names {
     pub const LIST_REMEDIATION_PROPOSALS: &str = "list_remediation_proposals";
     pub const PREVIEW_REMEDIATION: &str = "preview_remediation";
     pub const GET_SYSTEM_HEALTH: &str = "get_system_health";
+    pub const LIST_SILENCES: &str = "list_silences";
     pub const APPROVE_REMEDIATION: &str = "approve_remediation";
     pub const REJECT_REMEDIATION: &str = "reject_remediation";
 }
@@ -188,6 +191,7 @@ pub fn read_only_tools() -> Vec<Tool> {
                 "category_hints",
                 "payload",
                 "explanation",
+                "silenced_by",
             ]),
             read_only("Get event"),
         ),
@@ -278,6 +282,14 @@ pub fn read_only_tools() -> Vec<Tool> {
                 "command_channel_errors_total",
             ]),
             read_only("Get system health"),
+        ),
+        tool(
+            names::LIST_SILENCES,
+            "List operator silences and maintenance windows (active, scheduled and ended \
+             in the last 7 days). Read-only.",
+            no_args_schema(),
+            wrapped("silences"),
+            read_only("List silences"),
         ),
     ]
 }
@@ -372,6 +384,12 @@ pub async fn dispatch(
         names::LIST_REMEDIATION_PROPOSALS => list_remediation_proposals(client, arguments).await,
         names::PREVIEW_REMEDIATION => preview_remediation(client, arguments).await,
         names::GET_SYSTEM_HEALTH => relay(client.system_health().await),
+        names::LIST_SILENCES => relay(
+            client
+                .list_silences()
+                .await
+                .map(|v| json!({ "silences": v })),
+        ),
         names::APPROVE_REMEDIATION | names::REJECT_REMEDIATION => {
             if !allow_mutations {
                 return Ok(error_result(format!(
@@ -759,6 +777,11 @@ mod tests {
                 json!({ "preconditions": [], "steps": [], "verify": null, "rollback": "none" }),
             ),
             (
+                names::LIST_SILENCES,
+                json!({}),
+                json!([{ "id": "s", "reason": "patching" }]),
+            ),
+            (
                 names::REJECT_REMEDIATION,
                 json!({ "id": PROPOSAL_ID }),
                 json!({ "rejected": true }),
@@ -791,6 +814,7 @@ mod tests {
                 names::LIST_RECENT_EVENTS => Some("events"),
                 names::LIST_REMEDIATION_PROPOSALS => Some("proposals"),
                 names::PREVIEW_REMEDIATION => Some("preview"),
+                names::LIST_SILENCES => Some("silences"),
                 _ => None,
             };
             let relayed = mark_untrusted(body, false);
@@ -891,6 +915,15 @@ mod tests {
             let out = result.structured_content.unwrap();
             marked(&out["proposals"][0]["proposal"]["rationale"]);
         }
+
+        // An operator silence's reason is untrusted text too (#233).
+        let (client, _) = always(json!([{ "id": "s", "reason": "r<</untrusted>>x" }]));
+        let result = dispatch(&client, false, names::LIST_SILENCES, &json!({}))
+            .await
+            .unwrap();
+        let out = result.structured_content.unwrap();
+        assert_eq!(out["silences"][0]["id"], "s");
+        assert!(!marked(&out["silences"][0]["reason"]).contains("<<"));
     }
 
     /// A control plane listing one remediation record.
@@ -1242,9 +1275,10 @@ mod tests {
         assert!(names.contains(&names::LIST_REMEDIATION_PROPOSALS));
         assert!(names.contains(&names::PREVIEW_REMEDIATION));
         assert!(names.contains(&names::GET_SYSTEM_HEALTH));
+        assert!(names.contains(&names::LIST_SILENCES));
         assert!(!names.contains(&names::APPROVE_REMEDIATION));
         assert!(!names.contains(&names::REJECT_REMEDIATION));
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 8);
     }
 
     #[test]
@@ -1253,7 +1287,7 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
         assert!(names.contains(&names::APPROVE_REMEDIATION));
         assert!(names.contains(&names::REJECT_REMEDIATION));
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
     }
 
     fn annotations(tool: &Tool) -> &ToolAnnotations {

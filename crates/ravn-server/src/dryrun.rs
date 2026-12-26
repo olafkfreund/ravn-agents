@@ -1,6 +1,10 @@
 //! `ravn-server templates test` (#235): run a fixture event through the
 //! templates offline — match, parameters, policy decision and the exact steps
 //! approval would sign — with no database, NATS, signing key or network.
+//!
+//! `templates keygen`, `sign` and `sign-policy` (#244) make an offline key and
+//! sign templates and the policy file with it; `test --keys <dir>` checks the
+//! signatures. None of them reads the command-signing key.
 
 use std::path::Path;
 
@@ -11,19 +15,73 @@ use crate::policy::{BlastLimits, Policy, PolicyDecision, PolicyEngine, Target};
 use crate::remediation::{event_field, preview_steps, resolve_params, TemplateRegistry};
 
 const USAGE: &str =
-    "usage: ravn-server templates test <dir> <event.json> [--policy <file>] [--auto]";
+    "usage: ravn-server templates test <dir> <event.json> [--policy <file>] [--auto] [--keys <dir>]
+       ravn-server templates keygen <key-file>
+       ravn-server templates sign <key-file> <template.toml>...
+       ravn-server templates sign-policy <key-file> <policy.toml>";
 
-/// Entry point for `ravn-server templates ...`; exits 1 when no proposal would be made.
+/// Entry point for `ravn-server templates ...`; `test` exits 1 when no proposal would be made.
 pub fn main(args: Vec<String>) -> anyhow::Result<()> {
-    let mut rest = args.iter().map(String::as_str);
-    if rest.next() != Some("test") {
-        anyhow::bail!("{USAGE}");
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words[..] {
+        ["test", ..] => test(&words[1..]),
+        ["keygen", path] => keygen(path),
+        ["sign", key, ref files @ ..] if !files.is_empty() => {
+            sign(key, files, ravn_crypto::TEMPLATE_SIG_DOMAIN)
+        }
+        ["sign-policy", key, file] => sign(key, &[file], ravn_crypto::POLICY_SIG_DOMAIN),
+        _ => anyhow::bail!("{USAGE}"),
     }
-    let (mut positional, mut policy, mut auto) = (Vec::new(), None, false);
+}
+
+/// Write a new offline signing key (`0600`) and print its public key. Never
+/// overwrites: `create_new` refuses any existing path, a dangling symlink too.
+fn keygen(path: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("{path} exists; refusing to overwrite a signing key")
+        }
+        r => r.with_context(|| format!("creating {path}"))?,
+    };
+    let key = ravn_crypto::generate_signing_key();
+    f.write_all(ravn_crypto::signing_key_to_b64(&key).as_bytes())?;
+    println!(
+        "{}",
+        ravn_crypto::verifying_key_to_b64(&key.verifying_key())
+    );
+    Ok(())
+}
+
+/// Write `<file>.sig` for each file, signed with the key in `key_file`.
+fn sign(key_file: &str, files: &[&str], domain: &[u8]) -> anyhow::Result<()> {
+    let text = std::fs::read_to_string(key_file).with_context(|| format!("reading {key_file}"))?;
+    let key =
+        ravn_crypto::signing_key_from_b64(&text).map_err(|e| anyhow::anyhow!("{key_file}: {e}"))?;
+    for file in files {
+        let bytes = std::fs::read(file).with_context(|| format!("reading {file}"))?;
+        let sig_path = format!("{file}.sig");
+        let sig = ravn_crypto::sign_detached(&key, domain, &bytes);
+        std::fs::write(&sig_path, sig + "\n").with_context(|| format!("writing {sig_path}"))?;
+        println!("{sig_path}");
+    }
+    Ok(())
+}
+
+fn test(args: &[&str]) -> anyhow::Result<()> {
+    let mut rest = args.iter().copied();
+    let (mut positional, mut policy, mut auto, mut keys) = (Vec::new(), None, false, None);
     while let Some(arg) = rest.next() {
         match arg {
             "--auto" => auto = true,
             "--policy" => policy = Some(rest.next().context(USAGE)?),
+            "--keys" => keys = Some(rest.next().context(USAGE)?),
             a if a.starts_with('-') => anyhow::bail!("unknown flag {a}\n{USAGE}"),
             a => positional.push(a),
         }
@@ -31,11 +89,15 @@ pub fn main(args: Vec<String>) -> anyhow::Result<()> {
     let [dir, event] = positional[..] else {
         anyhow::bail!("{USAGE}");
     };
+    if keys.is_none() {
+        eprintln!("note: signatures not checked; pass --keys <dir> to check them");
+    }
     let out = run(
         Path::new(dir),
         Path::new(event),
         policy.map(Path::new),
         auto,
+        keys,
     )?;
     println!("{}", serde_json::to_string_pretty(&out)?);
     if !proposes(&out) {
@@ -50,17 +112,24 @@ fn proposes(out: &Value) -> bool {
 }
 
 /// Build the dry-run report for one event.
-fn run(dir: &Path, event: &Path, policy: Option<&Path>, auto: bool) -> anyhow::Result<Value> {
+fn run(
+    dir: &Path,
+    event: &Path,
+    policy: Option<&Path>,
+    auto: bool,
+    keys: Option<&str>,
+) -> anyhow::Result<Value> {
     // The loaders turn a missing path into an empty default; here that would hide a typo.
     if !dir.is_dir() {
         anyhow::bail!("templates directory {} not found", dir.display());
     }
+    let ring = keys.map(crate::command::load_trusted_keys).transpose()?;
     let policy = match policy {
         Some(p) if !p.is_file() => anyhow::bail!("policy file {} not found", p.display()),
-        Some(p) => Policy::load_file(p)?,
+        Some(p) => Policy::load_file(p, ring.as_ref())?,
         None => Policy::default(),
     };
-    let registry = TemplateRegistry::load_dir(dir)?;
+    let registry = TemplateRegistry::load_dir(dir, ring.as_ref())?;
     let text =
         std::fs::read_to_string(event).with_context(|| format!("reading {}", event.display()))?;
     let event: ravn_core::Event =
@@ -117,7 +186,7 @@ mod tests {
     }
 
     fn test(event: &Path, policy: Option<&Path>, auto: bool) -> Value {
-        run(&repo("templates"), event, policy, auto).unwrap()
+        run(&repo("templates"), event, policy, auto, None).unwrap()
     }
 
     #[test]
@@ -192,13 +261,14 @@ mod tests {
     #[test]
     fn dryrun_missing_paths_are_errors() {
         let event = fixture("failed-unit-nginx");
-        let err = run(&repo("no-such-dir"), &event, None, false).unwrap_err();
+        let err = run(&repo("no-such-dir"), &event, None, false, None).unwrap_err();
         assert!(err.to_string().contains("not found"), "{err}");
         let err = run(
             &repo("templates"),
             &event,
             Some(&repo("no-such-policy.toml")),
             false,
+            None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("policy file"), "{err}");
@@ -215,12 +285,27 @@ mod tests {
             "--bogus".into()
         ])
         .is_err());
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for bad in [
+            &["sign"][..],
+            &["sign", "k"],
+            &["sign-policy", "k", "a", "b"],
+            &["keygen"],
+            &["bogus"],
+        ] {
+            assert!(main(args(bad)).is_err(), "{bad:?}");
+        }
+        let existing = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(existing.path(), "keep").unwrap();
+        let path = existing.path().to_str().unwrap();
+        assert!(main(args(&["keygen", path])).is_err());
+        assert_eq!(std::fs::read_to_string(existing.path()).unwrap(), "keep");
     }
 
     #[test]
     fn dryrun_server_ignores_fixtures_dir() {
         assert!(repo("templates/fixtures").is_dir());
-        let reg = TemplateRegistry::load_dir(&repo("templates")).unwrap();
+        let reg = TemplateRegistry::load_dir(&repo("templates"), None).unwrap();
         for id in [
             "failed-unit-restart",
             "k8s-pod-restart",

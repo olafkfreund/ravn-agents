@@ -120,6 +120,12 @@ fn stored_event_schema_has_fields_the_event_tools_surface() {
             "StoredEvent schema must require `{field}`"
         );
     }
+    // Optional, so in `properties` only: the silence that quieted it (#233).
+    assert!(
+        doc.pointer("/components/schemas/StoredEvent/properties/silenced_by")
+            .is_some(),
+        "StoredEvent schema must carry `silenced_by`"
+    );
 }
 
 #[test]
@@ -220,7 +226,7 @@ fn tool_input_schemas_are_well_formed_json_schema() {
 }
 
 #[test]
-fn exactly_seven_read_only_and_two_gated_tools() {
-    assert_eq!(tools::read_only_tools().len(), 7);
+fn exactly_eight_read_only_and_two_gated_tools() {
+    assert_eq!(tools::read_only_tools().len(), 8);
     assert_eq!(tools::mutating_tools().len(), 2);
 }

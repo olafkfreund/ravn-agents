@@ -141,6 +141,17 @@ impl IntoResponse for ApiError {
     }
 }
 
+impl IntoResponse for crate::audit::ExportError {
+    fn into_response(self) -> Response {
+        let status = match self {
+            Self::UnknownTable => StatusCode::BAD_REQUEST,
+            Self::TooMany => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Db(error) => return ApiError(error).into_response(),
+        };
+        (status, self.to_string()).into_response()
+    }
+}
+
 impl<E: Into<anyhow::Error>> From<E> for ApiError {
     fn from(err: E) -> Self {
         ApiError(err.into())
@@ -866,6 +877,63 @@ async fn list_transitions(State(state): State<AppState>, Path(id): Path<Uuid>) -
     }
 }
 
+/// Query parameters for the audit export (#255).
+#[derive(Debug, Deserialize)]
+struct AuditExportParams {
+    table: String,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    format: Option<String>,
+}
+
+/// A contiguous, hash-chained piece of an audit table as JSONL or CSV (#255).
+/// `authorized` lets every viewer GET, so the admin check here is the guard.
+async fn export_audit(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(q): Query<AuditExportParams>,
+) -> Response {
+    if principal.role() != Some(Role::Admin) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (ext, content_type) = match q.format.as_deref().unwrap_or("jsonl") {
+        "jsonl" => ("jsonl", "application/x-ndjson"),
+        "csv" => ("csv", "text/csv"),
+        _ => return (StatusCode::BAD_REQUEST, "format must be jsonl or csv").into_response(),
+    };
+    let rows = match crate::audit::export(&state.pool, &q.table, q.from, q.to).await {
+        Ok(rows) => rows,
+        Err(error) => return error.into_response(),
+    };
+    let mut body = Vec::new();
+    let written = if ext == "csv" {
+        crate::audit::write_csv(&rows, &mut body)
+    } else {
+        crate::audit::write_jsonl(&rows, &mut body)
+    };
+    if let Err(error) = written {
+        return ApiError(error.into()).into_response();
+    }
+    tracing::info!(
+        actor = %principal.actor(),
+        table = %q.table,
+        from = ?q.from,
+        to = ?q.to,
+        rows = rows.len(),
+        "audit history exported"
+    );
+    // The table name passed the allowlist in `export`.
+    let disposition = format!("attachment; filename=\"{}.{ext}\"", q.table);
+    (
+        [
+            (CONTENT_TYPE, content_type.to_string()),
+            (axum::http::header::CONTENT_DISPOSITION, disposition),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 /// Authenticated HTTP ingest (#57): in-cluster agents POST a [`Message`] with
 /// their projected ServiceAccount token as a bearer credential. The token is
 /// validated against the cluster's OIDC JWKS (#57) and/or via Kubernetes
@@ -1460,6 +1528,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(reject_remediation),
         )
         .route("/api/remediations/{id}/transitions", get(list_transitions))
+        .route("/api/audit/export", get(export_audit))
         .route("/api/remediations/{id}/preview", get(preview_remediation))
         .route("/api/control", get(get_control).put(put_control))
         .route("/api/silences", get(list_silences).post(create_silence))
@@ -5441,6 +5510,146 @@ mod tests {
         assert_eq!(
             raw(&app, generic, ok, "[]").await,
             StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    // ── Audit export (#255) ─────────────────────────────────────────────────
+
+    async fn audit_get(
+        app: &Router,
+        query: &str,
+        token: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        let request = Request::get(format!("/api/audit/export?{query}"))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let (parts, body) = response.into_parts();
+        let body = body.collect().await.unwrap().to_bytes();
+        (
+            parts.status,
+            parts.headers,
+            String::from_utf8(body.to_vec()).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn audit_export_admin_gets_verifiable_jsonl_and_csv() {
+        use chrono::SubsecRound;
+        let pool = live_pool().await;
+        let app = router(test_state(pool.clone()).await);
+        sqlx::query(
+            "INSERT INTO remediation_transitions (proposal_id, proposal_created_at, kind, actor)
+             VALUES (gen_random_uuid(), now(), 'proposed', 'audit-export-test')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO control_state_audit (actor, old, new) VALUES ('audit-export-test', '{}', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for table in ["remediation_transitions", "control_state_audit"] {
+            for (format, content_type) in [("jsonl", "application/x-ndjson"), ("csv", "text/csv")] {
+                let (status, headers, body) = audit_get(
+                    &app,
+                    &format!("table={table}&format={format}"),
+                    "test-admin",
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{table} {format}: {body}");
+                assert_eq!(headers[CONTENT_TYPE], content_type);
+                assert_eq!(
+                    headers[axum::http::header::CONTENT_DISPOSITION],
+                    format!("attachment; filename=\"{table}.{format}\"").as_str()
+                );
+                let ok = crate::audit::verify(&body, None).expect(&body);
+                assert!(ok.contains(table), "{ok}");
+            }
+        }
+
+        // Three rows written by one statement at a unique time a century ago.
+        let proposal = Uuid::now_v7();
+        let base = Utc::now().trunc_subsecs(6) - chrono::Duration::days(36_525);
+        sqlx::query(
+            "INSERT INTO remediation_transitions (proposal_id, proposal_created_at, at, kind, actor)
+             SELECT $1, $2, $2 + n * interval '1 second', 'proposed', 'audit-range-test'
+               FROM generate_series(0, 2) n",
+        )
+        .bind(proposal)
+        .bind(base)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stamp = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let query = format!(
+            "table=remediation_transitions&from={}&to={}",
+            stamp(base),
+            stamp(base + chrono::Duration::seconds(3))
+        );
+        let (status, _, body) = audit_get(&app, &query, "test-admin").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(crate::audit::verify(&body, None).is_ok(), "{body}");
+        let proposals: Vec<String> = body
+            .lines()
+            .map(|line| {
+                let record: crate::audit::ExportRow = serde_json::from_str(line).unwrap();
+                let row: serde_json::Value = serde_json::from_str(&record.row).unwrap();
+                row["proposal_id"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(proposals, vec![proposal.to_string(); 3]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn audit_export_is_admin_only() {
+        let mut state = test_state(live_pool().await).await;
+        let query = "table=remediation_transitions";
+        assert_eq!(
+            audit_get(&router(state.clone()), query, "test-viewer")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        state.agent_lookup = |_, _| Box::pin(async { Ok(Some((Uuid::nil(), "h".into()))) });
+        assert_eq!(
+            audit_get(&router(state), query, "an-agent").await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn audit_export_rejects_bad_input() {
+        let app = router(test_state(live_pool().await).await);
+        for query in [
+            "table=agents",
+            "table=remediation_transitions&format=xml",
+            "table=remediation_transitions&from=yesterday",
+        ] {
+            assert_eq!(
+                audit_get(&app, query, "test-admin").await.0,
+                StatusCode::BAD_REQUEST,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_error_status() {
+        use crate::audit::ExportError;
+        assert_eq!(
+            ExportError::TooMany.into_response().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            ExportError::UnknownTable.into_response().status(),
+            StatusCode::BAD_REQUEST
         );
     }
 }

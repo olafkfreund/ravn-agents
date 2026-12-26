@@ -98,6 +98,11 @@ sandbox:
   scope, and `mutate` still needs `--allow-mutations`), answers 403 to an
   unlisted `Origin` or `Host`, and serves plain HTTP: put a TLS reverse proxy
   in front.
+- `GET /api/audit/export` (#255) is admin only and returns the whole
+  remediation and control history, agent-written `detail` text included. The
+  hash chain has no key: someone who can write the database can rebuild it, so
+  `ravn-server audit verify` proves a change only against a head kept off the
+  host (`--expect`, see `docs/operations-backup.md`).
 
 ## Known gaps
 

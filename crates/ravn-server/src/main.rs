@@ -12,6 +12,7 @@ mod command;
 mod config;
 mod db;
 mod dryrun;
+mod incidents;
 mod inference;
 mod ingest;
 mod knowledge;

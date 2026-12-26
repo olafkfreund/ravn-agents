@@ -188,6 +188,8 @@ pub async fn ingest_alerts(
                     explanation: None,
                 };
                 let _ = state.events_tx.send(db::message_to_stored(&message));
+                // Alerts send no `event` notification (#232): Alertmanager does.
+                crate::incidents::track(state, &message.event).await;
             }
             continue;
         }
@@ -212,6 +214,7 @@ pub async fn ingest_alerts(
             .with_label_values(&[&severity])
             .inc();
         let _ = state.events_tx.send(db::message_to_stored(&message));
+        crate::incidents::track(state, &message.event).await;
         ingest::maybe_explain(state, &message);
         if remediation::alert_opted_in(ev) {
             remediation::prepare(state, &message).await;

@@ -201,8 +201,8 @@ the topology view.
 
 The control plane fans messages to the **in-app live feed** and the metrics
 endpoint, and, when `RAVN_NOTIFY_FILE` names a routing file, to outbound **webhook
-and ntfy sinks** (#231). Routes select by minimum severity, kind (`event` for every
-newly stored event, `proposal` for a remediation awaiting approval, `auto` for an
+and ntfy sinks** (#231). Routes select by minimum severity, kind (`event` for a newly
+stored event that opens an [incident](incidents.md) or that no incident tracks, `proposal` for a remediation awaiting approval, `auto` for an
 auto-executed one) and host glob. Only redacted titles leave the server; delivery is
 at most once from a bounded queue, counted in `ravn_notifications_total`. The format
 is in [`examples/notify.toml`](https://github.com/olafkfreund/ravn-agents/blob/main/examples/notify.toml) and the

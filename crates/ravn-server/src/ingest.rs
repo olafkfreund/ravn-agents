@@ -124,7 +124,7 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
         .inc();
     // Fan out to live WebSocket subscribers (#29); ignored if none.
     let _ = state.events_tx.send(db::message_to_stored(message));
-    state.notify(|| crate::notify::Notification::event(&message.event));
+    notify_tracked(state, &message.event).await;
 
     // K8s events arrive detection-only; enrich them with an explanation
     // asynchronously, off this path (#58).
@@ -134,6 +134,21 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
     // proposal. Never fails ingestion; waits only for a free Prepare slot (#193).
     crate::remediation::prepare(state, message).await;
     true
+}
+
+/// Track a newly stored event on its incident (#252) and notify only when it
+/// opened one (with its id) or no incident tracks it: once per incident.
+async fn notify_tracked(state: &AppState, event: &ravn_core::Event) {
+    let track = crate::incidents::track(state, event).await;
+    if track.notifies() {
+        state.notify(|| {
+            let n = crate::notify::Notification::event(event);
+            match track.opened() {
+                Some(id) => n.incident(id),
+                None => n,
+            }
+        });
+    }
 }
 
 /// Spawn an async explanation for a bare K8s event when inference is
@@ -299,7 +314,7 @@ pub async fn sweep_silence(
     // Live subscribers only see what is stored.
     for message in &messages {
         let _ = state.events_tx.send(db::message_to_stored(message));
-        state.notify(|| crate::notify::Notification::event(&message.event));
+        notify_tracked(state, &message.event).await;
     }
     Ok(messages.len())
 }

@@ -48,6 +48,14 @@ wait_for() {
   done
 }
 
+# has_evidence <pod prefix> <check kind> <jq test on the item>: some event of
+# such a pod carries a matching evidence item (#251).
+has_evidence() {
+  api "/api/events?source=kube_workload&limit=200" 2>/dev/null | jq -e --arg pod "$1" --arg kind "$2" \
+    "any(.[] | select(.payload.name | startswith(\$pod)) | .payload.evidence[]?;
+      .check.kind == \$kind and ($3))" >/dev/null
+}
+
 # api <path> [curl args...]: an authenticated control-plane request.
 api() {
   local path="$1"
@@ -197,6 +205,16 @@ count="$(echo "$count" | tr -d '[:space:]')"
 log "kube_workload rows in Postgres: ${count}"
 [ "${count:-0}" -ge 1 ] || { echo "FAIL: no kube_workload rows in Postgres"; exit 1; }
 
+log "assert a crasher event carries its evidence; without the grant the log is forbidden (#251)"
+wait_for "no pod_status evidence for crasher" \
+  has_evidence crasher pod_status '.output | test("restarts")'
+wait_for "no forbidden previous_logs evidence for crasher" \
+  has_evidence crasher previous_logs '(.ok | not) and (.output | test("pods/log"))'
+log "grant pods/log (opt-in) and expect the previous log in a later event"
+kubectl apply -f k8s/rbac/controller-pod-logs-rbac.yaml
+wait_for "no previous_logs evidence with the crash output" \
+  has_evidence crasher previous_logs '.ok and (.output | test("crashing"))'
+
 log "deploy the executor (from the raw manifests, enrolling with its own ID)"
 kubectl apply -f k8s/rbac/executor-rbac.yaml
 kubectl -n ravn-system create secret generic ravn-executor-enroll \
@@ -264,6 +282,8 @@ crashlooping() {
   [ -n "$old_pod" ]
 }
 wait_for "heal-target never reached CrashLoopBackOff" crashlooping
+wait_for "no owner_rollout evidence naming heal-target" \
+  has_evidence heal-target owner_rollout '.ok and (.output | startswith("deployment heal-target:"))'
 log "$old_pod is crashlooping; fix the cause, then approve the remediation"
 kubectl -n ravn-test patch configmap heal-mode --type merge -p '{"data":{"mode":"ok"}}'
 

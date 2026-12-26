@@ -162,7 +162,10 @@ fn build_user_prompt(event: &Event) -> String {
         // K8s sources and alerts, but degrade gracefully.
         _ => event.title.clone(),
     };
-    redact(&format!("{head}\n{detail}"))
+    redact(&format!(
+        "{head}\n{detail}{}",
+        ravn_core::evidence_prompt(event.payload.evidence())
+    ))
 }
 
 /// Parse the model's reply into (explanation, suggested_check), tolerating a
@@ -418,6 +421,36 @@ mod tests {
         assert!(prompt.contains("ravn-test"));
         assert!(prompt.contains("CrashLoopBackOff"));
         assert!(prompt.contains("boom"));
+    }
+
+    #[test]
+    fn workload_prompt_carries_evidence_redacted() {
+        let p = Payload::KubeWorkload(KubeWorkloadPayload {
+            namespace: "ravn-test".into(),
+            object_kind: "Pod".into(),
+            name: "crasher".into(),
+            reason: "CrashLoopBackOff".into(),
+            evidence: vec![ravn_core::EvidenceItem {
+                check: ravn_core::EvidenceCheck::PreviousLogs {
+                    namespace: "ravn-test".into(),
+                    pod: "crasher".into(),
+                    container: None,
+                },
+                ok: true,
+                output: "password=Fixture-Pw-251\ncrashing".into(),
+                truncated: false,
+            }],
+            ..Default::default()
+        });
+        let prompt = build_user_prompt(&event(p, "CrashLoopBackOff: Pod ravn-test/crasher"));
+        // The block starts on its own line, never joined to the detail.
+        assert!(prompt.contains("\nEvidence (read-only checks"), "{prompt}");
+        assert!(
+            prompt.contains("- previous log of ravn-test/crasher (ok):"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("crashing"), "{prompt}");
+        assert!(!prompt.contains("Fixture-Pw-251"), "{prompt}");
     }
 
     #[test]

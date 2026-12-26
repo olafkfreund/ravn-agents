@@ -57,6 +57,7 @@ pub fn event_to_message(ev: &KubeEvent, agent_id: AgentId, host: &str) -> Option
         message: ev.message.clone(),
         count,
         container,
+        evidence: Vec::new(),
         extra: Default::default(),
     };
 

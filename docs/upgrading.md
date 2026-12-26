@@ -6,6 +6,28 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Evidence on faults ([#251](https://github.com/olafkfreund/ravn-agents/issues/251))
+
+A failed unit and a failing pod now carry `payload.evidence`: read-only
+checks run when the fault fires. No migration.
+
+- Upgrade the control plane first, then the agents and the controller, now
+  and when later releases add check kinds: a server drops a whole
+  `failed_unit` or `kube_workload` message whose evidence has a check kind it
+  does not know. An older server keeps `evidence` as an untyped payload field.
+- More host text reaches the control plane, on by default: for each failed
+  unit, `systemctl show` of the unit, its last 50 journal lines and the disk
+  usage of `/var`, redacted (best effort) and cut to 4 KiB per check.
+  `recent_log` is now redacted too. Turn it off with `[detection.evidence]
+  enable = false` (on NixOS, under `services.ravn.agent.settings.detection`).
+  See [Evidence on a failed unit](./host-quickstart.md#evidence-on-a-failed-unit-251).
+- Kubernetes: pod status and the owner's rollout use the existing grants. The
+  previous container log needs `get` on `pods/log`, which is opt-in
+  (`controller.podLogs=true`, or `k8s/rbac/controller-pod-logs-rbac.yaml`);
+  it also makes the log scraper start sending log-line events.
+- Knowledge base gap entries gain an "Evidence at first sight" section.
+- No change to the `ravnd` unit or the NixOS module.
+
 ## Host taps ([#249](https://github.com/olafkfreund/ravn-agents/issues/249))
 
 Agents gain five taps and two event kinds: `host_check` (disk and inode

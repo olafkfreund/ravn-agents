@@ -267,6 +267,7 @@ async fn run_detection(
             user_bus: config.systemd_user_bus,
             poll_interval: std::time::Duration::from_secs(5),
             grace: std::time::Duration::from_secs(config.failed_units_grace_secs),
+            evidence: config.evidence_enable,
         };
         let tx = tx.clone();
         tokio::spawn(async move { tap.run(tx).await });

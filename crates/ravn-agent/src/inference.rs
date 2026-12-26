@@ -263,6 +263,7 @@ pub fn build_user_prompt(event: &Event) -> String {
         // Control-plane event (#232): the arm keeps the match total.
         Payload::Alert(p) => s.push_str(&format!("Alert {} ({:?})\n", p.alertname, p.status)),
     }
+    s.push_str(&ravn_core::evidence_prompt(event.payload.evidence()));
     redact(&s)
 }
 
@@ -377,6 +378,30 @@ mod tests {
         assert!(leaked.is_empty(), "secrets in prompts: {leaked:?}");
         assert!(prompts.iter().all(|p| p.contains("[REDACTED]")));
         assert!(prompts[0].contains("db.internal:5432/app") && prompts[0].contains("app.service"));
+    }
+
+    #[test]
+    fn prompt_carries_evidence_redacted() {
+        let mut unit = event();
+        if let Payload::FailedUnit(p) = &mut unit.payload {
+            p.evidence = vec![ravn_core::EvidenceItem {
+                check: ravn_core::EvidenceCheck::JournalTail {
+                    unit: "nginx.service".into(),
+                    lines: 50,
+                },
+                ok: true,
+                output: "password=Fixture-Pw-251\nbind failed".into(),
+                truncated: false,
+            }];
+        }
+        let prompt = build_user_prompt(&unit);
+        assert!(prompt.contains("Evidence (read-only checks"), "{prompt}");
+        assert!(
+            prompt.contains("- journal of nginx.service (last 50) (ok):"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("bind failed"), "{prompt}");
+        assert!(!prompt.contains("Fixture-Pw-251"), "{prompt}");
     }
 
     /// A token that straddles the 1500-byte cut is too short for its rule

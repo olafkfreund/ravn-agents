@@ -112,6 +112,19 @@ re-raises active faults once and restarts the HPA timer. A check the RBAC does
 not allow logs one warning and is skipped; the Event watch and the other
 checks keep running.
 
+### Evidence on a pod fault (#251)
+
+A `kube_workload` event about a Pod, warning or worse, carries read-only
+evidence in `payload.evidence`: the pod's phase, conditions, per-container
+state, restarts and last state, its last 5 events; the owning Deployment's
+rollout status; and the previous container's last 50 log lines. Each item is
+redacted (best effort) and cut to 4 KiB. The controller collects at most 4
+bundles at once, 5 s each, off its watch loop, and publishes bare when busy
+or late. The previous log needs `get` on `pods/log`, which is opt-in:
+`controller.podLogs=true` in Helm, or `k8s/rbac/controller-pod-logs-rbac.yaml`
+with the raw manifests. Without it the item reads `forbidden`. The grant
+also lets the log scraper read logs, so it starts emitting log-line events.
+
 ## ravn-node-agent (#56)
 
 The same `ravn-k8s` crate also builds `ravn-node-agent`: a **DaemonSet** (one

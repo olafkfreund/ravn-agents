@@ -12,6 +12,14 @@ function Field({ label, value, mono = true }: { label: string; value: string; mo
   );
 }
 
+/** One read-only check from `payload.evidence` (#251); the payload stays untyped. */
+type EvidenceItem = { check: { kind: string; [field: string]: unknown }; ok: boolean; output: string; truncated?: boolean };
+
+function evidenceLabel({ kind, ...fields }: EvidenceItem["check"]): string {
+  const args = Object.values(fields).filter((v) => v !== null && v !== undefined);
+  return [kind.replace(/_/g, " "), ...args].join(" ");
+}
+
 export function EventDrawer({ event, onClose }: { event: StoredEvent | null; onClose: () => void }) {
   useEffect(() => {
     if (!event) return;
@@ -27,6 +35,11 @@ export function EventDrawer({ event, onClose }: { event: StoredEvent | null; onC
     suggested_check?: string;
     model?: string;
   } | null;
+  const rawEvidence = (event.payload as { evidence?: unknown }).evidence;
+  // Skip malformed items: any payload's `extra` can carry an `evidence` key.
+  const evidence = Array.isArray(rawEvidence)
+    ? (rawEvidence as EvidenceItem[]).filter((i) => typeof i?.check?.kind === "string" && typeof i.output === "string")
+    : [];
 
   return (
     <div className="fixed inset-0 z-50">
@@ -108,6 +121,28 @@ export function EventDrawer({ event, onClose }: { event: StoredEvent | null; onC
                 ))}
               </div>
             </div>
+          )}
+
+          {/* Evidence (#251): output is rendered as text, never as HTML */}
+          {evidence.length > 0 && (
+            <section>
+              <p className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-fg-mute">Evidence</p>
+              <ul className="space-y-3">
+                {evidence.map((item, i) => (
+                  <li key={i}>
+                    <p className="font-mono text-xs text-fg-dim">
+                      {evidenceLabel(item.check)}{" "}
+                      <span className={item.ok ? "text-fg-mute" : "text-sev-error"}>
+                        {item.ok ? "ok" : "failed"}
+                      </span>
+                      {item.truncated && <span className="text-fg-mute"> (truncated)</span>}
+                    </p>
+                    <pre className="mt-1 overflow-x-auto rounded-lg border border-line bg-bg p-3 font-mono text-xs leading-relaxed text-fg-dim">
+{item.output}</pre>
+                  </li>
+                ))}
+              </ul>
+            </section>
           )}
 
           {/* Raw payload */}

@@ -124,7 +124,13 @@ impl DiskTap {
 
 /// (bytes percent, inode percent) as `df` computes them; inodes are `None`
 /// when the filesystem reports no inode count (`files == 0`, e.g. btrfs).
-fn usage(blocks: u64, bfree: u64, bavail: u64, files: u64, ffree: u64) -> (f64, Option<f64>) {
+pub(super) fn usage(
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+) -> (f64, Option<f64>) {
     let used = blocks.saturating_sub(bfree);
     let denom = used.saturating_add(bavail);
     // An empty or pseudo filesystem must not give NaN, which never compares `>=`.

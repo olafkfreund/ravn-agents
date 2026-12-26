@@ -53,6 +53,12 @@ rules:
     resources: ["secrets"]
     verbs: ["list"]
   {{- end }}
+  {{- if .Values.controller.podLogs }}
+  # Opt-in previous-log evidence (#251); also lets the log scraper work.
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

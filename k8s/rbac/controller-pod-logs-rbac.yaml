@@ -1,0 +1,36 @@
+# Opt-in RBAC for ravn-controller's previous-log evidence (#251).
+#
+# With this grant a pod fault's evidence carries the previous container's last
+# 50 log lines (redacted, best effort); without it that item says the grant is
+# missing. It lets the controller read every pod's log cluster-wide, and it
+# also lets the existing log scraper work, which then emits log-line events it
+# could not before. Kept out of deploy/k8s/ so `kubectl apply -f deploy/k8s/`
+# never grants it. Helm: controller.podLogs=true. Remove with `kubectl delete
+# -f` on this file.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ravn-controller-pod-logs
+  labels:
+    app.kubernetes.io/part-of: ravn
+    app.kubernetes.io/component: controller
+rules:
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ravn-controller-pod-logs
+  labels:
+    app.kubernetes.io/part-of: ravn
+    app.kubernetes.io/component: controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ravn-controller-pod-logs
+subjects:
+  - kind: ServiceAccount
+    name: ravn-controller
+    namespace: ravn-system

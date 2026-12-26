@@ -51,7 +51,18 @@ sandbox:
   `get`, `list` and `delete` pods and `get` and `patch` deployments. The Helm chart
   (`executor.enabled=true`) grants this **cluster-wide** through a ClusterRole,
   `kube-system` included; the raw manifests in `k8s/rbac/executor-rbac.yaml`
-  grant it per namespace through Roles.
+  grant it per namespace through Roles. The opt-in previous-log evidence
+  (`controller.podLogs=true`, or `k8s/rbac/controller-pod-logs-rbac.yaml`)
+  adds `get` on `pods/log` **cluster-wide**; it also lets the log scraper
+  read logs, so it starts sending log-line events.
+- Evidence (#251) leaves the host and the cluster with a fault's event: on a
+  host, a failed unit's `systemctl show` properties (no command lines), its
+  last 50 journal lines and the disk usage of `/var`; in a cluster, a faulting
+  pod's status and events, its Deployment's rollout and, with the opt-in
+  grant, its previous log. Each check is a fixed, typed, read-only check; none
+  is chosen by the network or a model. Each output is redacted before it is
+  cut to 4 KiB, best effort as below; `[detection.evidence] enable = false`
+  turns host evidence off.
 - With the NixOS modules the control plane and inference bind **loopback** by
   default. The `ravn-server` binary on its own defaults `RAVN_BIND` to
   `0.0.0.0:8080` and refuses to start on a non-loopback address unless an admin

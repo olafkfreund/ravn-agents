@@ -67,6 +67,8 @@ pub struct Config {
     pub probe_targets: Vec<String>,
     /// Whether kernel OOM kills become `oom_kill` events (#249); needs journald.
     pub oom_enable: bool,
+    /// Whether a failed unit's event carries the read-only evidence bundle (#251).
+    pub evidence_enable: bool,
     /// Whether to call local inference to explain events (#16).
     pub inference_enable: bool,
     /// OpenAI-compatible inference endpoint (llama-server).
@@ -161,6 +163,8 @@ struct FileDetection {
     probes: FileProbes,
     #[serde(default)]
     oom: FileEnable,
+    #[serde(default)]
+    evidence: FileEnable,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -351,6 +355,7 @@ impl Config {
         let clock_enable = file.detection.clock.enable.unwrap_or(true);
         let probe_targets = file.detection.probes.targets;
         let oom_enable = file.detection.oom.enable.unwrap_or(true);
+        let evidence_enable = file.detection.evidence.enable.unwrap_or(true);
 
         let inference_enable = env_bool("RAVN_INFERENCE")
             .or(file.inference.enable)
@@ -415,6 +420,7 @@ impl Config {
             clock_enable,
             probe_targets,
             oom_enable,
+            evidence_enable,
             inference_enable,
             inference_endpoint,
             inference_model,
@@ -588,5 +594,13 @@ mod tests {
         assert_eq!(cfg.detection.oom.enable, Some(false));
         let empty: FileConfig = toml::from_str("").unwrap();
         assert_eq!(empty.detection.disk.paths, None);
+    }
+
+    #[test]
+    fn evidence_can_be_turned_off() {
+        let off: FileConfig = toml::from_str("[detection.evidence]\nenable = false").unwrap();
+        assert!(!off.detection.evidence.enable.unwrap_or(true));
+        let absent: FileConfig = toml::from_str("").unwrap();
+        assert!(absent.detection.evidence.enable.unwrap_or(true));
     }
 }

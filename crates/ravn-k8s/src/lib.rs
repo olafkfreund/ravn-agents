@@ -18,6 +18,7 @@
 //! it ([`publish`], #202).
 
 pub mod config;
+pub mod evidence;
 pub mod executor;
 pub mod health;
 pub mod http;

@@ -92,6 +92,168 @@
         }
       }
     },
+    "EvidenceCheck": {
+      "description": "One read-only check.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "unit"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "unit_status"
+              ]
+            },
+            "unit": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "lines",
+            "unit"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "journal_tail"
+              ]
+            },
+            "lines": {
+              "type": "integer",
+              "format": "uint16",
+              "minimum": 0.0
+            },
+            "unit": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "path"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "disk_usage"
+              ]
+            },
+            "path": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "namespace",
+            "pod"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "pod_status"
+              ]
+            },
+            "namespace": {
+              "type": "string"
+            },
+            "pod": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "namespace",
+            "pod"
+          ],
+          "properties": {
+            "container": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "previous_logs"
+              ]
+            },
+            "namespace": {
+              "type": "string"
+            },
+            "pod": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "namespace",
+            "pod"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "owner_rollout"
+              ]
+            },
+            "namespace": {
+              "type": "string"
+            },
+            "pod": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "EvidenceItem": {
+      "description": "The result of one check.",
+      "type": "object",
+      "required": [
+        "check",
+        "ok",
+        "output"
+      ],
+      "properties": {
+        "check": {
+          "$ref": "#/definitions/EvidenceCheck"
+        },
+        "ok": {
+          "description": "The check ran and answered; `false` for a timeout, a refusal or a failed command.",
+          "type": "boolean"
+        },
+        "output": {
+          "description": "Redacted, at most [`MAX_OUTPUT_BYTES`].",
+          "type": "string"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      }
+    },
     "Explanation": {
       "description": "LLM-produced enrichment for an event (epic #2).\n\nProbabilistic and advisory: never used to decide *whether* something is wrong — only to explain a already-flagged [`Event`] and suggest a check.",
       "type": "object",
@@ -172,6 +334,13 @@
             "unit"
           ],
           "properties": {
+            "evidence": {
+              "description": "Read-only checks run when the fault fired (#251).",
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/EvidenceItem"
+              }
+            },
             "kind": {
               "type": "string",
               "enum": [
@@ -339,6 +508,13 @@
               ],
               "format": "uint32",
               "minimum": 0.0
+            },
+            "evidence": {
+              "description": "Read-only checks run when the fault fired (#251).",
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/EvidenceItem"
+              }
             },
             "kind": {
               "type": "string",

@@ -29,6 +29,7 @@ pub fn incident_key(event: &Event) -> Option<(String, bool)> {
     let (base, state) = signature.rsplit_once(':')?;
     let (base, raise, clears) = match &event.payload {
         Payload::AgentSilence(p) if p.recovered => (base.to_string(), "silent", true),
+        Payload::HostCheck(p) if p.recovered => (base.to_string(), "raised", true),
         // The signature keys alerts by name only; the fingerprint tells two alerts apart.
         Payload::Alert(p) => (
             format!("{base}#{}", p.fingerprint),
@@ -139,6 +140,25 @@ pub(crate) mod tests {
         )
     }
 
+    fn host_check(recovered: bool) -> Event {
+        event(
+            "web-01",
+            if recovered {
+                Severity::Notice
+            } else {
+                Severity::Warning
+            },
+            Payload::HostCheck(ravn_core::HostCheckPayload {
+                check: "disk".into(),
+                target: "/var".into(),
+                recovered,
+                detail: "93% used".into(),
+                value: Some(93.0),
+                extra: Default::default(),
+            }),
+        )
+    }
+
     fn key(e: &Event) -> (String, bool) {
         incident_key(e).expect("tracked")
     }
@@ -152,6 +172,7 @@ pub(crate) mod tests {
                 alert("web-01", "fp1", AlertStatus::Resolved),
             ),
             (workload("PVCPending"), workload("PVCPendingCleared")),
+            (host_check(false), host_check(true)),
         ];
         for (raise, clear) in pairs {
             let (raise_key, raise_clears) = key(&raise);

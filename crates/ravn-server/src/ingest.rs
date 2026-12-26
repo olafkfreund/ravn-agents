@@ -147,16 +147,19 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
         .events_ingested
         .with_label_values(&[&severity])
         .inc();
+    // Change-aware triage (#253): bounded, fail-open, new rows only.
+    let changes = crate::triage::attach(state, &message.event).await;
     // Fan out to live WebSocket subscribers (#29); ignored if none.
     let _ = state.events_tx.send(db::StoredEvent {
         silenced_by: silenced,
+        recent_changes: changes.as_ref().map(|c| serde_json::json!(c)),
         ..db::message_to_stored(message)
     });
     notify_event(state, &message.event, silenced);
 
     // K8s events arrive detection-only; enrich them with an explanation
     // asynchronously, off this path (#58).
-    maybe_explain(state, message);
+    maybe_explain(state, message, changes);
 
     // Remediation Prepare (#115): best-effort — match a template and record a
     // proposal. Never fails ingestion; waits only for a free Prepare slot (#193).
@@ -166,8 +169,13 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
 
 /// Spawn an async explanation for a bare K8s event when inference is
 /// configured. Off the detection path: a slow or failed call never blocks
-/// ingestion, and the event keeps its deterministic title.
-pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
+/// ingestion, and the event keeps its deterministic title. `changes` (#253)
+/// go to the model as context and stay on the re-broadcast event.
+pub(crate) fn maybe_explain(
+    state: &AppState,
+    message: &Message,
+    changes: Option<Vec<ravn_core::RecentChange>>,
+) {
     use ravn_core::Source;
 
     let Some(inference) = state.inference.clone() else {
@@ -197,7 +205,10 @@ pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
     tokio::spawn(async move {
         let _permit = permit;
         let start = std::time::Instant::now();
-        match inference.explain(&event).await {
+        match inference
+            .explain(&event, changes.as_deref().unwrap_or_default())
+            .await
+        {
             Ok(explanation) => {
                 // #149: record inference latency for successful calls.
                 let elapsed = start.elapsed().as_secs_f64();
@@ -218,7 +229,10 @@ pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
                     event,
                     explanation: Some(explanation),
                 };
-                let _ = events_tx.send(db::message_to_stored(&enriched));
+                let _ = events_tx.send(db::StoredEvent {
+                    recent_changes: changes.map(|c| serde_json::json!(c)),
+                    ..db::message_to_stored(&enriched)
+                });
             }
             Err(error) => {
                 metrics.explanation_errors.inc();

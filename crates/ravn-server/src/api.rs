@@ -141,6 +141,17 @@ impl IntoResponse for ApiError {
     }
 }
 
+impl IntoResponse for crate::audit::ExportError {
+    fn into_response(self) -> Response {
+        let status = match self {
+            Self::UnknownTable => StatusCode::BAD_REQUEST,
+            Self::TooMany => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Db(error) => return ApiError(error).into_response(),
+        };
+        (status, self.to_string()).into_response()
+    }
+}
+
 impl<E: Into<anyhow::Error>> From<E> for ApiError {
     fn from(err: E) -> Self {
         ApiError(err.into())
@@ -623,7 +634,7 @@ async fn list_remediations(
 }
 
 /// Approve a pending remediation (#115): sign a command for the proposal and
-/// queue it for the agent to pull. Mutating → requires admin (RBAC). Responds
+/// queue it for the agent to pull. Mutating → requires operator or admin (RBAC). Responds
 /// only after the approval and the command are committed (#169).
 async fn approve_remediation(
     State(state): State<AppState>,
@@ -659,12 +670,20 @@ async fn approve_remediation(
             tracing::info!(remediation = %id, %command_id, "remediation approved; command queued");
             Json(serde_json::json!({ "approved": true, "command_id": command_id })).into_response()
         }
+        Ok(Decided::AwaitingSecond) => {
+            tracing::info!(remediation = %id, "first approval recorded; a second, different approver must approve");
+            (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "approved": false, "awaiting_second_approver": true })),
+            )
+                .into_response()
+        }
         Ok(refused) => decision_error(refused),
         Err(error) => ApiError(error).into_response(),
     }
 }
 
-/// Reject a pending remediation (#115). Mutating → requires admin (RBAC).
+/// Reject a pending remediation (#115). Mutating → requires operator or admin (RBAC).
 /// Writes the rejection to Postgres (#143).
 async fn reject_remediation(
     State(state): State<AppState>,
@@ -736,8 +755,16 @@ fn decision_error(refused: Decided) -> Response {
             StatusCode::CONFLICT,
             "this proposal expired before it was decided; nothing was run. A new one is proposed when the fault fires again",
         ),
-        // `Done` is not a refusal; callers answer it themselves.
-        Decided::NotPending | Decided::Done => {
+        Decided::SameApprover => (
+            StatusCode::CONFLICT,
+            "a second, different approver must approve this",
+        ),
+        Decided::NamedApproverRequired => (
+            StatusCode::FORBIDDEN,
+            "two named users must approve this; a shared token cannot",
+        ),
+        // `Done` and `AwaitingSecond` are not refusals; callers answer them themselves.
+        Decided::NotPending | Decided::Done | Decided::AwaitingSecond => {
             (StatusCode::CONFLICT, "this remediation was already decided")
         }
     }
@@ -848,6 +875,63 @@ async fn list_transitions(State(state): State<AppState>, Path(id): Path<Uuid>) -
         Ok(rows) => Json(rows).into_response(),
         Err(error) => ApiError(error).into_response(),
     }
+}
+
+/// Query parameters for the audit export (#255).
+#[derive(Debug, Deserialize)]
+struct AuditExportParams {
+    table: String,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    format: Option<String>,
+}
+
+/// A contiguous, hash-chained piece of an audit table as JSONL or CSV (#255).
+/// `authorized` lets every viewer GET, so the admin check here is the guard.
+async fn export_audit(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(q): Query<AuditExportParams>,
+) -> Response {
+    if principal.role() != Some(Role::Admin) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (ext, content_type) = match q.format.as_deref().unwrap_or("jsonl") {
+        "jsonl" => ("jsonl", "application/x-ndjson"),
+        "csv" => ("csv", "text/csv"),
+        _ => return (StatusCode::BAD_REQUEST, "format must be jsonl or csv").into_response(),
+    };
+    let rows = match crate::audit::export(&state.pool, &q.table, q.from, q.to).await {
+        Ok(rows) => rows,
+        Err(error) => return error.into_response(),
+    };
+    let mut body = Vec::new();
+    let written = if ext == "csv" {
+        crate::audit::write_csv(&rows, &mut body)
+    } else {
+        crate::audit::write_jsonl(&rows, &mut body)
+    };
+    if let Err(error) = written {
+        return ApiError(error.into()).into_response();
+    }
+    tracing::info!(
+        actor = %principal.actor(),
+        table = %q.table,
+        from = ?q.from,
+        to = ?q.to,
+        rows = rows.len(),
+        "audit history exported"
+    );
+    // The table name passed the allowlist in `export`.
+    let disposition = format!("attachment; filename=\"{}.{ext}\"", q.table);
+    (
+        [
+            (CONTENT_TYPE, content_type.to_string()),
+            (axum::http::header::CONTENT_DISPOSITION, disposition),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 /// Authenticated HTTP ingest (#57): in-cluster agents POST a [`Message`] with
@@ -1132,6 +1216,7 @@ fn is_public(path: &str) -> bool {
 async fn me(Extension(principal): Extension<Principal>) -> Response {
     let role = match principal.role() {
         Some(Role::Admin) => "admin",
+        Some(Role::Operator) => "operator",
         Some(Role::Viewer) => "viewer",
         None => return StatusCode::FORBIDDEN.into_response(),
     };
@@ -1237,10 +1322,20 @@ fn role_for(token: &str, admin: Option<&str>, viewer: Option<&str>) -> Option<Ro
     }
 }
 
-/// Whether `role` may perform a request with this method (safe methods need a
-/// viewer; mutating methods need admin).
-fn authorized(method: &axum::http::Method, role: Role) -> bool {
-    method.is_safe() || role == Role::Admin
+/// Routes an operator may call with a mutating method (#245): deciding on a
+/// proposal. Every other mutating route (settings, control, agents) needs admin.
+const OPERATOR_ROUTES: [&str; 2] = [
+    "/api/remediations/{id}/approve",
+    "/api/remediations/{id}/reject",
+];
+
+/// Whether `role` may send `method` to the route template `path`: safe methods
+/// need any role; [`OPERATOR_ROUTES`] need operator or admin; every other
+/// mutating request (including one that matched no route) needs admin.
+fn authorized(method: &axum::http::Method, path: Option<&str>, role: Role) -> bool {
+    method.is_safe()
+        || role == Role::Admin
+        || (role == Role::Operator && path.is_some_and(|p| OPERATOR_ROUTES.contains(&p)))
 }
 
 async fn auth_mw(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
@@ -1262,14 +1357,16 @@ async fn auth_mw(State(state): State<AppState>, mut req: Request, next: Next) ->
         .get(AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
         .is_some_and(|h| h.starts_with("Bearer "));
+    let matched = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|p| p.as_str().to_owned());
     let response = match authenticate(&state, req.headers(), req.uri(), peer).await {
         Ok(principal) => {
             let allowed = match principal.role() {
-                Some(role) => authorized(req.method(), role),
+                Some(role) => authorized(req.method(), matched.as_deref(), role),
                 None => matches!(
-                    req.extensions()
-                        .get::<axum::extract::MatchedPath>()
-                        .map(|p| p.as_str()),
+                    matched.as_deref(),
                     Some(
                         "/agents/{id}/commands"
                             | "/agents/{id}/commands/{cmd}/result"
@@ -1332,7 +1429,8 @@ async fn authenticate(
     ) {
         let name = match role {
             Role::Admin => "admin-token",
-            Role::Viewer => "viewer-token",
+            // `role_for` yields only admin or viewer: there is no operator token.
+            Role::Operator | Role::Viewer => "viewer-token",
         };
         return Ok(Principal::Token { name, role });
     }
@@ -1430,6 +1528,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(reject_remediation),
         )
         .route("/api/remediations/{id}/transitions", get(list_transitions))
+        .route("/api/audit/export", get(export_audit))
         .route("/api/remediations/{id}/preview", get(preview_remediation))
         .route("/api/control", get(get_control).put(put_control))
         .route("/api/silences", get(list_silences).post(create_silence))
@@ -1981,6 +2080,97 @@ mod tests {
             status("/ws/events?access_token=test-admin").await,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn operator_decides_admin_configures() {
+        use crate::remediation::tests as rem;
+        use axum::http::Method;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        state.user_auth = Some(std::sync::Arc::new(crate::auth::tests::user_auth(
+            Some("ravn-admins"),
+            Some("ravn-ops"),
+            None,
+        )));
+        let app = router(state);
+        let operator = crate::auth::tests::user_token_as("olive", serde_json::json!(["ravn-ops"]));
+        // No body: auth runs before the JSON extractor, so an authorized
+        // request is refused by the extractor and nothing is written.
+        let send = |method: Method, uri: String, token: String| {
+            let app = app.clone();
+            async move {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap();
+                app.oneshot(request).await.unwrap()
+            }
+        };
+        let id = Uuid::now_v7();
+        let (approve, reject) = (
+            format!("/api/remediations/{id}/approve"),
+            format!("/api/remediations/{id}/reject"),
+        );
+        for uri in [&approve, &reject] {
+            assert_eq!(
+                send(Method::POST, uri.clone(), operator.clone())
+                    .await
+                    .status(),
+                StatusCode::NOT_FOUND,
+                "operator {uri}"
+            );
+        }
+        let admin_routes = [
+            (Method::PUT, "/api/settings".to_string()),
+            (Method::PUT, "/api/control".to_string()),
+            (Method::DELETE, format!("/api/agents/{id}")),
+            (Method::PUT, format!("/api/agents/{id}/labels")),
+        ];
+        for (method, uri) in &admin_routes {
+            assert_eq!(
+                send(method.clone(), uri.clone(), operator.clone())
+                    .await
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "operator {method} {uri}"
+            );
+        }
+        let me = send(Method::GET, "/api/me".into(), operator.clone()).await;
+        let body = me.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({ "role": "operator" })
+        );
+        for uri in [&approve, &reject] {
+            assert_eq!(
+                send(Method::POST, uri.clone(), "test-viewer".into())
+                    .await
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "viewer {uri}"
+            );
+        }
+        assert_eq!(
+            send(Method::POST, approve.clone(), "test-admin".into())
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        for (method, uri) in admin_routes {
+            assert_ne!(
+                send(method.clone(), uri.clone(), "test-admin".into())
+                    .await
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "admin {method} {uri}"
+            );
+        }
+        rem::drop_scratch_db(admin, pool, name).await;
     }
 
     #[tokio::test]
@@ -3520,10 +3710,10 @@ mod tests {
     async fn retried_event_is_acted_on_once() {
         let mut state = test_state(live_pool().await).await;
         state.templates = std::sync::Arc::new(
-            crate::remediation::TemplateRegistry::load_dir(std::path::Path::new(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../templates"
-            )))
+            crate::remediation::TemplateRegistry::load_dir(
+                std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates")),
+                None,
+            )
             .unwrap(),
         );
         state.events_tx = tokio::sync::broadcast::channel(16).0;
@@ -3663,9 +3853,10 @@ mod tests {
             rationale: "agent ownership test".into(),
             created_at: chrono::Utc::now(),
         };
-        let registry = crate::remediation::TemplateRegistry::load_dir(std::path::Path::new(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates"),
-        ))
+        let registry = crate::remediation::TemplateRegistry::load_dir(
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates")),
+            None,
+        )
         .unwrap();
         let approval = ravn_core::ApprovalRef::PolicyAuto;
         let env = crate::remediation::build_command(
@@ -3860,10 +4051,10 @@ mod tests {
     async fn pending_remediation() -> (AppState, ravn_core::RemediationProposal) {
         let mut state = test_state(live_pool().await).await;
         state.templates = std::sync::Arc::new(
-            crate::remediation::TemplateRegistry::load_dir(std::path::Path::new(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../templates"
-            )))
+            crate::remediation::TemplateRegistry::load_dir(
+                std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates")),
+                None,
+            )
             .unwrap(),
         );
         let proposal = ravn_core::RemediationProposal {
@@ -3979,7 +4170,7 @@ mod tests {
         .replacen("version = 1", "version = 2", 1);
         std::fs::write(dir.path().join("failed-unit-restart.toml"), toml).unwrap();
         state.templates = std::sync::Arc::new(
-            crate::remediation::TemplateRegistry::load_dir(dir.path()).unwrap(),
+            crate::remediation::TemplateRegistry::load_dir(dir.path(), None).unwrap(),
         );
         let changed = preview_remediation(State(state.clone()), Path(p.id)).await;
         assert_eq!(changed.status(), StatusCode::CONFLICT);
@@ -4405,16 +4596,46 @@ mod tests {
     }
 
     #[test]
-    fn rbac_by_method() {
+    fn rbac_by_route() {
         use axum::http::Method;
+        let approve = Some("/api/remediations/{id}/approve");
+        let reject = Some("/api/remediations/{id}/reject");
+        let admin_only = [
+            (Method::PUT, Some("/api/settings")),
+            (Method::PUT, Some("/api/control")),
+            (Method::DELETE, Some("/api/agents/{id}")),
+            (Method::PUT, Some("/api/agents/{id}/labels")),
+            (Method::POST, Some("/api/silences")), // any other route: default-deny
+            (Method::POST, None),                  // matched no route
+        ];
         // Viewer: read-only.
-        assert!(authorized(&Method::GET, Role::Viewer));
-        assert!(!authorized(&Method::PUT, Role::Viewer));
-        assert!(!authorized(&Method::DELETE, Role::Viewer));
+        assert!(authorized(
+            &Method::GET,
+            Some("/api/settings"),
+            Role::Viewer
+        ));
+        assert!(!authorized(&Method::POST, approve, Role::Viewer));
+        assert!(!authorized(&Method::POST, reject, Role::Viewer));
+        // Operator: reads, approves and rejects; nothing else.
+        assert!(authorized(
+            &Method::GET,
+            Some("/api/settings"),
+            Role::Operator
+        ));
+        assert!(authorized(&Method::POST, approve, Role::Operator));
+        assert!(authorized(&Method::POST, reject, Role::Operator));
+        for (method, path) in &admin_only {
+            assert!(
+                !authorized(method, *path, Role::Operator),
+                "{method} {path:?}"
+            );
+        }
         // Admin: everything.
-        assert!(authorized(&Method::GET, Role::Admin));
-        assert!(authorized(&Method::PUT, Role::Admin));
-        assert!(authorized(&Method::DELETE, Role::Admin));
+        assert!(authorized(&Method::GET, None, Role::Admin));
+        assert!(authorized(&Method::POST, approve, Role::Admin));
+        for (method, path) in &admin_only {
+            assert!(authorized(method, *path, Role::Admin), "{method} {path:?}");
+        }
     }
 
     fn write_legacy_settings_0644(path: &std::path::Path) {
@@ -5199,6 +5420,146 @@ mod tests {
         assert_eq!(
             raw(&app, generic, ok, "[]").await,
             StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    // ── Audit export (#255) ─────────────────────────────────────────────────
+
+    async fn audit_get(
+        app: &Router,
+        query: &str,
+        token: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        let request = Request::get(format!("/api/audit/export?{query}"))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let (parts, body) = response.into_parts();
+        let body = body.collect().await.unwrap().to_bytes();
+        (
+            parts.status,
+            parts.headers,
+            String::from_utf8(body.to_vec()).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn audit_export_admin_gets_verifiable_jsonl_and_csv() {
+        use chrono::SubsecRound;
+        let pool = live_pool().await;
+        let app = router(test_state(pool.clone()).await);
+        sqlx::query(
+            "INSERT INTO remediation_transitions (proposal_id, proposal_created_at, kind, actor)
+             VALUES (gen_random_uuid(), now(), 'proposed', 'audit-export-test')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO control_state_audit (actor, old, new) VALUES ('audit-export-test', '{}', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for table in ["remediation_transitions", "control_state_audit"] {
+            for (format, content_type) in [("jsonl", "application/x-ndjson"), ("csv", "text/csv")] {
+                let (status, headers, body) = audit_get(
+                    &app,
+                    &format!("table={table}&format={format}"),
+                    "test-admin",
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{table} {format}: {body}");
+                assert_eq!(headers[CONTENT_TYPE], content_type);
+                assert_eq!(
+                    headers[axum::http::header::CONTENT_DISPOSITION],
+                    format!("attachment; filename=\"{table}.{format}\"").as_str()
+                );
+                let ok = crate::audit::verify(&body, None).expect(&body);
+                assert!(ok.contains(table), "{ok}");
+            }
+        }
+
+        // Three rows written by one statement at a unique time a century ago.
+        let proposal = Uuid::now_v7();
+        let base = Utc::now().trunc_subsecs(6) - chrono::Duration::days(36_525);
+        sqlx::query(
+            "INSERT INTO remediation_transitions (proposal_id, proposal_created_at, at, kind, actor)
+             SELECT $1, $2, $2 + n * interval '1 second', 'proposed', 'audit-range-test'
+               FROM generate_series(0, 2) n",
+        )
+        .bind(proposal)
+        .bind(base)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stamp = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let query = format!(
+            "table=remediation_transitions&from={}&to={}",
+            stamp(base),
+            stamp(base + chrono::Duration::seconds(3))
+        );
+        let (status, _, body) = audit_get(&app, &query, "test-admin").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(crate::audit::verify(&body, None).is_ok(), "{body}");
+        let proposals: Vec<String> = body
+            .lines()
+            .map(|line| {
+                let record: crate::audit::ExportRow = serde_json::from_str(line).unwrap();
+                let row: serde_json::Value = serde_json::from_str(&record.row).unwrap();
+                row["proposal_id"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(proposals, vec![proposal.to_string(); 3]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn audit_export_is_admin_only() {
+        let mut state = test_state(live_pool().await).await;
+        let query = "table=remediation_transitions";
+        assert_eq!(
+            audit_get(&router(state.clone()), query, "test-viewer")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        state.agent_lookup = |_, _| Box::pin(async { Ok(Some((Uuid::nil(), "h".into()))) });
+        assert_eq!(
+            audit_get(&router(state), query, "an-agent").await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn audit_export_rejects_bad_input() {
+        let app = router(test_state(live_pool().await).await);
+        for query in [
+            "table=agents",
+            "table=remediation_transitions&format=xml",
+            "table=remediation_transitions&from=yesterday",
+        ] {
+            assert_eq!(
+                audit_get(&app, query, "test-admin").await.0,
+                StatusCode::BAD_REQUEST,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_error_status() {
+        use crate::audit::ExportError;
+        assert_eq!(
+            ExportError::TooMany.into_response().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            ExportError::UnknownTable.into_response().status(),
+            StatusCode::BAD_REQUEST
         );
     }
 }

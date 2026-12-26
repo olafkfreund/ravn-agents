@@ -240,6 +240,8 @@ server:
     clientId: ""
     audience: ""
     adminGroup: ""
+    # Members may approve and reject remediations, not change settings (#245).
+    operatorGroup: ""
     viewerGroup: ""
 
   # Ed25519 key that signs remediation commands. Unset: the server makes a

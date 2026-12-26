@@ -6,6 +6,7 @@
 
 mod alert;
 mod api;
+mod audit;
 mod auth;
 mod ca;
 mod command;
@@ -36,6 +37,10 @@ async fn main() -> anyhow::Result<()> {
     // Offline template dry-run (#235): before any config, tracing or connection.
     if std::env::args().nth(1).as_deref() == Some("templates") {
         return dryrun::main(std::env::args().skip(2).collect());
+    }
+    // Audit export and offline verification (#255): no server config.
+    if std::env::args().nth(1).as_deref() == Some("audit") {
+        return audit::main(std::env::args().skip(2).collect()).await;
     }
     let config = Config::from_env()?;
     init_tracing(&config);
@@ -160,6 +165,7 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!(
                 issuer = %cfg.issuer,
                 admin_group = cfg.admin_group.as_deref().unwrap_or("<none>"),
+                operator_group = cfg.operator_group.as_deref().unwrap_or("<none>"),
                 "portal user OIDC enabled (bearer JWT + RBAC)"
             );
             let public = OidcPublic {
@@ -212,15 +218,32 @@ async fn main() -> anyhow::Result<()> {
     }
     let command_queue = std::sync::Arc::new(command::CommandQueue::new(pool.clone()));
 
+    // Template and policy signatures (#244): an offline key, never the command key.
+    let template_keys =
+        command::template_keyring(config.template_keys_dir.as_deref(), command_signer.kids())?;
+    match &template_keys {
+        Some(ring) => tracing::info!(
+            keys = ring.len(),
+            "templates and the policy file must be signed"
+        ),
+        None => tracing::warn!(
+            "RAVN_TEMPLATE_KEYS_DIR unset — templates and the policy file are not signature-checked"
+        ),
+    }
+
     // Curated remediation templates (#115): loaded once at startup.
     let templates = std::sync::Arc::new(
-        remediation::TemplateRegistry::load_dir(std::path::Path::new(&config.templates_dir))
-            .context("loading remediation templates")?,
+        remediation::TemplateRegistry::load_dir(
+            std::path::Path::new(&config.templates_dir),
+            template_keys.as_ref(),
+        )
+        .context("loading remediation templates")?,
     );
     // Durable remediation store (#143), backed by Postgres.
     let remediations = std::sync::Arc::new(
         remediation::RemediationStore::new(pool.clone())
             .with_proposal_ttl(config.proposal_ttl_secs)
+            .with_second_approver(config.second_approver_tier)
             .with_soak_secs(config.soak_secs),
     );
 
@@ -235,7 +258,7 @@ async fn main() -> anyhow::Result<()> {
     // global auto kill switch and the circuit breaker. With no policy file and
     // the kill switch off (the defaults), every match requires approval (P1).
     let policy_doc = match &config.policy.file {
-        Some(path) => policy::Policy::load_file(std::path::Path::new(path))
+        Some(path) => policy::Policy::load_file(std::path::Path::new(path), template_keys.as_ref())
             .context("loading remediation policy")?,
         None => {
             tracing::info!(
@@ -482,6 +505,7 @@ async fn build_user_auth(cfg: &OidcConfig) -> anyhow::Result<UserAuth> {
         jwks,
         cfg.groups_claim.clone(),
         cfg.admin_group.clone(),
+        cfg.operator_group.clone(),
         cfg.viewer_group.clone(),
     ))
 }

@@ -68,6 +68,29 @@ sandbox:
   `0.0.0.0:8080` and refuses to start on a non-loopback address unless an admin
   or viewer token or OIDC is configured (or `RAVN_INSECURE_NO_AUTH=1`). It
   serves plain HTTP: put a TLS reverse proxy in front.
+- API roles (#245): a **viewer** reads; an **operator** also approves and
+  rejects remediations; an **admin** also changes settings, the kill switch and
+  freeze, and agents. OIDC users get a role from their groups:
+  `RAVN_OIDC_ADMIN_GROUP`, `RAVN_OIDC_OPERATOR_GROUP` and
+  `RAVN_OIDC_VIEWER_GROUP` (Helm `server.oidc.adminGroup`, `operatorGroup`,
+  `viewerGroup`); a member of several groups gets the highest role. The static
+  admin token is a break-glass admin and the viewer token a viewer; there is no
+  operator token.
+- Second approver (#245): with `RAVN_SECOND_APPROVER_TIER` set to `guarded` or
+  `dangerous`, a proposal whose signed command is at or above that tier needs
+  two different named users. The first approval answers 202
+  (`awaiting_second_approver`) and records a `first_approval` row in
+  `remediation_transitions`; the same identity again gets 409; a different one
+  queues the command and records the `approved` row. Unset or empty is off (one
+  approval); any other value stops the server at start. Only named OIDC users
+  count: the static tokens and `insecure` (no auth) are shared, so they get 403
+  on such a proposal, and so does `ravn-mcp` with a static token, since all its
+  callers share it. A user's name is the token's `email`, else
+  `preferred_username`, else `sub`: use an identity provider where users cannot
+  change these, or one person could approve under two names. Policy
+  auto-approval is not affected. No human requests or authors a
+  proposal today; any future path that adds a requester or author must refuse
+  that identity as an approver.
 - Inference is off the detection hot path: a slow or compromised model degrades
   wording, never the alerting.
 - Event text is redacted before it is sent to an inference endpoint, on the
@@ -86,6 +109,11 @@ sandbox:
   scope, and `mutate` still needs `--allow-mutations`), answers 403 to an
   unlisted `Origin` or `Host`, and serves plain HTTP: put a TLS reverse proxy
   in front.
+- `GET /api/audit/export` (#255) is admin only and returns the whole
+  remediation and control history, agent-written `detail` text included. The
+  hash chain has no key: someone who can write the database can rebuild it, so
+  `ravn-server audit verify` proves a change only against a head kept off the
+  host (`--expect`, see `docs/operations-backup.md`).
 
 ## Known gaps
 
@@ -114,10 +142,14 @@ sandbox:
   presents or verifies it. Over HTTP, agents authenticate with their per-agent
   bearer token; over NATS, the agent's default transport, there is no per-agent
   credential (see #178 above). Not implemented; no issue yet.
-- **Policy and template files are not signed.** Only command envelopes are.
-  Whoever can write the control plane's policy file or templates directory
-  decides what may run; protect them with file permissions. Not implemented; no
-  issue yet.
+- **Templates and the policy file are signed only when you opt in** (#244).
+  With `RAVN_TEMPLATE_KEYS_DIR` set, the control plane verifies each template
+  and the policy file against an offline key at load and refuses to start on an
+  unsigned or changed file. Without it they are not checked, and file
+  permissions are the only guard. Limits: an older file that was once signed
+  still verifies (rotate the template key to retire it); a removed policy file
+  is not detected; and a removed or renamed template is not detected, which can
+  let another signed template, matched in directory order, handle its events.
 - **One shared bootstrap token** enrols every agent, and issued certificates
   are never renewed or revoked. No issue yet.
 - **Release artifacts** are built on a `v*` tag with no checksums, no SBOM and

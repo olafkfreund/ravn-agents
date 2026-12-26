@@ -97,12 +97,71 @@ not encrypt it: encrypt the copy that leaves the host, for example with
 `age -r "$BACKUP_RECIPIENT"` as for the keys below, and decrypt it before a
 check or a restore. The owner of the
 database can switch the append-only triggers off, and this copy is then the
-only independent record of the history.
+only independent record of the history. An export of the hash-chained history
+with its head kept off the host shows such a change too: see
+[Export and check the audit history](#export-and-check-the-audit-history).
 
 An external or managed Postgres has its own backups, and they are fine. Still
 take a `pg_dump` from time to time and check it as described below. WAL
 archiving is the tool when losing the time since the last dump is too much; it
 is not covered here.
+
+## Export and check the audit history
+
+The two history tables, `remediation_transitions` (every proposal, approval,
+rejection and result) and `control_state_audit` (every change of the
+auto-remediation and freeze controls), are hash-chained: each row stores the
+hash of the row before it and its own hash over that and its content. The
+database computes both on every insert, whoever writes the row. A row that is
+changed, removed, added or moved breaks the chain at that row.
+
+An admin exports one table, or the rows of a time range, as JSON Lines or CSV.
+Through the API (a viewer token gets `403`):
+
+```bash
+curl -fsS -H "Authorization: Bearer $RAVN_ADMIN_TOKEN" -o transitions.jsonl \
+  "$CONTROL_PLANE/api/audit/export?table=remediation_transitions&from=2026-12-01T00:00:00Z&to=2027-01-01T00:00:00Z"
+```
+
+Or on any host that reaches the database (it needs only `DATABASE_URL`, and
+it changes nothing):
+
+```bash
+ravn-server audit export --table control_state_audit --format csv > control.csv
+```
+
+`from` and `to` are RFC 3339 times; both are optional, and the range is
+`from` up to but not including `to`. The export is one unbroken piece of the
+chain, in order, at most 100 000 rows; a larger range is refused, so narrow
+it. Each record has three fields: `prev_hash` and `hash` (64 hex characters)
+and `row`, the row as the JSON text that was hashed. CSV has the header
+`prev_hash,hash,row` and always quotes `row`.
+
+Check an export anywhere, with no database and no configuration:
+
+```bash
+ravn-server audit verify transitions.jsonl
+# ok: 412 rows of remediation_transitions, ids 1..530, after 0000…, head 3f9c…
+```
+
+It reads both formats. On the first problem it prints
+`FAIL: line <k> (id <id>): <reason>` and exits 1.
+
+Someone who controls the database can rewrite a row and recompute every hash
+after it, and the new chain checks as well as the old one. What they cannot
+recompute is a head you already hold. So keep the head of each export (the
+last `hash`, printed by `audit verify`) off the host, for example with the
+backup. Check the next export against it:
+
+```bash
+ravn-server audit verify transitions-next.jsonl --expect 3f9c…
+```
+
+`--expect` passes only if some row of the new export has that hash: every row
+of the export up to the old head is then unchanged. Rows before the export's
+first row are not checked, so export from the start of the table to check the
+whole history. A range with no rows gives an empty export, and `audit verify`
+fails it with `FAIL: no records`.
 
 ## Back up the keys
 
@@ -141,8 +200,10 @@ scripts/backup-restore-check.sh ravn-<date>.dump    # ends with: PASS: backup-re
 The script needs docker and a checkout of the repository. It restores the dump
 into a throwaway Postgres 17, prints the row count of every table and removes
 the container at exit. `PASS` means that the dump restored without an error and
-that the restored `control_state_audit` and `remediation_transitions` still
-refuse UPDATE, DELETE and TRUNCATE. It touches no other database.
+that in the restored `control_state_audit` and `remediation_transitions` the
+hash chain checks and the tables still refuse UPDATE, DELETE and TRUNCATE. A
+dump taken before the chain existed skips the chain check. It touches no other
+database.
 
 `PASS` says nothing about the rows: a dump without data passes too. Compare
 the printed row counts with the live database. A dump made by a `pg_dump`

@@ -25,11 +25,13 @@ use uuid::Uuid;
 
 use crate::config::JwksSource;
 
-/// API access role (#26). Safe methods need a viewer; mutating methods need
-/// admin.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// API access role (#26), ordered least to most. Viewers read; operators also
+/// approve and reject remediations; admins also change settings, control and
+/// agents (#245).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     Viewer,
+    Operator,
     Admin,
 }
 
@@ -319,6 +321,8 @@ pub struct UserAuth {
     groups_claim: String,
     /// Group whose members get [`Role::Admin`].
     admin_group: Option<String>,
+    /// Group whose members get [`Role::Operator`] (#245).
+    operator_group: Option<String>,
     /// When set, only members of this group get [`Role::Viewer`]; otherwise any
     /// authenticated user is a viewer.
     viewer_group: Option<String>,
@@ -331,6 +335,7 @@ impl UserAuth {
         jwks: Arc<Jwks>,
         groups_claim: String,
         admin_group: Option<String>,
+        operator_group: Option<String>,
         viewer_group: Option<String>,
     ) -> Self {
         Self {
@@ -339,6 +344,7 @@ impl UserAuth {
             jwks,
             groups_claim,
             admin_group,
+            operator_group,
             viewer_group,
         }
     }
@@ -358,6 +364,11 @@ impl UserAuth {
         if let Some(admin) = &self.admin_group {
             if groups.iter().any(|g| g == admin) {
                 return Ok(Some((Role::Admin, subject)));
+            }
+        }
+        if let Some(op) = &self.operator_group {
+            if groups.iter().any(|g| g == op) {
+                return Ok(Some((Role::Operator, subject)));
             }
         }
         let viewer_ok = match &self.viewer_group {
@@ -629,9 +640,13 @@ Vt9vQvX6zgYn5uuF1opRQi0=
     }
 
     fn user_token(groups: serde_json::Value) -> String {
+        user_token_as("alice", groups)
+    }
+
+    pub(crate) fn user_token_as(sub: &str, groups: serde_json::Value) -> String {
         let exp = (chrono::Utc::now().timestamp() + 600) as usize;
         sign_value(&serde_json::json!({
-            "sub": "alice",
+            "sub": sub,
             "iss": "https://idp.test",
             "aud": "ravn-portal",
             "exp": exp,
@@ -639,21 +654,59 @@ Vt9vQvX6zgYn5uuF1opRQi0=
         }))
     }
 
-    fn user_auth(admin: Option<&str>, viewer: Option<&str>) -> UserAuth {
+    pub(crate) fn user_auth(
+        admin: Option<&str>,
+        operator: Option<&str>,
+        viewer: Option<&str>,
+    ) -> UserAuth {
         UserAuth::new(
             "https://idp.test".into(),
             Some("ravn-portal".into()),
             Jwks::fixed(&test_jwks()),
             "groups".into(),
             admin.map(str::to_string),
+            operator.map(str::to_string),
             viewer.map(str::to_string),
         )
     }
 
     #[tokio::test]
+    async fn operator_group_member_is_operator() {
+        let token = user_token(serde_json::json!(["ravn-ops"]));
+        let role = user_auth(Some("ravn-admins"), Some("ravn-ops"), Some("ravn-viewers"))
+            .authorize(&token)
+            .await
+            .unwrap();
+        assert_eq!(role, Some((Role::Operator, "alice".into())));
+    }
+
+    #[tokio::test]
+    async fn highest_group_wins() {
+        let token = user_token(serde_json::json!(["ravn-ops", "ravn-admins"]));
+        let role = user_auth(Some("ravn-admins"), Some("ravn-ops"), None)
+            .authorize(&token)
+            .await
+            .unwrap();
+        assert_eq!(role, Some((Role::Admin, "alice".into())));
+    }
+
+    #[tokio::test]
+    async fn missing_groups_claim_is_not_operator() {
+        let token = sign_value(&serde_json::json!({
+            "sub": "alice", "iss": "https://idp.test", "aud": "ravn-portal",
+            "exp": chrono::Utc::now().timestamp() + 600,
+        }));
+        let role = user_auth(Some("ravn-admins"), Some("ravn-ops"), None)
+            .authorize(&token)
+            .await
+            .unwrap();
+        assert_eq!(role, Some((Role::Viewer, "alice".into())));
+    }
+
+    #[tokio::test]
     async fn admin_group_member_is_admin() {
         let token = user_token(serde_json::json!(["staff", "ravn-admins"]));
-        let role = user_auth(Some("ravn-admins"), None)
+        let role = user_auth(Some("ravn-admins"), None, None)
             .authorize(&token)
             .await
             .unwrap();
@@ -663,7 +716,7 @@ Vt9vQvX6zgYn5uuF1opRQi0=
     #[tokio::test]
     async fn non_admin_authenticated_user_is_viewer_by_default() {
         let token = user_token(serde_json::json!(["staff"]));
-        let role = user_auth(Some("ravn-admins"), None)
+        let role = user_auth(Some("ravn-admins"), None, None)
             .authorize(&token)
             .await
             .unwrap();
@@ -672,7 +725,7 @@ Vt9vQvX6zgYn5uuF1opRQi0=
 
     #[tokio::test]
     async fn user_subject_prefers_email_then_username_then_sub() {
-        let auth = user_auth(None, None);
+        let auth = user_auth(None, None, None);
         let mut claims = serde_json::json!({
             "iss": "https://idp.test", "aud": "ravn-portal",
             "exp": chrono::Utc::now().timestamp() + 600,
@@ -696,7 +749,7 @@ Vt9vQvX6zgYn5uuF1opRQi0=
     async fn viewer_group_gates_access() {
         let token = user_token(serde_json::json!(["staff"]));
         // viewer_group required, user is not a member -> authenticated but no role.
-        let role = user_auth(Some("ravn-admins"), Some("ravn-viewers"))
+        let role = user_auth(Some("ravn-admins"), None, Some("ravn-viewers"))
             .authorize(&token)
             .await
             .unwrap();
@@ -712,7 +765,7 @@ Vt9vQvX6zgYn5uuF1opRQi0=
             "sub": "mallory", "iss": "https://idp.test", "aud": "some-other-app",
             "exp": exp, "groups": ["ravn-admins"],
         }));
-        assert!(user_auth(Some("ravn-admins"), None)
+        assert!(user_auth(Some("ravn-admins"), None, None)
             .authorize(&token)
             .await
             .is_err());
@@ -721,7 +774,7 @@ Vt9vQvX6zgYn5uuF1opRQi0=
     #[tokio::test]
     async fn space_separated_groups_claim_is_parsed() {
         let token = user_token(serde_json::json!("staff ravn-admins"));
-        let role = user_auth(Some("ravn-admins"), None)
+        let role = user_auth(Some("ravn-admins"), None, None)
             .authorize(&token)
             .await
             .unwrap();
@@ -755,7 +808,7 @@ Vt9vQvX6zgYn5uuF1opRQi0=
             "sub": "mallory", "iss": "https://evil.test", "aud": "ravn-portal",
             "exp": exp, "groups": ["ravn-admins"],
         }));
-        assert!(user_auth(Some("ravn-admins"), None)
+        assert!(user_auth(Some("ravn-admins"), None, None)
             .authorize(&token)
             .await
             .is_err());
@@ -847,6 +900,7 @@ Vt9vQvX6zgYn5uuF1opRQi0=
             Some("ravn-portal".into()),
             jwks,
             "groups".into(),
+            None,
             None,
             None,
         );

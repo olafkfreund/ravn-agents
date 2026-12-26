@@ -546,7 +546,7 @@ pub async fn get_incident(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<Inci
 pub async fn incident_events(pool: &PgPool, id: Uuid) -> anyhow::Result<Vec<StoredEvent>> {
     sqlx::query_as(
         "SELECT e.id, e.occurred_at, e.observed_at, e.received_at, e.agent_id, e.host, \
-                e.severity, e.source, e.title, e.category_hints, e.payload, e.explanation \
+                e.severity, e.source, e.title, e.category_hints, e.payload, e.explanation, e.silenced_by \
            FROM incident_events l JOIN events e ON e.id = l.event_id AND e.occurred_at = l.occurred_at \
           WHERE l.incident_id = $1 ORDER BY e.occurred_at DESC LIMIT 100",
     )

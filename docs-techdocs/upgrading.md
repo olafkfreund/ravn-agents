@@ -21,6 +21,26 @@ No configuration change.
 - Rollback: an older `ravn-server` ignores the column, but the migration must
   stay applied (the migrator refuses a missing migration).
 
+## NATS cannot publish as an enrolled agent ([#246](https://github.com/olafkfreund/ravn-agents/issues/246))
+
+- The server drops a NATS message or heartbeat whose `agent_id` belongs to an
+  enrolled agent (one that holds a per-agent token). Each drop logs
+  `agent <id> is enrolled: it publishes over HTTP, not NATS` and counts in
+  `ravn_ingest_errors_total`. Ids that are not enrolled are stored as before;
+  HTTP ingest is unchanged.
+- An enrolled `ravnd` refuses to start when its server URL is `nats://` or
+  `tls://`.
+- Action, in this order: move every enrolled agent's server URL
+  (`RAVN_SERVER_URL`, NixOS `services.ravn.agent.server.url`) to the control
+  plane's `http(s)://` URL (works with the current server since #178), then
+  upgrade the server, then the agents.
+- A Kubernetes controller that publishes over NATS as an enrolled cluster id
+  (the id an executor enrolled under) moves to `RAVN_INGEST_URL` with
+  `id:<uuid>` in its `RAVN_INGEST_ALLOW` entry; a test setup may instead list
+  the id in the new `RAVN_NATS_TRUSTED_IDS` (comma-separated UUIDs, empty by
+  default; a bad entry stops the server). Helm and `deploy/k8s` already use
+  `/ingest` and need nothing.
+
 ## Tamper-evident audit history and export ([#255](https://github.com/olafkfreund/ravn-agents/issues/255))
 
 No action needed; read this before you upgrade a large installation.

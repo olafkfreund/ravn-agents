@@ -132,7 +132,8 @@ services.ravn.agent.inference.digest = {
 
 An agent enrols by exchanging a shared bootstrap token for a per-agent **API
 token**. Over `http://` or `https://` it sends that token as a bearer token; over
-`nats://` or `ws://` it has no per-agent credential. The control plane also runs
+`nats://` or `ws://` it has no per-agent credential, and an enrolled agent
+refuses `nats://` (#246). The control plane also runs
 an internal CA and signs each agent's CSR, binding the certificate's identity to
 the agent's `agent_id` (the CSR's claimed subject is ignored, so an agent can't
 mint a cert for another identity). Nothing presents or checks that certificate

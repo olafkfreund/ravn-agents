@@ -37,6 +37,12 @@ impl Transport {
         token: Option<String>,
     ) -> anyhow::Result<Self> {
         if server_url.starts_with("nats://") || server_url.starts_with("tls://") {
+            // The server drops an enrolled agent's NATS messages (#246).
+            anyhow::ensure!(
+                token.as_deref().is_none_or(|t| t.trim().is_empty()),
+                "an enrolled agent publishes over http(s)://, not NATS (#246): \
+                 set the server URL to the control plane's http(s) URL"
+            );
             Ok(Self::Nats(
                 NatsTransport::connect(server_url, agent_id).await?,
             ))
@@ -598,6 +604,23 @@ mod tests {
             assert!(
                 err.to_string().contains("token"),
                 "expected missing-token error for {url}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn enrolled_agent_refuses_nats() {
+        for url in ["nats://127.0.0.1:1", "tls://127.0.0.1:1"] {
+            let connect = Transport::connect(url, Uuid::now_v7(), "h", Some("t".into()));
+            let err = match tokio::time::timeout(Duration::from_secs(2), connect).await {
+                Ok(Err(err)) => err,
+                Ok(Ok(_)) => panic!("{url} with a token must fail"),
+                Err(_) => panic!("{url} with a token kept connecting"),
+            };
+            let err = err.to_string();
+            assert!(
+                err.contains("#246") && err.contains("http(s)://"),
+                "{url}: {err}"
             );
         }
     }

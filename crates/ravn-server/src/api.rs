@@ -1811,6 +1811,7 @@ mod tests {
             ingest_auth: None,
             ingest_token_review: None,
             ingest_allow: Default::default(),
+            nats_trusted_ids: Default::default(),
             inference: None,
             user_auth: None,
             oidc_public: None,
@@ -3749,6 +3750,95 @@ mod tests {
             .unwrap();
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(got.contains(&good_msg) && got.contains(&good_hb));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn nats_refuses_enrolled_agent_ids() {
+        use std::sync::Arc;
+        let pool = live_pool().await;
+        let [enrolled, trusted, fresh] = [(); 3].map(|_| Uuid::now_v7());
+        let ids = vec![enrolled, trusted, fresh];
+        for id in [enrolled, trusted] {
+            db::touch_agent(&pool, id, "prod").await.unwrap();
+            db::set_agent_token_hash(&pool, id, &ravn_crypto::agent_token_hash(&id.to_string()))
+                .await
+                .unwrap();
+        }
+        let message = |id| serde_json::to_vec(&ingest_body(id, "prod")).unwrap();
+        let beat = |id| serde_json::to_vec(&publish_body("heartbeat", id, "prod")).unwrap();
+        let mut state = test_state(pool.clone()).await;
+        state.nats_trusted_ids = Arc::new([trusted].into());
+        // `fresh` last: once it is in, the frames before it are done.
+        let mut frames = Vec::new();
+        for id in [enrolled, trusted, fresh] {
+            frames.push(("ravn.messages.", id, message(id)));
+            frames.push(("ravn.heartbeat.", id, beat(id)));
+        }
+        state.nats = fake_nats(frames).await;
+        let loops = [
+            tokio::spawn(crate::ingest::run(state.clone())),
+            tokio::spawn(crate::ingest::run_heartbeats(state.clone())),
+        ];
+        let events = || async {
+            sqlx::query_scalar::<_, Uuid>("SELECT agent_id FROM events WHERE agent_id = ANY($1)")
+                .bind(ids.clone())
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+        };
+        let beaten = |id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT last_heartbeat IS NOT NULL FROM agents WHERE agent_id = $1",
+                )
+                .bind(id)
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+                .unwrap_or(false)
+            }
+        };
+        for _ in 0..100 {
+            if events().await.contains(&fresh) && beaten(fresh).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let mut got = events().await;
+        let beats = [
+            beaten(enrolled).await,
+            beaten(trusted).await,
+            beaten(fresh).await,
+        ];
+        loops.iter().for_each(|task| task.abort());
+        for table in ["events", "agents"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE agent_id = ANY($1)"))
+                .bind(ids.clone())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        got.sort();
+        assert_eq!(got, vec![trusted, fresh], "enrolled={enrolled}");
+        assert_eq!(beats, [false, true, true]);
+        assert_eq!(state.metrics.ingest_errors.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn nats_enrollment_check_fails_closed_on_db_error() {
+        let id = Uuid::now_v7();
+        let payload = serde_json::to_vec(&ingest_body(id, "prod")).unwrap();
+        let state = test_state(dead_pool()).await;
+        let accepted = crate::ingest::accept::<ravn_core::Message>(
+            &state,
+            &format!("ravn.messages.{id}"),
+            &payload,
+            |m| m.event.agent_id.0,
+        )
+        .await;
+        assert!(accepted.is_err(), "a failed lookup must drop the message");
     }
 
     #[tokio::test]

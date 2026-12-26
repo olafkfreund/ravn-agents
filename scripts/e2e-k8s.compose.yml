@@ -13,6 +13,8 @@ services:
       RAVN_CA_CERT: /pki/ca.crt
       RAVN_CA_KEY: /pki/ca.key
       RAVN_TEMPLATES_DIR: /templates
+      # The controller publishes over NATS as the enrolled cluster id (scripts/e2e-k8s.sh).
+      RAVN_NATS_TRUSTED_IDS: ${E2E_AGENT_ID}
     volumes:
       - ${E2E_PKI}:/pki:ro
       # The image does not ship the remediation templates.

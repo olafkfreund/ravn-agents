@@ -325,8 +325,8 @@
 
             services.ravn.agent = {
               enable = true;
-              # Internal NATS — never touches the internet.
-              server.url = "nats://ravn-control.internal.example.com:4222";
+              # Internal control plane over HTTPS with the per-agent token (#178, #246).
+              server.url = "https://ravn-control.internal.example.com:8080";
               enrollment = {
                 endpoint = "https://ravn-control.internal.example.com:8080";
                 bootstrapTokenFile = "/run/secrets/ravn-bootstrap-token";

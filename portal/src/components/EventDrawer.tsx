@@ -12,6 +12,14 @@ function Field({ label, value, mono = true }: { label: string; value: string; mo
   );
 }
 
+/** One read-only check from `payload.evidence` (#251); the payload stays untyped. */
+type EvidenceItem = { check: { kind: string; [field: string]: unknown }; ok: boolean; output: string; truncated?: boolean };
+
+function evidenceLabel({ kind, ...fields }: EvidenceItem["check"]): string {
+  const args = Object.values(fields).filter((v) => v !== null && v !== undefined);
+  return [kind.replace(/_/g, " "), ...args].join(" ");
+}
+
 export function EventDrawer({ event, onClose }: { event: StoredEvent | null; onClose: () => void }) {
   useEffect(() => {
     if (!event) return;
@@ -58,7 +66,6 @@ export function EventDrawer({ event, onClose }: { event: StoredEvent | null; onC
   );
 }
 
-type EvidenceItem = { check: { kind: string }; ok: boolean; output: string; truncated?: boolean };
 
 export function EventContent({ event }: { event: StoredEvent }) {
   const expl = (event.explanation ?? null) as unknown as {
@@ -128,7 +135,7 @@ export function EventContent({ event }: { event: StoredEvent }) {
         {evidence.length === 0 && <p className="text-sm text-fg-mute">No evidence recorded.</p>}
         {evidence.map((item, i) => (
           <div key={i} className="mb-2">
-            <p className="text-sm">{Object.values(item.check).filter(v => typeof v === "string").join(" ")} · {item.ok ? "ok" : "failed"}{item.truncated && " (truncated)"}</p>
+            <p className="text-sm">{evidenceLabel(item.check)} · {item.ok ? "ok" : "failed"}{item.truncated && " (truncated)"}</p>
             <pre className="whitespace-pre-wrap break-words text-xs">{item.output}</pre>
           </div>
         ))}

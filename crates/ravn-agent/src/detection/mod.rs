@@ -8,6 +8,7 @@ pub mod cert;
 pub mod clock;
 pub mod config_drift;
 pub mod disk;
+pub mod evidence;
 pub mod failed_unit;
 pub mod journald;
 pub mod oom;

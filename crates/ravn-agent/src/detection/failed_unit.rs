@@ -58,6 +58,8 @@ pub struct FailedUnitTap {
     /// (or a planned restart) recovers before it matters. Zero = emit on the
     /// first observation (the original behaviour).
     pub grace: Duration,
+    /// Attach the read-only evidence bundle to each event (#251).
+    pub evidence: bool,
 }
 
 impl FailedUnitTap {
@@ -161,7 +163,11 @@ impl FailedUnitTap {
                     .await
                     .unwrap_or_else(|| unit.sub_state.clone());
                 let recent_log = recent_log(&unit.name, self.user_bus).await;
-                let event = self.build_event(&unit.name, result, recent_log, &unit.active_state);
+                let mut event =
+                    self.build_event(&unit.name, result, recent_log, &unit.active_state);
+                if self.evidence {
+                    super::evidence::attach(&mut event, self.user_bus).await;
+                }
                 if tx.send(Message::new(event)).await.is_err() {
                     return Ok(());
                 }
@@ -202,6 +208,7 @@ impl FailedUnitTap {
             unit: unit.to_string(),
             result,
             recent_log,
+            evidence: Vec::new(),
             extra: Default::default(),
         };
         payload
@@ -332,7 +339,8 @@ async fn recent_log(unit: &str, user: bool) -> Vec<String> {
     }
     cmd.args(["-u", unit, "-n", "12", "-o", "cat", "--no-pager"]);
     match cmd.output().await {
-        Ok(out) => String::from_utf8_lossy(&out.stdout)
+        // Redacted at source: these lines leave the host (#251, #213).
+        Ok(out) => ravn_core::redact(&String::from_utf8_lossy(&out.stdout))
             .lines()
             .map(str::to_string)
             .collect(),
@@ -449,6 +457,7 @@ mod tests {
             user_bus: true,
             poll_interval: Duration::from_millis(10),
             grace: Duration::ZERO,
+            evidence: false,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let task = tokio::spawn(async move { tap.run(tx).await });

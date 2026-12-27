@@ -210,6 +210,8 @@ enable = true                              # default
 targets = []                               # "host:port"; default none
 [detection.oom]
 enable = true                              # default
+[detection.evidence]
+enable = true                              # default; read-only checks on a failed unit (#251)
 ```
 
 | Tap | Event | Raised when | Cleared when |
@@ -246,6 +248,25 @@ The `ravnd` sandbox is unchanged, so each tap works within it:
   the system bus instead; it reports sync state, not the offset.
 - OOM kills come from the journal; `RAVN_JOURNALD_SKIP_KERNEL` and
   `journald.enable = false` turn them off too.
+
+### Evidence on a failed unit (#251)
+
+When a unit fails, `ravnd` runs a fixed set of read-only checks and attaches
+the results to the event as `payload.evidence`: the unit's state from
+`systemctl show` (a fixed list of properties, never command lines), the last
+50 lines of its journal, and the disk usage of `/var`. No shell runs; each
+check stops after 3 s. Each output is redacted, then cut to its last 4 KiB.
+The portal's event drawer shows them, and the explainer prompts and the
+knowledge base's gap entry include them.
+
+Redaction is best-effort pattern matching (#213): a secret in a form it does
+not know leaves the host with the journal lines. `recent_log` is now redacted
+the same way. To stop collecting evidence:
+
+```toml
+[detection.evidence]
+enable = false
+```
 
 ---
 

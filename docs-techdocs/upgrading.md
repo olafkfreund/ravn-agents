@@ -6,6 +6,26 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Incidents: events grouped per fault ([#252](https://github.com/olafkfreund/ravn-agents/issues/252))
+
+Action needed only if you route `event` notifications.
+
+- `ravn-server` runs migration `0018_incidents.sql` when it starts: it adds two
+  tables, `incidents` and `incident_events`. It is additive; nothing is
+  backfilled, so incidents start with the first event after the upgrade.
+- `event` notifications for warning-or-worse events now go out once per
+  incident, when it opens or its severity rises, instead of once per event;
+  the webhook body gains `incident_id`. A fault with no clear signal (failed
+  units, journald, failed logins, config drift, node conditions) notifies once
+  while it keeps recurring; after a day with no event its incident resolves as
+  `idle` and the next occurrence notifies again. Events below warning, and an agent-back event with no open
+  incident, notify as before. Routes with `kinds = ["event"]` keep matching.
+- Admins acknowledge and resolve incidents on the portal's Incidents page or
+  over `/api/incidents`; viewers can read them. See [Incidents](incidents.md).
+- Event retention (`RAVN_EVENT_RETENTION_DAYS`) also removes resolved
+  incidents and incident links older than the cutoff; an incident idle for a
+  day is resolved first.
+
 ## Rollout undo, scale up, unit reload and journal vacuum ([#247](https://github.com/olafkfreund/ravn-agents/issues/247))
 
 Five typed capabilities: `rollout_undo`, `scale_deployment` (up only, at most

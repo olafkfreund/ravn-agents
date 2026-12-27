@@ -3,7 +3,8 @@
 # invalid file stops the server at start, naming the sink or route at fault.
 #
 # Three kinds are sent:
-#   - `event`    every newly stored event (replays and late explanations are not);
+#   - `event`    a newly stored event that opens an incident (#252) or that no
+#                incident tracks (replays and late explanations are not);
 #   - `proposal` a remediation waiting for approval;
 #   - `auto`     a remediation that was auto-executed.
 #
@@ -17,7 +18,8 @@
 # localhost or a loopback address. URLs and tokens are never logged.
 
 # A generic webhook: one JSON POST per notification with
-# source, kind, severity, host, title, event_id, proposal_id and occurred_at.
+# source, kind, severity, host, title, event_id, proposal_id, incident_id and
+# occurred_at.
 [[sink]]
 name = "ops-webhook"
 kind = "webhook"

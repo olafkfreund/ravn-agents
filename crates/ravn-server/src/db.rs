@@ -84,6 +84,9 @@ const EVENT_PARTITIONS_AHEAD: u64 = 2;
 const EVENT_PARTITION_LOCK: i32 = 211;
 /// Advisory lock class that serialises auto-approvals across replicas (#229).
 const BLAST_RADIUS_LOCK: i32 = 229;
+/// Advisory lock class, paired with schema and incident key: one writer per
+/// fault across replicas (#252).
+const INCIDENT_LOCK: i32 = 252;
 
 /// The day of a daily partition, from its name: `events_p` plus exactly
 /// eight digits that form a date. chrono alone also takes a sign and
@@ -178,6 +181,11 @@ pub async fn maintain_event_partitions(
             .with_context(|| format!("dropping event partition {table}"))?;
         tracing::info!(partition = %table, "expired event partition dropped");
     }
+    // Before the cutoff sweep, so an incident idle past the cutoff goes too (#252).
+    let idle = expire_idle_incidents(&mut tx, None, now - crate::incidents::IDLE_EXPIRY).await?;
+    if idle > 0 {
+        tracing::info!(idle, "idle incidents resolved");
+    }
     if let Some(cutoff) = cutoff {
         let removed = sqlx::query("DELETE FROM events_default WHERE occurred_at < $1")
             .bind(cutoff.and_time(NaiveTime::MIN).and_utc())
@@ -197,6 +205,25 @@ pub async fn maintain_event_partitions(
             .rows_affected();
         if removed > 0 {
             tracing::info!(removed, "expired open alerts removed");
+        }
+        let removed =
+            sqlx::query("DELETE FROM incidents WHERE status = 'resolved' AND resolved_at < $1")
+                .bind(cutoff.and_time(NaiveTime::MIN).and_utc())
+                .execute(&mut *tx)
+                .await
+                .context("sweeping expired incidents")?
+                .rows_affected();
+        if removed > 0 {
+            tracing::info!(removed, "expired resolved incidents removed");
+        }
+        let removed = sqlx::query("DELETE FROM incident_events WHERE occurred_at < $1")
+            .bind(cutoff.and_time(NaiveTime::MIN).and_utc())
+            .execute(&mut *tx)
+            .await
+            .context("sweeping expired incident links")?
+            .rows_affected();
+        if removed > 0 {
+            tracing::info!(removed, "expired incident links removed");
         }
     }
     tx.commit()
@@ -296,6 +323,296 @@ pub async fn resolve_event<'e>(
     .await
     .context("resolving an alert event")?;
     Ok(result.rows_affected() == 1)
+}
+
+/// What recording an event did to its incident (#252).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Track {
+    Opened(Uuid),
+    Joined(Uuid),
+    /// Joined with a higher severity than the incident had.
+    Escalated(Uuid),
+    Reopened(Uuid),
+    Resolved(Uuid),
+    Nothing,
+}
+
+/// Attach `event` to the incident of `key`, in one transaction under a
+/// per-key advisory lock (#252): a clear resolves the active incident; any
+/// other event joins it, reopens one resolved within `window`, or opens one.
+pub async fn record_incident(
+    pool: &PgPool,
+    key: &str,
+    clears: bool,
+    event: &ravn_core::Event,
+    window: Duration,
+) -> anyhow::Result<Track> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    // Every replica's writes for one fault run one at a time; other keys do not wait.
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_schema() || '|' || $2))")
+        .bind(INCIDENT_LOCK)
+        .bind(key)
+        .execute(&mut *tx)
+        .await
+        .context("taking the incident lock")?;
+    // A fault quiet for a day is over: this event opens a new incident.
+    expire_idle_incidents(
+        &mut tx,
+        Some(key),
+        event.occurred_at - crate::incidents::IDLE_EXPIRY,
+    )
+    .await?;
+    // FOR UPDATE: the API's acknowledge and resolve wait on the row, not the advisory lock.
+    let candidate: Option<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT id, status, severity FROM incidents WHERE key = $1 \
+           AND (status <> 'resolved' OR resolved_at > now() - $2 * interval '1 second') \
+         ORDER BY status = 'resolved', opened_at DESC LIMIT 1 FOR UPDATE",
+    )
+    .bind(key)
+    .bind(window.num_seconds())
+    .fetch_optional(&mut *tx)
+    .await
+    .context("finding the incident")?;
+    let track = match candidate {
+        Some((id, status, _)) if clears && status != "resolved" => {
+            sqlx::query(
+                "UPDATE incidents SET status = 'resolved', resolved_at = now(), resolved_by = 'auto' \
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .context("resolving the incident")?;
+            link_incident_event(&mut tx, id, event).await?;
+            Track::Resolved(id)
+        }
+        _ if clears => Track::Nothing,
+        Some((id, status, severity)) => {
+            let reopen = status == "resolved";
+            let escalates = serde_json::from_value::<ravn_core::Severity>(severity.into())
+                .is_ok_and(|s| event.severity > s);
+            if escalates {
+                sqlx::query("UPDATE incidents SET severity = $2 WHERE id = $1")
+                    .bind(id)
+                    .bind(enum_str(&event.severity))
+                    .execute(&mut *tx)
+                    .await
+                    .context("raising the incident severity")?;
+            }
+            if reopen {
+                sqlx::query(
+                    "UPDATE incidents SET status = 'open', acknowledged_at = NULL, \
+                     acknowledged_by = NULL, resolved_at = NULL, resolved_by = NULL WHERE id = $1",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .context("reopening the incident")?;
+            }
+            if link_incident_event(&mut tx, id, event).await? {
+                sqlx::query(
+                    "UPDATE incidents SET event_count = event_count + 1, \
+                     last_seen_at = greatest(last_seen_at, $2) WHERE id = $1",
+                )
+                .bind(id)
+                .bind(event.occurred_at)
+                .execute(&mut *tx)
+                .await
+                .context("counting the incident event")?;
+            }
+            if escalates {
+                Track::Escalated(id)
+            } else if reopen {
+                Track::Reopened(id)
+            } else {
+                Track::Joined(id)
+            }
+        }
+        None => {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO incidents (id, key, host, title, severity, status, opened_at, last_seen_at) \
+                 VALUES ($1, $2, $3, $4, $5, 'open', $6, $6)",
+            )
+            .bind(id)
+            .bind(key)
+            .bind(&event.host)
+            .bind(&event.title)
+            .bind(enum_str(&event.severity))
+            .bind(event.occurred_at)
+            .execute(&mut *tx)
+            .await
+            .context("opening an incident")?;
+            link_incident_event(&mut tx, id, event).await?;
+            Track::Opened(id)
+        }
+    };
+    tx.commit().await.context("committing the incident")?;
+    Ok(track)
+}
+
+/// Resolve as `idle` the active incidents last seen before `before`, of `key`
+/// or of every key. `resolved_at` is their last event, so none reopens.
+async fn expire_idle_incidents(
+    conn: &mut PgConnection,
+    key: Option<&str>,
+    before: DateTime<Utc>,
+) -> anyhow::Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE incidents SET status = 'resolved', resolved_at = last_seen_at, resolved_by = 'idle' \
+         WHERE status <> 'resolved' AND last_seen_at < $1 AND ($2::text IS NULL OR key = $2)",
+    )
+    .bind(before)
+    .bind(key)
+    .execute(conn)
+    .await
+    .context("expiring idle incidents")?
+    .rows_affected())
+}
+
+/// Link an event to an incident; `true` when the link is new.
+async fn link_incident_event(
+    conn: &mut PgConnection,
+    incident: Uuid,
+    event: &ravn_core::Event,
+) -> anyhow::Result<bool> {
+    let result = sqlx::query(
+        "INSERT INTO incident_events (incident_id, event_id, occurred_at) VALUES ($1, $2, $3) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(incident)
+    .bind(event.id)
+    .bind(event.occurred_at)
+    .execute(conn)
+    .await
+    .context("linking an incident event")?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// An incident as the API returns it (#252).
+#[derive(Debug, Clone, PartialEq, Serialize, FromRow)]
+pub struct Incident {
+    pub id: Uuid,
+    pub key: String,
+    pub host: String,
+    pub title: String,
+    pub severity: String,
+    pub status: String,
+    pub opened_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    pub event_count: i64,
+    pub acknowledged_at: Option<DateTime<Utc>>,
+    pub acknowledged_by: Option<String>,
+    pub resolved_at: Option<DateTime<Utc>>,
+    pub resolved_by: Option<String>,
+}
+
+/// A remediation started by one of an incident's events.
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct IncidentRemediation {
+    pub proposal_id: Uuid,
+    pub template_id: String,
+    pub decision_state: String,
+    pub proposal_created_at: DateTime<Utc>,
+}
+
+/// Incidents, newest `last_seen_at` first; `status` is a status or `active`.
+pub async fn list_incidents(
+    pool: &PgPool,
+    status: Option<&str>,
+    limit: i64,
+) -> anyhow::Result<Vec<Incident>> {
+    sqlx::query_as(
+        "SELECT * FROM incidents \
+         WHERE $1::text IS NULL OR status = $1 OR ($1 = 'active' AND status <> 'resolved') \
+         ORDER BY last_seen_at DESC LIMIT $2",
+    )
+    .bind(status)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .context("listing incidents")
+}
+
+pub async fn get_incident(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<Incident>> {
+    sqlx::query_as("SELECT * FROM incidents WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .context("fetching an incident")
+}
+
+/// The newest 100 stored events of an incident.
+pub async fn incident_events(pool: &PgPool, id: Uuid) -> anyhow::Result<Vec<StoredEvent>> {
+    sqlx::query_as(
+        "SELECT e.id, e.occurred_at, e.observed_at, e.received_at, e.agent_id, e.host, \
+                e.severity, e.source, e.title, e.category_hints, e.payload, e.explanation, e.silenced_by, e.recent_changes \
+           FROM incident_events l JOIN events e ON e.id = l.event_id AND e.occurred_at = l.occurred_at \
+          WHERE l.incident_id = $1 ORDER BY e.occurred_at DESC LIMIT 100",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .context("listing incident events")
+}
+
+pub async fn incident_remediations(
+    pool: &PgPool,
+    id: Uuid,
+) -> anyhow::Result<Vec<IncidentRemediation>> {
+    sqlx::query_as(
+        "SELECT r.proposal_id, r.template_id, r.decision_state, r.proposal_created_at \
+           FROM incident_events l JOIN remediation_records r ON r.event_id = l.event_id \
+          WHERE l.incident_id = $1 ORDER BY r.proposal_created_at DESC LIMIT 100",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .context("listing incident remediations")
+}
+
+/// The result of an acknowledge or resolve.
+#[derive(Debug)]
+pub enum StatusChange {
+    Changed(Box<Incident>),
+    WrongState,
+    NotFound,
+}
+
+/// Move an incident to `to` (`acknowledged` from `open`, `resolved` from
+/// either active status) as `actor`. Waits on the row lock of a concurrent
+/// [`record_incident`], so an auto and a manual resolve never both win.
+pub async fn set_incident_status(
+    pool: &PgPool,
+    id: Uuid,
+    to: &str,
+    actor: &str,
+) -> anyhow::Result<StatusChange> {
+    let sql = match to {
+        "acknowledged" => {
+            "UPDATE incidents SET status = 'acknowledged', acknowledged_at = now(), \
+             acknowledged_by = $2 WHERE id = $1 AND status = 'open' RETURNING *"
+        }
+        "resolved" => {
+            "UPDATE incidents SET status = 'resolved', resolved_at = now(), resolved_by = $2 \
+             WHERE id = $1 AND status IN ('open', 'acknowledged') RETURNING *"
+        }
+        _ => anyhow::bail!("unknown incident status {to}"),
+    };
+    let changed: Option<Incident> = sqlx::query_as(sql)
+        .bind(id)
+        .bind(actor)
+        .fetch_optional(pool)
+        .await
+        .context("changing an incident")?;
+    Ok(match changed {
+        Some(incident) => StatusChange::Changed(Box::new(incident)),
+        None if get_incident(pool, id).await?.is_some() => StatusChange::WrongState,
+        None => StatusChange::NotFound,
+    })
 }
 
 /// The one enrolled agent on `host` (#232), or `None` for none or several.
@@ -2878,6 +3195,344 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .is_none());
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    // ── incident_ (#252) ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn incident_idle_expires() {
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let mut first = crate::ingest::tests::message(Uuid::now_v7(), "web-01").event;
+        first.occurred_at = Utc::now() - Duration::hours(25);
+        let Track::Opened(old) = record(&pool, &first).await else {
+            panic!("opens")
+        };
+        // The fault recurs after a quiet day: a new incident, which notifies.
+        let mut again = fresh(&first);
+        again.occurred_at = Utc::now();
+        let Track::Opened(new) = record(&pool, &again).await else {
+            panic!("a recurrence after a quiet day opens a new incident")
+        };
+        assert_ne!(new, old);
+        assert_eq!(
+            incident_row(&pool, old).await,
+            ("resolved".into(), 1, Some("idle".into()))
+        );
+        // The sweep resolves an idle incident whose fault never recurs.
+        let mut lone = crate::ingest::tests::message(Uuid::now_v7(), "web-02").event;
+        lone.occurred_at = first.occurred_at;
+        let Track::Opened(lone) = record(&pool, &lone).await else {
+            panic!("opens")
+        };
+        maintain_event_partitions(&pool, 0, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            incident_row(&pool, lone).await,
+            ("resolved".into(), 1, Some("idle".into()))
+        );
+        assert_eq!(incident_row(&pool, new).await, ("open".into(), 1, None));
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn incident_escalates() {
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        use ravn_core::Severity;
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let mut warning = crate::ingest::tests::message(Uuid::now_v7(), "web-01").event;
+        warning.severity = Severity::Warning;
+        let Track::Opened(id) = record(&pool, &warning).await else {
+            panic!("opens")
+        };
+        let mut critical = fresh(&warning);
+        critical.severity = Severity::Critical;
+        assert_eq!(record(&pool, &critical).await, Track::Escalated(id));
+        assert_eq!(record(&pool, &fresh(&critical)).await, Track::Joined(id));
+        assert_eq!(record(&pool, &fresh(&warning)).await, Track::Joined(id));
+        let severity: String = sqlx::query_scalar("SELECT severity FROM incidents WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(severity, "critical");
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn incident_auto_resolve_keeps_manual() {
+        use crate::incidents::tests::silence;
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let Track::Opened(id) = record(&pool, &silence("web-01", false)).await else {
+            panic!("opens")
+        };
+        // An admin's resolve is in flight when the clear arrives.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "UPDATE incidents SET status = 'resolved', resolved_at = now(), resolved_by = 'user:a' \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let clear = tokio::spawn({
+            let pool = pool.clone();
+            async move { record(&pool, &silence("web-01", true)).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tx.commit().await.unwrap();
+        // record_incident's FOR UPDATE re-reads the row: the manual resolve stands.
+        assert_eq!(clear.await.unwrap(), Track::Nothing);
+        assert_eq!(
+            incident_row(&pool, id).await,
+            ("resolved".into(), 1, Some("user:a".into()))
+        );
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// Record `e` on its incident with the default window.
+    async fn record(pool: &PgPool, e: &ravn_core::Event) -> Track {
+        let (key, clears) = crate::incidents::incident_key(e).expect("tracked");
+        record_incident(pool, &key, clears, e, crate::incidents::REOPEN_WINDOW)
+            .await
+            .unwrap()
+    }
+
+    async fn incident_row(pool: &PgPool, id: Uuid) -> (String, i64, Option<String>) {
+        sqlx::query_as("SELECT status, event_count, resolved_by FROM incidents WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    fn fresh(e: &ravn_core::Event) -> ravn_core::Event {
+        ravn_core::Event {
+            id: Uuid::now_v7(),
+            ..e.clone()
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn incident_burst_joins_one() {
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let first = crate::ingest::tests::message(Uuid::now_v7(), "web-01").event;
+        let Track::Opened(id) = record(&pool, &first).await else {
+            panic!("first event opens")
+        };
+        assert_eq!(record(&pool, &fresh(&first)).await, Track::Joined(id));
+        assert_eq!(record(&pool, &fresh(&first)).await, Track::Joined(id));
+        // A replay links nothing new and does not count.
+        assert_eq!(record(&pool, &first).await, Track::Joined(id));
+        assert_eq!(incident_row(&pool, id).await, ("open".into(), 3, None));
+        let links: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM incident_events WHERE incident_id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(links, 3);
+        let other = crate::ingest::tests::message(Uuid::now_v7(), "web-02").event;
+        assert!(matches!(record(&pool, &other).await, Track::Opened(o) if o != id));
+        let mut info = fresh(&first);
+        info.severity = ravn_core::Severity::Info;
+        assert_eq!(crate::incidents::incident_key(&info), None);
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn incident_clears_resolve_auto() {
+        use crate::incidents::tests::{alert, silence, workload};
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        use ravn_core::AlertStatus;
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let pairs = [
+            (silence("web-01", false), silence("web-01", true)),
+            (
+                alert("web-01", "fp1", AlertStatus::Firing),
+                alert("web-01", "fp1", AlertStatus::Resolved),
+            ),
+            (workload("PVCPending"), workload("PVCPendingCleared")),
+        ];
+        for (raise, clear) in pairs {
+            let Track::Opened(id) = record(&pool, &raise).await else {
+                panic!("raise opens")
+            };
+            assert_eq!(record(&pool, &clear).await, Track::Resolved(id));
+            assert_eq!(
+                incident_row(&pool, id).await,
+                ("resolved".into(), 1, Some("auto".into()))
+            );
+            // A second clear finds nothing active and opens nothing.
+            assert_eq!(record(&pool, &fresh(&clear)).await, Track::Nothing);
+        }
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn incident_reopens_within_window() {
+        use crate::incidents::tests::silence;
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let raise = silence("web-01", false);
+        let Track::Opened(id) = record(&pool, &raise).await else {
+            panic!("raise opens")
+        };
+        record(&pool, &silence("web-01", true)).await;
+        assert_eq!(record(&pool, &fresh(&raise)).await, Track::Reopened(id));
+        assert_eq!(incident_row(&pool, id).await, ("open".into(), 2, None));
+        record(&pool, &silence("web-01", true)).await;
+        sqlx::query("UPDATE incidents SET resolved_at = now() - interval '16 minutes'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(record(&pool, &fresh(&raise)).await, Track::Opened(n) if n != id));
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn incident_concurrent_one_active() {
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        // A second pool on the same database: another replica.
+        let url = std::env::var("DATABASE_URL").unwrap();
+        let opts: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+        let replica = PgPool::connect_with(opts.database(&name)).await.unwrap();
+        for round in 0..20 {
+            let mut e = crate::ingest::tests::message(Uuid::now_v7(), "web-01").event;
+            e.title = format!("round {round}");
+            if let ravn_core::Payload::FailedUnit(p) = &mut e.payload {
+                p.unit = format!("unit-{round}.service");
+            }
+            let (key, _) = crate::incidents::incident_key(&e).unwrap();
+            let other = fresh(&e);
+            let w = crate::incidents::REOPEN_WINDOW;
+            let (a, b) = tokio::join!(
+                record_incident(&pool, &key, false, &e, w),
+                record_incident(&replica, &key, false, &other, w),
+            );
+            let (a, b) = (a.unwrap(), b.unwrap());
+            let opened = [a, b]
+                .iter()
+                .filter(|t| matches!(t, Track::Opened(_)))
+                .count();
+            assert_eq!(opened, 1, "round {round}: {a:?} {b:?}");
+            let active: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM incidents WHERE key = $1 AND status <> 'resolved'",
+            )
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(active, 1);
+        }
+        replica.close().await;
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn incident_manual_resolve_waits() {
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let e = crate::ingest::tests::message(Uuid::now_v7(), "web-01").event;
+        let Track::Opened(id) = record(&pool, &e).await else {
+            panic!("opens")
+        };
+        // Stand in for `record_incident` between its candidate read and commit.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM incidents WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let manual = tokio::spawn({
+            let pool = pool.clone();
+            async move { set_incident_status(&pool, id, "resolved", "user:a").await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !manual.is_finished(),
+            "the manual resolve waits on the row lock"
+        );
+        sqlx::query("UPDATE incidents SET status = 'resolved', resolved_by = 'auto' WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(matches!(
+            manual.await.unwrap().unwrap(),
+            StatusChange::WrongState
+        ));
+        assert_eq!(
+            incident_row(&pool, id).await,
+            ("resolved".into(), 1, Some("auto".into()))
+        );
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn incident_retention_sweeps() {
+        use crate::remediation::tests::{drop_scratch_db, migrated_scratch_db};
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let mut old = crate::ingest::tests::message(Uuid::now_v7(), "web-01").event;
+        old.occurred_at = Utc::now() - Duration::days(40);
+        let Track::Opened(resolved) = record(&pool, &old).await else {
+            panic!("opens")
+        };
+        let mut stale = crate::ingest::tests::message(Uuid::now_v7(), "web-02").event;
+        stale.occurred_at = old.occurred_at;
+        let Track::Opened(active) = record(&pool, &stale).await else {
+            panic!("opens")
+        };
+        // Active and idle for 40 days: resolved as idle, then past the cutoff.
+        let mut idle = crate::ingest::tests::message(Uuid::now_v7(), "web-03").event;
+        idle.occurred_at = old.occurred_at;
+        assert!(matches!(record(&pool, &idle).await, Track::Opened(_)));
+        sqlx::query(
+            "UPDATE incidents SET status = 'resolved', resolved_at = now() - interval '40 days' \
+             WHERE id = $1",
+        )
+        .bind(resolved)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Still active today: an event of its fault was seen just now.
+        sqlx::query("UPDATE incidents SET last_seen_at = now() WHERE id = $1")
+            .bind(active)
+            .execute(&pool)
+            .await
+            .unwrap();
+        maintain_event_partitions(&pool, 30, Utc::now())
+            .await
+            .unwrap();
+        let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM incidents")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, [active]);
+        let links: i64 = sqlx::query_scalar("SELECT count(*) FROM incident_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            links, 0,
+            "links older than the cutoff go, even of an active incident"
+        );
         drop_scratch_db(admin, pool, name).await;
     }
 }

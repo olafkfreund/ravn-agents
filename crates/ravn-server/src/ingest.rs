@@ -155,7 +155,7 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
         recent_changes: changes.as_ref().map(|c| serde_json::json!(c)),
         ..db::message_to_stored(message)
     });
-    notify_event(state, &message.event, silenced);
+    notify_tracked(state, &message.event, silenced).await;
 
     // K8s events arrive detection-only; enrich them with an explanation
     // asynchronously, off this path (#58).
@@ -165,6 +165,24 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
     // proposal. Never fails ingestion; waits only for a free Prepare slot (#193).
     crate::remediation::prepare(state, message).await;
     true
+}
+
+/// Track a newly stored event on its incident (#252) and notify only when it
+/// opened one (with its id) or no incident tracks it: once per incident.
+async fn notify_tracked(state: &AppState, event: &ravn_core::Event, silenced: Option<Uuid>) {
+    // A silenced event still joins its incident (#252) but never notifies (#233).
+    let track = crate::incidents::track(state, event).await;
+    if silenced.is_some() {
+        state.silenced();
+    } else if track.notifies() {
+        state.notify(|| {
+            let n = crate::notify::Notification::event(event);
+            match track.opened() {
+                Some(id) => n.incident(id),
+                None => n,
+            }
+        });
+    }
 }
 
 /// Spawn an async explanation for a bare K8s event when inference is
@@ -351,7 +369,7 @@ pub async fn sweep_silence(
             silenced_by: silenced,
             ..db::message_to_stored(message)
         });
-        notify_event(state, &message.event, silenced);
+        notify_tracked(state, &message.event, silenced).await;
     }
     Ok(messages.len())
 }
@@ -368,14 +386,6 @@ async fn silenced_by(state: &AppState, event: &ravn_core::Event) -> Option<Uuid>
 }
 
 /// The `event` notification of a stored event, unless a silence holds it.
-fn notify_event(state: &AppState, event: &ravn_core::Event, silenced: Option<Uuid>) {
-    if silenced.is_some() {
-        state.silenced();
-    } else {
-        state.notify(|| crate::notify::Notification::event(event));
-    }
-}
-
 const SILENCE_TICK: Duration = Duration::from_secs(15);
 
 /// (since when this replica has heard heartbeats without a gap, whether it may

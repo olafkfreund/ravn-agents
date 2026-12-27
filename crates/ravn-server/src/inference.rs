@@ -170,13 +170,17 @@ fn build_user_prompt(event: &Event, changes: &[RecentChange]) -> String {
     let evidence = ravn_core::evidence_prompt(event.payload.evidence());
     let changes = changes_prompt(changes);
     if changes.is_empty() {
-        return redact(&format!("{head}
-{detail}{evidence}"));
+        return redact(&format!(
+            "{head}
+{detail}{evidence}"
+        ));
     }
     // The block redacts each change; the whole prompt is redacted again (#213).
-    redact(&format!("{head}
+    redact(&format!(
+        "{head}
 {detail}{evidence}
-{changes}"))
+{changes}"
+    ))
 }
 
 /// Parse the model's reply into (explanation, suggested_check), tolerating a
@@ -492,7 +496,7 @@ mod tests {
             }],
             ..Default::default()
         });
-        let prompt = build_user_prompt(&event(p, "CrashLoopBackOff: Pod ravn-test/crasher"));
+        let prompt = build_user_prompt(&event(p, "CrashLoopBackOff: Pod ravn-test/crasher"), &[]);
         // The block starts on its own line, never joined to the detail.
         assert!(prompt.contains("\nEvidence (read-only checks"), "{prompt}");
         assert!(

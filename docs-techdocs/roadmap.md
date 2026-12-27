@@ -18,8 +18,8 @@ milestone maps to one or more [epics](https://github.com/olafkfreund/ravn-agents
 | M5 | Kubernetes plane (controller + node-agent) | ✅ Shipped |
 | M6 | Supervised self-healing (PARR) | ✅ Shipped (hosts and Kubernetes) |
 | M6.5 | Trust-chain hardening (review P0) | ✅ Shipped; follow-ups below |
-| Wave A | Operational hardening (#208, #210–#215) | Planned; #210, #211, #212, #213 and #214 done |
-| M7 | Alert ingest, routing, incidents, silences | Planned; alert ingest done ([#232](https://github.com/olafkfreund/ravn-agents/issues/232)) |
+| Wave A | Operational hardening | ✅ Shipped |
+| M7 | Alert ingest, routing, incidents, silences | ✅ Core features shipped. Email and Slack sinks and ChatOps approvals remain open. |
 
 ## ✅ M0–M3 — Skeleton, detection, portal, topology
 
@@ -77,7 +77,7 @@ The loop runs through five phases; here is the honest per-phase status.
   chart; see `SECURITY.md`), with the same
   precondition/verify/rollback loop as the host actuator. The full **k3d
   end-to-end** heal (detect → propose → approve → execute → verify) runs in CI.
-  Approval via alert sinks (Slack/ntfy actionable buttons) remains future work.
+  ChatOps approvals are in review ([#254](https://github.com/olafkfreund/ravn-agents/issues/254), [PR #295](https://github.com/olafkfreund/ravn-agents/pull/295)).
 
 > **Durability.** The remediation audit trail is now persisted to Postgres
 > ([#143](https://github.com/olafkfreund/ravn-agents/issues/143)) — every state
@@ -108,26 +108,25 @@ ingest bound to the sender ([#178](https://github.com/olafkfreund/ravn-agents/is
 the k3d heal ([#179](https://github.com/olafkfreund/ravn-agents/issues/179)); agent-bound envelopes and an actuator replay ledger
 ([#180](https://github.com/olafkfreund/ravn-agents/issues/180)); enrollment that survives a lost response ([#181](https://github.com/olafkfreund/ravn-agents/issues/181)); honest event
 delivery ([#190](https://github.com/olafkfreund/ravn-agents/issues/190), [#202](https://github.com/olafkfreund/ravn-agents/issues/202)), readiness ([#191](https://github.com/olafkfreund/ravn-agents/issues/191)), alerts that do not wait for
-the model ([#192](https://github.com/olafkfreund/ravn-agents/issues/192)) and bounded growth ([#193](https://github.com/olafkfreund/ravn-agents/issues/193)). Still open: one shared
-bootstrap token and no mTLS; no NixOS option for the actuator's keyring file
-(set it by hand, see the [key-rotation runbook](key-rotation-runbook.md));
-OpenTelemetry export; recovery reporting for the failed-unit tap ([#205](https://github.com/olafkfreund/ravn-agents/issues/205));
-outbox back-off ([#206](https://github.com/olafkfreund/ravn-agents/issues/206)).
-See [Upgrading](upgrading.md).
+the model ([#192](https://github.com/olafkfreund/ravn-agents/issues/192)) and bounded growth ([#193](https://github.com/olafkfreund/ravn-agents/issues/193)).
+One shared bootstrap token and agent-to-server mTLS remain open. The actuator
+keyring file still needs manual configuration on NixOS, and OTLP export
+remains open. See the [key-rotation runbook](key-rotation-runbook.md).
 
-## Wave A — operational hardening (planned)
+## ✅ Wave A — operational hardening
 
-From the 2026-12-25 gap research. #210, #211, #212 and #213 are done (see
-[Upgrading](upgrading.md)) and #214 is done (see
-[Backup and Restore](operations-backup.md)); none of the rest is implemented yet.
+- [#205](https://github.com/olafkfreund/ravn-agents/issues/205) Report when failed-unit detection recovers.
+- [#206](https://github.com/olafkfreund/ravn-agents/issues/206) Back off the outbox on HTTP 429 and 503.
+- [#207](https://github.com/olafkfreund/ravn-agents/issues/207) Correct the server’s systemd resource syscall filter.
+- [#208](https://github.com/olafkfreund/ravn-agents/issues/208) Expire pending proposals and re-check the fault at approval time.
+- [#210](https://github.com/olafkfreund/ravn-agents/issues/210) Send CORS headers only for origins on the configured allow-list.
+- [#211](https://github.com/olafkfreund/ravn-agents/issues/211) Prune old events by dropping daily partitions.
+- [#212](https://github.com/olafkfreund/ravn-agents/issues/212) Raise an event when heartbeats stop.
+- [#213](https://github.com/olafkfreund/ravn-agents/issues/213) Redact secrets before inference and remove unused Settings cards.
+- [#214](https://github.com/olafkfreund/ravn-agents/issues/214) Document and test Postgres and signing-key [backup and restore](operations-backup.md).
+- [#215](https://github.com/olafkfreund/ravn-agents/issues/215) Refresh OIDC JWKS at runtime.
 
-- [#208](https://github.com/olafkfreund/ravn-agents/issues/208) Expire pending remediation proposals and re-check the fault at approval time
-- [#210](https://github.com/olafkfreund/ravn-agents/issues/210) No CORS headers from ravn-server by default; `RAVN_CORS_ORIGINS` is an exact allow-list (done)
-- [#211](https://github.com/olafkfreund/ravn-agents/issues/211) Event retention: daily partitions, whole partitions older than `RAVN_EVENT_RETENTION_DAYS` are dropped (done)
-- [#212](https://github.com/olafkfreund/ravn-agents/issues/212) Raise an 'agent went silent' event when heartbeats stop (done)
-- [#213](https://github.com/olafkfreund/ravn-agents/issues/213) Secrets redacted from event text before inference; the two Settings cards nothing read are removed (done)
-- [#214](https://github.com/olafkfreund/ravn-agents/issues/214) Documented, tested backup and restore for Postgres and signing keys
-- [#215](https://github.com/olafkfreund/ravn-agents/issues/215) Refresh OIDC JWKS at runtime
+See [Upgrading](upgrading.md) for settings and rollout notes.
 
 ## Epic #158 proofs
 
@@ -143,22 +142,81 @@ From the 2026-12-25 gap research. #210, #211, #212 and #213 are done (see
 
 ## M7 — Alert ingest, routing, incidents, silences
 
-**What.** Production polish.
+- **Ingest.** [Alertmanager and generic webhooks](alert-ingest.md) can create
+  events and trigger templates when opted in ([#232](https://github.com/olafkfreund/ravn-agents/issues/232)).
+- **Routing.** Webhook and ntfy sinks use rules configured on the server via
+  `RAVN_NOTIFY_FILE` ([#231](https://github.com/olafkfreund/ravn-agents/issues/231)). Email ([#239](https://github.com/olafkfreund/ravn-agents/issues/239)) and Slack
+  ([#240](https://github.com/olafkfreund/ravn-agents/issues/240)) sinks are open. ChatOps approvals are in review
+  ([#254](https://github.com/olafkfreund/ravn-agents/issues/254), [PR #295](https://github.com/olafkfreund/ravn-agents/pull/295)).
+- **Incidents.** [Incidents](incidents.md) group warning-or-worse events for
+  the same fault on the same host, deduplicate notifications, and link
+  remediations in the portal ([#252](https://github.com/olafkfreund/ravn-agents/issues/252)).
+- **Silences.** [Silences and maintenance windows](silences.md) suppress
+  matching notifications and hold automatic remediations for approval
+  ([#233](https://github.com/olafkfreund/ravn-agents/issues/233)).
+- **Event search.** Server-side filtering and pagination shipped ([#236](https://github.com/olafkfreund/ravn-agents/issues/236)).
 
-**How.** Alertmanager / webhook ingest in: done in
-[#232](https://github.com/olafkfreund/ravn-agents/issues/232), see
-[Alert Ingest](alert-ingest.md). External alert sinks with routing rules by
-severity, kind and host — webhook and ntfy sinks shipped (#231, `RAVN_NOTIFY_FILE`);
-email (#239) and Slack (#240) remain, and routes are configured on the server, not in
-the portal. Plus richer portal
-dashboards, incident grouping, silences and maintenance windows (shipped, #233,
-[docs](silences.md)), and ChatOps
-approvals (review items F1–F8). Beyond this: more detection taps, more remediation templates, more models.
+The separate `ravn-eval` track has a scored comparison harness ([#157](https://github.com/olafkfreund/ravn-agents/issues/157)),
+an expanded fixture corpus, recorded results, and a weekly offline workflow
+([#256](https://github.com/olafkfreund/ravn-agents/issues/256)). The live run on p510 remains open.
 
-The model-eval harness (`ravn-eval`) is a separate track and now produces a
-reproducible **scored comparison table** across several small models from a
-committed **fixture corpus** (failed units, OOMKills, auth anomalies, drift, host faults) with
-reference explanations, scoring faithfulness + actionability + latency/RAM — runnable
-in the Nix sandbox with no model via recorded backends
-([#157](https://github.com/olafkfreund/ravn-agents/issues/157)). Remaining: publishing
-the results as a site page and capturing live (non-recorded) numbers.
+## Gap list, 2026-12-25
+
+Status checked on GitHub on 2026-12-27. The table includes the merged PRs
+whose numbers fall in the issue range.
+
+| Issue or PR | Status | Work |
+|---|---|---|
+| [#229](https://github.com/olafkfreund/ravn-agents/issues/229) | Shipped | Fleet and label-group limits for auto-remediation, with breaker state in Postgres |
+| [#230](https://github.com/olafkfreund/ravn-agents/issues/230) | Shipped | Policy scopes by template, label, and namespace |
+| [#231](https://github.com/olafkfreund/ravn-agents/issues/231) | Shipped | Server-side notification routing for webhook and ntfy |
+| [#232](https://github.com/olafkfreund/ravn-agents/issues/232) | Shipped | Alertmanager and generic webhook ingest, with opt-in for triggering templates |
+| [#233](https://github.com/olafkfreund/ravn-agents/issues/233) | Shipped | Silences and maintenance windows for notifications and auto-remediation |
+| [#234](https://github.com/olafkfreund/ravn-agents/issues/234) | Shipped | Post-remediation soak window, recurrence checks, and effectiveness status |
+| [#235](https://github.com/olafkfreund/ravn-agents/issues/235) | Shipped | Fixture-driven template test CLI and exact-step approval preview |
+| [#236](https://github.com/olafkfreund/ravn-agents/issues/236) | Shipped | Server-side event search and pagination |
+| [#237](https://github.com/olafkfreund/ravn-agents/issues/237) | Shipped | Workspace formatting and a CI format check |
+| [PR #238](https://github.com/olafkfreund/ravn-agents/pull/238) | Merged PR | Formatting for [#237](https://github.com/olafkfreund/ravn-agents/issues/237) |
+| [#239](https://github.com/olafkfreund/ravn-agents/issues/239) | Open | Email notification sink |
+| [#240](https://github.com/olafkfreund/ravn-agents/issues/240) | Open | Slack notification sink |
+| [PR #241](https://github.com/olafkfreund/ravn-agents/pull/241) | Merged PR | Event search and pagination for [#236](https://github.com/olafkfreund/ravn-agents/issues/236) |
+| [PR #242](https://github.com/olafkfreund/ravn-agents/pull/242) | Merged PR | Webhook and ntfy routing for [#231](https://github.com/olafkfreund/ravn-agents/issues/231) |
+| [#243](https://github.com/olafkfreund/ravn-agents/issues/243) | Shipped | Release workflow for SBOM, signatures, provenance, and an offline bundle ([PR #262](https://github.com/olafkfreund/ravn-agents/pull/262)). The first `v*` tag remains open. |
+| [#244](https://github.com/olafkfreund/ravn-agents/issues/244) | Shipped | Opt-in signature verification for templates and policy at load |
+| [#245](https://github.com/olafkfreund/ravn-agents/issues/245) | Shipped | OIDC operator role and optional two-person approval |
+| [#246](https://github.com/olafkfreund/ravn-agents/issues/246) | Shipped | Shared NATS ingest rejects enrolled agent IDs unless explicitly trusted. Enrolled host agents use HTTP. |
+| [#247](https://github.com/olafkfreund/ravn-agents/issues/247) | Shipped | Explicit Kubernetes rollout undo and bounded scale-up, plus unit reload and journal vacuum |
+| [#248](https://github.com/olafkfreund/ravn-agents/issues/248) | Shipped | Kubernetes checks for stuck rollouts, pending PVCs, HPA at maximum, and opt-in TLS Secret expiry ([PR #276](https://github.com/olafkfreund/ravn-agents/pull/276)). The live cluster check remains open. |
+| [#249](https://github.com/olafkfreund/ravn-agents/issues/249) | Shipped | Host checks for disk and inode usage, TLS expiry, clock sync, DNS/TCP probes, and structured kernel OOM events |
+| [#250](https://github.com/olafkfreund/ravn-agents/issues/250) | Shipped | Security update and reboot reporting for apt and dnf hosts |
+| [#251](https://github.com/olafkfreund/ravn-agents/issues/251) | In review ([PR #287](https://github.com/olafkfreund/ravn-agents/pull/287)) | Deterministic fault evidence |
+| [#252](https://github.com/olafkfreund/ravn-agents/issues/252) | Shipped | Deterministic incident grouping and notification deduplication |
+| [#253](https://github.com/olafkfreund/ravn-agents/issues/253) | Shipped | Recent same-host changes in fault triage |
+| [#254](https://github.com/olafkfreund/ravn-agents/issues/254) | In review ([PR #295](https://github.com/olafkfreund/ravn-agents/pull/295)) | ChatOps approvals |
+| [#255](https://github.com/olafkfreund/ravn-agents/issues/255) | Shipped | Hash-chained remediation and control audit records with JSONL and CSV export |
+| [#256](https://github.com/olafkfreund/ravn-agents/issues/256) | Shipped | Expanded eval corpus, recorded results, and scheduled offline eval |
+| [#257](https://github.com/olafkfreund/ravn-agents/issues/257) | Shipped | Scoped MCP over HTTP with search, template preview, and health tools |
+| [#258](https://github.com/olafkfreund/ravn-agents/issues/258) | In review ([PR #297](https://github.com/olafkfreund/ravn-agents/pull/297)) | Portal remediation and outcome views, knowledge base, and per-host timeline |
+| [#259](https://github.com/olafkfreund/ravn-agents/issues/259) | Shipped | Whole-product Helm chart, control-plane Grafana dashboard, and Prometheus alert rules |
+| [#260](https://github.com/olafkfreund/ravn-agents/issues/260) | In review ([PR #296](https://github.com/olafkfreund/ravn-agents/pull/296)) | Richer template matchers and template/policy hot reload |
+
+## Still open
+
+- Delivery and Helm follow-ups: publish container images ([#269](https://github.com/olafkfreund/ravn-agents/issues/269)),
+  validate Helm in CI ([#270](https://github.com/olafkfreund/ravn-agents/issues/270)), add optional Ingress and NetworkPolicy
+  ([#271](https://github.com/olafkfreund/ravn-agents/issues/271)), expose Kubernetes agent metrics ([#272](https://github.com/olafkfreund/ravn-agents/issues/272)), re-read
+  rotated TokenReview tokens ([#273](https://github.com/olafkfreund/ravn-agents/issues/273)), and mount template-signing
+  keys ([#279](https://github.com/olafkfreund/ravn-agents/issues/279)).
+- Chain and export the silence audit log ([#282](https://github.com/olafkfreund/ravn-agents/issues/282)) and fix the flaky
+  stale-approval live test ([#294](https://github.com/olafkfreund/ravn-agents/issues/294)).
+- Remediation follow-ups: cordon and uncordon ([#288](https://github.com/olafkfreund/ravn-agents/issues/288)), drain with
+  disruption budgets ([#289](https://github.com/olafkfreund/ravn-agents/issues/289)), allow-listed disk and tmp cleanup
+  ([#290](https://github.com/olafkfreund/ravn-agents/issues/290)), and automatic Kubernetes rollback plus safer scaling ([#291](https://github.com/olafkfreund/ravn-agents/issues/291)).
+- Email ([#239](https://github.com/olafkfreund/ravn-agents/issues/239)) and Slack ([#240](https://github.com/olafkfreund/ravn-agents/issues/240)) notification sinks.
+- In review: deterministic fault evidence ([#251](https://github.com/olafkfreund/ravn-agents/issues/251), [PR #287](https://github.com/olafkfreund/ravn-agents/pull/287)),
+  ChatOps approvals ([#254](https://github.com/olafkfreund/ravn-agents/issues/254), [PR #295](https://github.com/olafkfreund/ravn-agents/pull/295)), portal remediation and
+  timeline views ([#258](https://github.com/olafkfreund/ravn-agents/issues/258), [PR #297](https://github.com/olafkfreund/ravn-agents/pull/297)), and richer template matchers
+  and hot reload ([#260](https://github.com/olafkfreund/ravn-agents/issues/260), [PR #296](https://github.com/olafkfreund/ravn-agents/pull/296)).
+- Agent-to-server mTLS, the first `v*` release tag ([#243](https://github.com/olafkfreund/ravn-agents/issues/243)), the live
+  cluster check for Kubernetes health detection ([#248](https://github.com/olafkfreund/ravn-agents/issues/248)), and the
+  owner-run live model eval on p510 ([#256](https://github.com/olafkfreund/ravn-agents/issues/256)).

@@ -77,7 +77,7 @@ The loop runs through five phases; here is the honest per-phase status.
   chart; see `SECURITY.md`), with the same
   precondition/verify/rollback loop as the host actuator. The full **k3d
   end-to-end** heal (detect → propose → approve → execute → verify) runs in CI.
-  ChatOps approvals are in review ([#254](https://github.com/olafkfreund/ravn-agents/issues/254), [PR #295](https://github.com/olafkfreund/ravn-agents/pull/295)).
+  ChatOps approvals shipped ([#254](https://github.com/olafkfreund/ravn-agents/issues/254), [PR #295](https://github.com/olafkfreund/ravn-agents/pull/295)).
 
 > **Durability.** The remediation audit trail is now persisted to Postgres
 > ([#143](https://github.com/olafkfreund/ravn-agents/issues/143)) — every state
@@ -146,7 +146,7 @@ See [Upgrading](upgrading.md) for settings and rollout notes.
   events and trigger templates when opted in ([#232](https://github.com/olafkfreund/ravn-agents/issues/232)).
 - **Routing.** Webhook and ntfy sinks use rules configured on the server via
   `RAVN_NOTIFY_FILE` ([#231](https://github.com/olafkfreund/ravn-agents/issues/231)). Email ([#239](https://github.com/olafkfreund/ravn-agents/issues/239)) and Slack
-  ([#240](https://github.com/olafkfreund/ravn-agents/issues/240)) sinks are open. ChatOps approvals are in review
+  ([#240](https://github.com/olafkfreund/ravn-agents/issues/240)) sinks are open. ChatOps approvals shipped
   ([#254](https://github.com/olafkfreund/ravn-agents/issues/254), [PR #295](https://github.com/olafkfreund/ravn-agents/pull/295)).
 - **Incidents.** [Incidents](incidents.md) group warning-or-worse events for
   the same fault on the same host, deduplicate notifications, and link
@@ -201,16 +201,16 @@ whose numbers fall in the issue range.
 | [#248](https://github.com/olafkfreund/ravn-agents/issues/248) | Shipped | Kubernetes checks for stuck rollouts, pending PVCs, HPA at maximum, and opt-in TLS Secret expiry ([PR #276](https://github.com/olafkfreund/ravn-agents/pull/276)). The live cluster check remains open. |
 | [#249](https://github.com/olafkfreund/ravn-agents/issues/249) | Shipped | Host checks for disk and inode usage, TLS expiry, clock sync, DNS/TCP probes, and structured kernel OOM events |
 | [#250](https://github.com/olafkfreund/ravn-agents/issues/250) | Shipped | Security update and reboot reporting for apt and dnf hosts |
-| [#251](https://github.com/olafkfreund/ravn-agents/issues/251) | In review ([PR #287](https://github.com/olafkfreund/ravn-agents/pull/287)) | Deterministic fault evidence |
+| [#251](https://github.com/olafkfreund/ravn-agents/issues/251) | Shipped ([PR #287](https://github.com/olafkfreund/ravn-agents/pull/287)) | Deterministic fault evidence |
 | [#252](https://github.com/olafkfreund/ravn-agents/issues/252) | Shipped | Deterministic incident grouping and notification deduplication |
 | [#253](https://github.com/olafkfreund/ravn-agents/issues/253) | Shipped | Recent same-host changes in fault triage |
-| [#254](https://github.com/olafkfreund/ravn-agents/issues/254) | In review ([PR #295](https://github.com/olafkfreund/ravn-agents/pull/295)) | ChatOps approvals |
+| [#254](https://github.com/olafkfreund/ravn-agents/issues/254) | Shipped ([PR #295](https://github.com/olafkfreund/ravn-agents/pull/295)) | ChatOps approvals |
 | [#255](https://github.com/olafkfreund/ravn-agents/issues/255) | Shipped | Hash-chained remediation and control audit records with JSONL and CSV export |
 | [#256](https://github.com/olafkfreund/ravn-agents/issues/256) | Shipped | Expanded eval corpus, recorded results, and scheduled offline eval |
 | [#257](https://github.com/olafkfreund/ravn-agents/issues/257) | Shipped | Scoped MCP over HTTP with search, template preview, and health tools |
-| [#258](https://github.com/olafkfreund/ravn-agents/issues/258) | In review ([PR #297](https://github.com/olafkfreund/ravn-agents/pull/297)) | Portal remediation and outcome views, knowledge base, and per-host timeline |
+| [#258](https://github.com/olafkfreund/ravn-agents/issues/258) | Shipped ([PR #297](https://github.com/olafkfreund/ravn-agents/pull/297)) | Portal remediation and outcome views, knowledge base, and per-host timeline |
 | [#259](https://github.com/olafkfreund/ravn-agents/issues/259) | Shipped | Whole-product Helm chart, control-plane Grafana dashboard, and Prometheus alert rules |
-| [#260](https://github.com/olafkfreund/ravn-agents/issues/260) | In review ([PR #296](https://github.com/olafkfreund/ravn-agents/pull/296)) | Richer template matchers and template/policy hot reload |
+| [#260](https://github.com/olafkfreund/ravn-agents/issues/260) | Shipped ([PR #296](https://github.com/olafkfreund/ravn-agents/pull/296)) | Richer template matchers and template/policy hot reload |
 
 ## Still open
 
@@ -225,7 +225,7 @@ whose numbers fall in the issue range.
   disruption budgets ([#289](https://github.com/olafkfreund/ravn-agents/issues/289)), allow-listed disk and tmp cleanup
   ([#290](https://github.com/olafkfreund/ravn-agents/issues/290)), and automatic Kubernetes rollback plus safer scaling ([#291](https://github.com/olafkfreund/ravn-agents/issues/291)).
 - Email ([#239](https://github.com/olafkfreund/ravn-agents/issues/239)) and Slack ([#240](https://github.com/olafkfreund/ravn-agents/issues/240)) notification sinks.
-- In review: deterministic fault evidence ([#251](https://github.com/olafkfreund/ravn-agents/issues/251), [PR #287](https://github.com/olafkfreund/ravn-agents/pull/287)),
+- Shipped last (2026-12-27): deterministic fault evidence ([#251](https://github.com/olafkfreund/ravn-agents/issues/251), [PR #287](https://github.com/olafkfreund/ravn-agents/pull/287)),
   ChatOps approvals ([#254](https://github.com/olafkfreund/ravn-agents/issues/254), [PR #295](https://github.com/olafkfreund/ravn-agents/pull/295)), portal remediation and
   timeline views ([#258](https://github.com/olafkfreund/ravn-agents/issues/258), [PR #297](https://github.com/olafkfreund/ravn-agents/pull/297)), and richer template matchers
   and hot reload ([#260](https://github.com/olafkfreund/ravn-agents/issues/260), [PR #296](https://github.com/olafkfreund/ravn-agents/pull/296)).

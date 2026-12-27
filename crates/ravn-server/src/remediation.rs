@@ -967,7 +967,7 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
         labels: &labels,
     };
     let held = silences.map(|s| crate::silence::first_match(&s, &subject));
-        let raw = state
+    let raw = state
         .policy
         .evaluate(&rules.policy, &target, template.risk_tier);
     proposal.policy_decision = match raw {

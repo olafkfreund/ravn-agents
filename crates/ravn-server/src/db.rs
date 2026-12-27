@@ -2027,6 +2027,64 @@ pub async fn reject_remediation(
     Ok(Decided::Done)
 }
 
+pub const CHAT_TOKEN_TTL_SECS: i64 = 900;
+
+#[derive(FromRow)]
+pub struct ChatToken {
+    pub proposal_id: Uuid,
+    pub action: String,
+    pub approver: String,
+}
+
+pub async fn mint_chat_tokens(
+    pool: &PgPool,
+    proposal_id: Uuid,
+    approver: &str,
+    ttl_secs: i64,
+) -> anyhow::Result<Option<(String, String)>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM chat_tokens WHERE expires_at < now() - interval '1 day'")
+        .execute(&mut *tx)
+        .await?;
+    let approve = ravn_crypto::new_agent_token();
+    let reject = ravn_crypto::new_agent_token();
+    for (action, token) in [("approve", &approve), ("reject", &reject)] {
+        let inserted = sqlx::query(
+            "INSERT INTO chat_tokens (token_hash, proposal_id, proposal_created_at, action, approver, expires_at)
+             SELECT $2, proposal_id, proposal_created_at, $3, $4, now() + $5::bigint * interval '1 second'
+             FROM remediation_records WHERE proposal_id = $1 AND decision_state = 'pending'",
+        )
+        .bind(proposal_id)
+        .bind(ravn_crypto::agent_token_hash(token).as_slice())
+        .bind(action)
+        .bind(approver)
+        .bind(ttl_secs)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+    }
+    tx.commit().await?;
+    Ok(Some((approve, reject)))
+}
+
+pub async fn consume_chat_token(
+    pool: &PgPool,
+    hash: [u8; 32],
+) -> anyhow::Result<Option<ChatToken>> {
+    Ok(sqlx::query_as(
+        "UPDATE chat_tokens t SET used_at = now() FROM remediation_records r
+         WHERE t.token_hash = $1 AND t.used_at IS NULL AND t.expires_at > now()
+           AND r.proposal_id = t.proposal_id AND r.proposal_created_at = t.proposal_created_at
+         RETURNING t.proposal_id, t.action, t.approver",
+    )
+    .bind(hash.as_slice())
+    .fetch_optional(pool)
+    .await?)
+}
+
 /// Record the result of a command issued to `agent_id`. The first result wins.
 pub async fn record_remediation_result(
     pool: &PgPool,

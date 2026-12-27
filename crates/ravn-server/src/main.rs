@@ -271,19 +271,22 @@ async fn main() -> anyhow::Result<()> {
     };
     // Outbound notifications (#231): off unless RAVN_NOTIFY_FILE is set; a set
     // but bad file stops the start.
-    let (notifier, delivery) = match &config.notify_file {
+    let (notifier, delivery, chat_callbacks) = match &config.notify_file {
         Some(path) => {
             let routing = notify::load_file(std::path::Path::new(path))
                 .context("loading notification routing")?;
-            let (notifier, delivery) = notify::channel(routing);
+            let chat_callbacks = routing.chat_enabled();
+            let chat_pool = chat_callbacks.then(|| pool.clone());
+            let (notifier, delivery) = notify::channel(routing, chat_pool);
             (
                 Some(std::sync::Arc::new(notifier)),
                 Some(std::sync::Arc::new(tokio::sync::Mutex::new(delivery))),
+                chat_callbacks,
             )
         }
         None => {
             tracing::info!("notifications off — set RAVN_NOTIFY_FILE to enable");
-            (None, None)
+            (None, None, false)
         }
     };
     // Kill switch and freeze (#169): `RAVN_REMEDIATION_AUTO` only seeds the row.
@@ -366,6 +369,7 @@ async fn main() -> anyhow::Result<()> {
         auth_throttle: Default::default(),
         tasks: Default::default(),
         notifier,
+        chat_callbacks,
     };
 
     // In force (and on the gauges) before anything is ingested; then follow

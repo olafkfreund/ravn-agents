@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { approveRemediation, capabilityText, nextBefore, nextEventCursor, previewErrorMessage, previewRemediation } from "./api.ts";
+import {
+  approveRemediation,
+  capabilityText,
+  incidentErrorMessage,
+  listIncidents,
+  nextBefore,
+  nextEventCursor,
+  previewErrorMessage,
+  previewRemediation,
+} from "./api.ts";
 
 const page = (...ids: string[]) => ids.map((id) => ({ proposal: { id } }));
 
@@ -45,6 +54,24 @@ test("nextEventCursor stops on a short page and on a server that ignores the cur
   assert.equal(nextEventCursor(events(), 2), undefined);
   assert.equal(nextEventCursor(events("a", "b", "c"), 2), undefined); // `limit` ignored
   assert.equal(nextEventCursor(events("a", "b"), 2, { before_at: "t-b", before_id: "b" }), undefined); // cursor ignored
+});
+
+test("listIncidents asks for a status and incident errors name incidents", async (t) => {
+  const { fetch, sessionStorage } = globalThis;
+  t.after(() => Object.assign(globalThis, { fetch, sessionStorage }));
+  const seen: string[] = [];
+  Object.assign(globalThis, {
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  });
+  globalThis.fetch = async (input: string | URL | Request) => {
+    seen.push(String(input));
+    return seen.length === 1 ? new Response("[]") : new Response("already resolved", { status: 409 });
+  };
+  assert.deepEqual(await listIncidents("active"), []);
+  assert.deepEqual(seen, ["/api/incidents?status=active"]);
+  const err = await listIncidents().catch((e: unknown) => e);
+  assert.equal(seen[1], "/api/incidents");
+  assert.equal(incidentErrorMessage(err), "already resolved");
 });
 
 test("approveRemediation reports a pending second approval", async (t) => {

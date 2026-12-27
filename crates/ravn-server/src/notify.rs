@@ -1047,7 +1047,7 @@ pub(crate) mod tests {
         let s = sink(&url, SinkKind::Webhook, None);
         let id = Uuid::now_v7();
         let n = Notification::event(&event(Severity::Error, "web-01")).incident(id);
-        deliver(&client(), &s, &n).await.unwrap();
+        deliver(&client(), &s, &n, None).await.unwrap();
         let (_, _, body) = rx.recv().await.unwrap();
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["incident_id"], id.to_string());

@@ -2754,8 +2754,11 @@ pub(crate) mod tests {
         use crate::remediation::tests as rem;
 
         let (admin, pool, name) = rem::migrated_scratch_db().await;
-        let mut state = test_state(pool.clone()).await;
-        state.templates = std::sync::Arc::new(rem::registry());
+        let state = test_state(pool.clone()).await;
+        state.rules.replace(Rules {
+            templates: rem::registry(),
+            ..Default::default()
+        });
         let app = router(state.clone());
         let message = ing::message(Uuid::now_v7(), "web-01");
         assert!(persist_message(&state, &message).await);

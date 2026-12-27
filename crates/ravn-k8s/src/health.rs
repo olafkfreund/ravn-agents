@@ -264,6 +264,7 @@ pub fn to_message(
         message: Some(f.message.clone()),
         count: None,
         container: None,
+        evidence: Vec::new(),
         extra: Default::default(),
     };
     Message::new(Event {

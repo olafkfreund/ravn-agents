@@ -220,6 +220,7 @@ fn line_to_message(
         }),
         count: None,
         container: None,
+        evidence: Vec::new(),
         extra: Default::default(),
     };
 

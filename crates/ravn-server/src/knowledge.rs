@@ -555,13 +555,32 @@ fn retrospective_body(signature: &str, entry: &Entry) -> String {
 
 /// Deterministic, templated body for a gap (unhandled fault) entry.
 fn gap_body(signature: &str, event: &Event) -> String {
-    format!(
+    let mut body = format!(
         "# {signature}\n\n\
          **Gap:** no remediation template matched this fault on `{}`. \
          Author a template so the control plane can remediate it next time.\n\n\
          Event title: {}\n",
         event.host, event.title,
-    )
+    );
+    let evidence = event.payload.evidence();
+    if !evidence.is_empty() {
+        const LINE_CHARS: usize = 300;
+        body.push_str("\nEvidence at first sight:\n");
+        for item in evidence {
+            let state = if item.ok { "ok" } else { "failed" };
+            let last = item.output.lines().rev().find(|l| !l.trim().is_empty());
+            let line = format!(
+                "- {} ({state}): {}",
+                item.check.label(),
+                last.unwrap_or("").trim()
+            );
+            // Items arrive over the wire: redact the whole line again, then cap it, before the KB keeps it (#213).
+            let line: String = ravn_core::redact(&line).chars().take(LINE_CHARS).collect();
+            body.push_str(&line);
+            body.push('\n');
+        }
+    }
+    body
 }
 
 #[cfg(test)]
@@ -763,5 +782,55 @@ mod tests {
         // A second occurrence bumps the counter.
         kb.record_gap(&event);
         assert_eq!(kb.load(&sig).unwrap().occurrences, 2);
+    }
+
+    #[test]
+    fn gap_entry_lists_evidence() {
+        let dir = TempDir::new();
+        let kb = KnowledgeBase::open(Some(dir.path().to_str().unwrap())).unwrap();
+        let mut event = failed_unit_event("mystery.service");
+        if let Payload::FailedUnit(p) = &mut event.payload {
+            p.evidence = vec![
+                ravn_core::EvidenceItem::new(
+                    ravn_core::EvidenceCheck::UnitStatus {
+                        unit: "mystery.service".into(),
+                    },
+                    true,
+                    "Id=mystery.service\nResult=signal\n\n",
+                ),
+                ravn_core::EvidenceItem {
+                    check: ravn_core::EvidenceCheck::JournalTail {
+                        unit: "mystery.service".into(),
+                        lines: 50,
+                    },
+                    ok: false,
+                    output: "password=Fixture-Pw-251".into(),
+                    truncated: false,
+                },
+                // A wire item: a secret in the label and an uncapped line.
+                ravn_core::EvidenceItem {
+                    check: ravn_core::EvidenceCheck::DiskUsage {
+                        path: "password=Label-Pw-251".into(),
+                    },
+                    ok: true,
+                    output: "x".repeat(5000),
+                    truncated: false,
+                },
+            ];
+        }
+        kb.record_gap(&event);
+        let body = kb.load(&fault_signature(&event)).unwrap().body;
+        assert!(!body.contains("Label-Pw-251"), "{body}");
+        assert!(body.lines().all(|l| l.chars().count() <= 300), "{body}");
+        assert!(body.contains("Evidence at first sight:"), "{body}");
+        assert!(
+            body.contains("- systemctl show mystery.service (ok): Result=signal"),
+            "{body}"
+        );
+        assert!(
+            body.contains("- journal of mystery.service (last 50) (failed): password=[REDACTED]"),
+            "{body}"
+        );
+        assert!(!body.contains("Fixture-Pw-251"), "{body}");
     }
 }

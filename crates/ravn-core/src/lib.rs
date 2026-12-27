@@ -9,6 +9,7 @@
 mod change;
 mod enrollment;
 mod event;
+pub mod evidence;
 mod heartbeat;
 mod message;
 mod payload;
@@ -20,6 +21,7 @@ pub use change::{
 };
 pub use enrollment::{EnrollRequest, EnrollResponse};
 pub use event::{AgentId, Event, Severity, Source};
+pub use evidence::{checks_for, evidence_prompt, EvidenceCheck, EvidenceItem};
 pub use heartbeat::Heartbeat;
 pub use message::{Explanation, Message};
 pub use payload::{

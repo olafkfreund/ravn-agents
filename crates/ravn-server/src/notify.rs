@@ -1,9 +1,10 @@
 //! Outbound notifications (#231): webhook and ntfy sinks with routing rules.
 //!
 //! `RAVN_NOTIFY_FILE` names a TOML file of `[[sink]]` and `[[route]]` tables
-//! (see `examples/notify.toml`). Three kinds are sent: every newly stored
-//! event (`event`), an approval-gated remediation (`proposal`) and an
-//! auto-executed one (`auto`). Routing runs in the caller without I/O and
+//! (see `examples/notify.toml`). Three kinds are sent: a newly stored event
+//! (`event`) when it opens an incident (#252, the body then carries
+//! `incident_id`) or no incident tracks it, an approval-gated remediation
+//! (`proposal`) and an auto-executed one (`auto`). Routing runs in the caller without I/O and
 //! queues at most one copy per sink on a bounded channel; one supervised
 //! worker delivers serially, at most once. A full queue drops and counts.
 //!
@@ -216,6 +217,7 @@ pub struct Notification {
     pub(crate) title: String,
     event_id: Uuid,
     proposal_id: Option<Uuid>,
+    pub(crate) incident_id: Option<Uuid>,
     occurred_at: DateTime<Utc>,
 }
 
@@ -236,6 +238,12 @@ impl Notification {
         Self::new(kind, e, Some(proposal_id), &title)
     }
 
+    /// The incident this event opened (#252).
+    pub fn incident(mut self, id: Uuid) -> Self {
+        self.incident_id = Some(id);
+        self
+    }
+
     fn new(kind: Kind, e: &Event, proposal_id: Option<Uuid>, title: &str) -> Self {
         Self {
             kind,
@@ -244,6 +252,7 @@ impl Notification {
             title: ravn_core::redact(title),
             event_id: e.id,
             proposal_id,
+            incident_id: None,
             occurred_at: e.occurred_at,
         }
     }
@@ -311,6 +320,7 @@ async fn deliver(http: &reqwest::Client, sink: &Sink, n: &Notification) -> Resul
             "title": n.title,
             "event_id": n.event_id,
             "proposal_id": n.proposal_id,
+            "incident_id": n.incident_id,
             "occurred_at": n.occurred_at,
         })),
         // Header values must be ASCII without newlines, so the host goes in the body.
@@ -792,6 +802,7 @@ mod tests {
         assert_eq!(v["title"], "nginx.service failed");
         assert_eq!(v["event_id"], e.id.to_string());
         assert!(v["proposal_id"].is_null());
+        assert!(v["incident_id"].is_null());
         assert!(v["occurred_at"].is_string());
 
         for _ in 0..50 {
@@ -801,6 +812,18 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("sent was not counted");
+    }
+
+    #[tokio::test]
+    async fn webhook_carries_incident_id() {
+        let (url, mut rx) = capture(StatusCode::OK).await;
+        let s = sink(&url, SinkKind::Webhook, None);
+        let id = Uuid::now_v7();
+        let n = Notification::event(&event(Severity::Error, "web-01")).incident(id);
+        deliver(&client(), &s, &n).await.unwrap();
+        let (_, _, body) = rx.recv().await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["incident_id"], id.to_string());
     }
 
     #[tokio::test]

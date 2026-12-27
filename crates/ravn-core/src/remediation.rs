@@ -553,7 +553,10 @@ pub enum TemplateError {
     /// A step's numeric field is outside its bound (#247).
     OutOfBounds(String),
     /// The template's tier is below the floor of one of its steps (#247).
-    RiskTierBelowFloor { tier: RiskTier, floor: RiskTier },
+    RiskTierBelowFloor {
+        tier: RiskTier,
+        floor: RiskTier,
+    },
 }
 
 impl std::fmt::Display for TemplateError {

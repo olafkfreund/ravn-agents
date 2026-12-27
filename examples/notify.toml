@@ -12,14 +12,23 @@
 # that fails or takes over 10 s drops the notification and counts it in
 # ravn_notifications_total{outcome="sent|failed|dropped"}.
 #
-# Only redacted text leaves the server: the host and a one-line title.
-# Tokens come only from `token_file` (a systemd credential, an agenix or a
-# Kubernetes secret mount); a token needs an https URL unless the host is
-# localhost or a loopback address. URLs and tokens are never logged.
+# The host and one-line title are redacted. Sink credentials come from
+# `token_file`, such as a systemd credential or an agenix or Kubernetes secret
+# mount. Sending a token requires HTTPS unless the host is localhost or a
+# loopback address. URLs and tokens are never logged.
+
+# Chat actions are off unless both chat_callback_url and a sink approver are set.
+# Each sink maps to one approver. Anyone who can read its proposal notification
+# can decide as chat:<approver> for 15 minutes. Each token works once.
+# POST the token in the body to the callback URL. Use HTTPS for both the callback
+# and the sink (HTTP is accepted on loopback). Chat cannot supply either
+# approval required by RAVN_SECOND_APPROVER_TIER. Slack buttons wait for #240.
+# chat_callback_url = "https://ravn.example.com/chat/callback"
 
 # A generic webhook: one JSON POST per notification with
 # source, kind, severity, host, title, event_id, proposal_id, incident_id and
-# occurred_at.
+# occurred_at. An actionable proposal also has a callback object with url,
+# approve and reject.
 [[sink]]
 name = "ops-webhook"
 kind = "webhook"
@@ -32,7 +41,9 @@ url = "https://hooks.example.com/ravn"
 name = "ntfy"
 kind = "ntfy"
 url = "https://ntfy.sh/ravn-example-topic"
+# Use a private topic with token_file before enabling its approver.
 # token_file = "/run/credentials/ravn-server.service/ntfy"
+# approver = "alice@example.com"
 
 # Routes: every matching route counts, one copy per sink. An absent field
 # matches everything; `host` is a glob as in the remediation policy.

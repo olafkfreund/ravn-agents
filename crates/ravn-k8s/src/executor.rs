@@ -2,13 +2,14 @@
 //!
 //! This module implements [`CapabilityExecutor`] for the K8s-typed
 //! [`Capability`] variants introduced in #146 (`DeletePod`,
-//! `RestartDeployment`, `PodState`). It is the K8s mirror of
+//! `RestartDeployment`, `PodState`) and #247 (`RolloutUndo`,
+//! `ScaleDeployment`, `DeploymentState`). It is the K8s mirror of
 //! [`ravn_actuator::SystemctlExecutor`]: same trait, same precondition /
 //! verify / rollback loop (via the shared [`ravn_actuator::handle_command`]),
 //! but backed by the Kubernetes API rather than `systemctl`.
 //!
-//! Host capabilities (`ResetFailed`, `RestartUnit`, `UnitState`, `NixRollback`)
-//! are returned as [`ExecError`] — the K8s executor runs in-cluster and has no
+//! Host capabilities (`ResetFailed`, `RestartUnit`, `UnitState`, `NixRollback`,
+//! `ReloadUnit`, `VacuumJournal`) are returned as [`ExecError`] — the K8s executor runs in-cluster and has no
 //! systemd to call.
 //!
 //! ## RBAC
@@ -19,6 +20,9 @@
 //! - `DeletePod` → `pods/delete` in the target namespace.
 //! - `RestartDeployment` → `deployments/patch` in the target namespace.
 //! - `PodState` → `pods/get,list` in the target namespace (read-only).
+//! - `RolloutUndo` → `deployments/get,patch` and `replicasets/get,list`.
+//! - `ScaleDeployment` → `deployments/get` and `deployments/scale` `get,patch`.
+//! - `DeploymentState` → `deployments/get` (read-only).
 //!
 //! The executor's ServiceAccount is bound only to the namespaces it operates
 //! in; it never holds cluster-admin.
@@ -26,8 +30,10 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
+use k8s_openapi::api::autoscaling::v1::Scale;
+use k8s_openapi::api::core::v1::{Pod, PodTemplateSpec};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{DeleteParams, ListParams, Patch, PatchParams, Preconditions};
 use kube::{Api, Client};
 use ravn_actuator::{CapabilityExecutor, ExecError, ExecFuture};
@@ -201,6 +207,115 @@ fn prepare_delete_pod(
     Ok((owner_uid.to_string(), live_count, params))
 }
 
+/// The Deployment revision recorded by the deployment controller.
+fn revision(meta: &ObjectMeta) -> Option<u64> {
+    meta.annotations
+        .as_ref()?
+        .get("deployment.kubernetes.io/revision")?
+        .parse()
+        .ok()
+}
+
+/// The pod template to restore for `kubectl rollout undo` to the previous
+/// revision (spec D3): the template of the owned ReplicaSet with the highest
+/// revision below the current one, without its `pod-template-hash` label.
+/// Returns the template and the revision it came from.
+fn undo_template(d: &Deployment, rss: &[ReplicaSet]) -> Result<(PodTemplateSpec, u64), ExecError> {
+    let name = d.metadata.name.as_deref().unwrap_or_default();
+    let spec = d
+        .spec
+        .as_ref()
+        .ok_or_else(|| ExecError(format!("deployment {name} has no spec")))?;
+    if spec.paused == Some(true) {
+        return Err(ExecError(format!(
+            "refusing to undo paused deployment {name}"
+        )));
+    }
+    let current = revision(&d.metadata).ok_or_else(|| {
+        ExecError(format!(
+            "deployment {name} has no readable revision annotation"
+        ))
+    })?;
+    let uid = d.metadata.uid.as_deref().unwrap_or_default();
+    let (rs, rev) = rss
+        .iter()
+        .filter(|rs| {
+            !uid.is_empty()
+                && rs.metadata.owner_references.as_deref().is_some_and(|refs| {
+                    refs.iter()
+                        .any(|r| r.controller == Some(true) && r.uid == uid)
+                })
+        })
+        .filter_map(|rs| Some((rs, revision(&rs.metadata)?)))
+        .filter(|(_, rev)| *rev < current)
+        .max_by_key(|(_, rev)| *rev)
+        .ok_or_else(|| ExecError(format!("deployment {name}: no previous revision")))?;
+    let mut template = rs
+        .spec
+        .as_ref()
+        .and_then(|s| s.template.clone())
+        .ok_or_else(|| ExecError(format!("replicaset for revision {rev} has no template")))?;
+    if let Some(labels) = template.metadata.as_mut().and_then(|m| m.labels.as_mut()) {
+        labels.remove("pod-template-hash");
+    }
+    if template == spec.template {
+        return Err(ExecError(format!(
+            "deployment {name}: nothing to undo (revision {rev} matches the current template)"
+        )));
+    }
+    Ok((template, rev))
+}
+
+/// A Deployment's rollout state by the `kubectl rollout status` rule (spec D5).
+fn deployment_state(d: &Deployment) -> &'static str {
+    let Some(status) = d.status.as_ref() else {
+        return "Progressing";
+    };
+    if d.metadata.generation.unwrap_or(0) > status.observed_generation.unwrap_or(0) {
+        return "Progressing";
+    }
+    // Same test as `health::rollout_faults`.
+    let deadline = status.conditions.as_deref().unwrap_or(&[]).iter().any(|c| {
+        c.type_ == "Progressing"
+            && c.status == "False"
+            && c.reason.as_deref() == Some("ProgressDeadlineExceeded")
+    });
+    if deadline {
+        return "ProgressDeadlineExceeded";
+    }
+    // An omitted spec.replicas defaults to 1 in the API.
+    let want = d.spec.as_ref().and_then(|s| s.replicas).unwrap_or(1);
+    let updated = status.updated_replicas.unwrap_or(0);
+    if updated >= want
+        && status.replicas.unwrap_or(0) <= updated
+        && status.available_replicas.unwrap_or(0) >= updated
+    {
+        "Available"
+    } else {
+        "Progressing"
+    }
+}
+
+/// The merge patch that raises `scale` to `replicas`, and the current count.
+/// Refuses to lower it; the resourceVersion makes the API answer 409 if the
+/// count changed since the read, so a concurrent scale-up is never undone.
+fn scale_patch(scale: &Scale, replicas: u32) -> Result<(i32, serde_json::Value), ExecError> {
+    let current = scale.spec.as_ref().and_then(|s| s.replicas).unwrap_or(0);
+    if i64::from(replicas) < i64::from(current) {
+        return Err(ExecError(format!(
+            "refusing to scale down from {current} to {replicas}"
+        )));
+    }
+    let Some(rv) = scale.metadata.resource_version.as_deref() else {
+        return Err(ExecError("scale has no resourceVersion".into()));
+    };
+    let patch = serde_json::json!({
+        "metadata": { "resourceVersion": rv },
+        "spec": { "replicas": replicas },
+    });
+    Ok((current, patch))
+}
+
 /// The in-cluster Kubernetes capability executor.
 ///
 /// Holds a [`kube::Client`] that is cheaply cloneable (it wraps an `Arc`
@@ -282,6 +397,81 @@ impl KubeExecutor {
         Ok(None)
     }
 
+    async fn rollout_undo(
+        &self,
+        namespace: &str,
+        deployment: &str,
+    ) -> Result<Option<String>, ExecError> {
+        validate_ns_and_name(namespace, deployment, "deployment name")?;
+        let api: Api<Deployment> = Api::namespaced(self.client.clone(), namespace);
+        let d = api
+            .get(deployment)
+            .await
+            .map_err(|e| ExecError(format!("reading deployment {namespace}/{deployment}: {e}")))?;
+        let rss: Api<ReplicaSet> = Api::namespaced(self.client.clone(), namespace);
+        let rss = rss
+            .list(&ListParams::default())
+            .await
+            .map_err(|e| ExecError(format!("listing replicasets in {namespace}: {e}")))?;
+        let (template, to_revision) = undo_template(&d, &rss.items)?;
+        // The `test` op rejects the patch if the Deployment changed since the GET.
+        let patch = serde_json::from_value(serde_json::json!([
+            {"op": "test", "path": "/metadata/resourceVersion", "value": d.metadata.resource_version},
+            {"op": "replace", "path": "/spec/template", "value": template},
+        ]))
+        .map_err(|e| ExecError(format!("building undo patch: {e}")))?;
+        api.patch(
+            deployment,
+            &PatchParams::default(),
+            &Patch::<()>::Json(patch),
+        )
+        .await
+        .map_err(|e| ExecError(format!("undoing deployment {namespace}/{deployment}: {e}")))?;
+        tracing::info!(namespace, deployment, to_revision, "rolled back deployment");
+        Ok(None)
+    }
+
+    async fn scale_deployment(
+        &self,
+        namespace: &str,
+        deployment: &str,
+        replicas: u32,
+    ) -> Result<Option<String>, ExecError> {
+        validate_ns_and_name(namespace, deployment, "deployment name")?;
+        let api: Api<Deployment> = Api::namespaced(self.client.clone(), namespace);
+        let scale = api
+            .get_scale(deployment)
+            .await
+            .map_err(|e| ExecError(format!("reading scale of {namespace}/{deployment}: {e}")))?;
+        let (current, patch) = scale_patch(&scale, replicas)
+            .map_err(|e| ExecError(format!("{namespace}/{deployment}: {}", e.0)))?;
+        api.patch_scale(deployment, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .map_err(|e| ExecError(format!("scaling {namespace}/{deployment}: {e}")))?;
+        tracing::info!(
+            namespace,
+            deployment,
+            current,
+            replicas,
+            "scaled deployment"
+        );
+        Ok(None)
+    }
+
+    async fn deployment_state(
+        &self,
+        namespace: &str,
+        deployment: &str,
+    ) -> Result<Option<String>, ExecError> {
+        validate_ns_and_name(namespace, deployment, "deployment name")?;
+        let api: Api<Deployment> = Api::namespaced(self.client.clone(), namespace);
+        let d = api
+            .get(deployment)
+            .await
+            .map_err(|e| ExecError(format!("reading deployment {namespace}/{deployment}: {e}")))?;
+        Ok(Some(deployment_state(&d).to_string()))
+    }
+
     async fn pod_state(
         &self,
         namespace: &str,
@@ -331,10 +521,28 @@ impl CapabilityExecutor for KubeExecutor {
                     namespace,
                     pod_prefix,
                 } => self.pod_state(namespace, pod_prefix).await,
+                Capability::RolloutUndo {
+                    namespace,
+                    deployment,
+                } => self.rollout_undo(namespace, deployment).await,
+                Capability::ScaleDeployment {
+                    namespace,
+                    deployment,
+                    replicas,
+                } => {
+                    self.scale_deployment(namespace, deployment, *replicas)
+                        .await
+                }
+                Capability::DeploymentState {
+                    namespace,
+                    deployment,
+                } => self.deployment_state(namespace, deployment).await,
                 // Host capabilities — not this executor's concern.
                 Capability::ResetFailed { .. }
                 | Capability::RestartUnit { .. }
                 | Capability::UnitState { .. }
+                | Capability::ReloadUnit { .. }
+                | Capability::VacuumJournal { .. }
                 | Capability::NixRollback => Err(ExecError(
                     "host systemd capability is not supported by the K8s executor; \
                      route to the host actuator instead"
@@ -734,5 +942,191 @@ mod tests {
             Some("pod-uid-1"),
             "delete must be bound to the checked pod"
         );
+    }
+
+    fn deploy(v: serde_json::Value) -> Deployment {
+        serde_json::from_value(v).expect("valid test Deployment JSON")
+    }
+
+    fn tpl(image: &str, hash: Option<&str>) -> serde_json::Value {
+        let mut labels = serde_json::json!({ "app": "web" });
+        if let Some(h) = hash {
+            labels["pod-template-hash"] = h.into();
+        }
+        serde_json::json!({
+            "metadata": { "labels": labels },
+            "spec": { "containers": [{ "name": "web", "image": image }] }
+        })
+    }
+
+    fn web(rev: u64, image: &str, paused: bool) -> Deployment {
+        deploy(serde_json::json!({
+            "metadata": {
+                "name": "web", "uid": "dep-uid",
+                "annotations": { "deployment.kubernetes.io/revision": rev.to_string() }
+            },
+            "spec": {
+                "paused": paused,
+                "selector": { "matchLabels": { "app": "web" } },
+                "template": tpl(image, None)
+            }
+        }))
+    }
+
+    fn rs(rev: u64, image: &str, owner: &str) -> ReplicaSet {
+        serde_json::from_value(serde_json::json!({
+            "metadata": {
+                "name": format!("web-{rev}"),
+                "annotations": { "deployment.kubernetes.io/revision": rev.to_string() },
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1", "kind": "Deployment", "name": "web",
+                    "uid": owner, "controller": true
+                }]
+            },
+            "spec": {
+                "selector": { "matchLabels": { "app": "web" } },
+                "template": tpl(image, Some(&format!("h{rev}")))
+            }
+        }))
+        .expect("valid test ReplicaSet JSON")
+    }
+
+    #[test]
+    fn undo_template_picks_previous_owned_revision() {
+        let d = web(3, "web:3", false);
+        let rss = [
+            rs(1, "web:1", "dep-uid"),
+            rs(2, "web:2", "dep-uid"),
+            rs(3, "web:3", "dep-uid"),
+            rs(2, "other:2", "other-uid"),
+        ];
+        let (t, rev) = undo_template(&d, &rss).unwrap();
+        assert_eq!(rev, 2);
+        let want: PodTemplateSpec = serde_json::from_value(tpl("web:2", None)).unwrap();
+        assert_eq!(t, want, "pod-template-hash must be stripped");
+    }
+
+    #[test]
+    fn undo_template_refusals() {
+        let only = [rs(1, "web:1", "dep-uid")];
+        let err = undo_template(&web(1, "web:1", false), &only).unwrap_err();
+        assert!(err.0.contains("no previous revision"), "{err}");
+
+        let rss = [rs(1, "web:1", "dep-uid"), rs(2, "web:2", "dep-uid")];
+        let err = undo_template(&web(2, "web:2", true), &rss).unwrap_err();
+        assert!(err.0.contains("paused"), "{err}");
+
+        // Revision 1 has the same template as the current one.
+        let same = [rs(1, "web:2", "dep-uid"), rs(2, "web:2", "dep-uid")];
+        let err = undo_template(&web(2, "web:2", false), &same).unwrap_err();
+        assert!(err.0.contains("nothing to undo"), "{err}");
+
+        // Only another Deployment's ReplicaSets.
+        let foreign = [rs(1, "web:1", "other-uid")];
+        assert!(undo_template(&web(2, "web:2", false), &foreign).is_err());
+    }
+
+    fn state_of(v: serde_json::Value) -> &'static str {
+        deployment_state(&deploy(v))
+    }
+
+    #[test]
+    fn deployment_state_follows_rollout_status() {
+        let pde = serde_json::json!([{
+            "type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"
+        }]);
+        // Unobserved generation, even with a stale deadline condition.
+        assert_eq!(
+            state_of(serde_json::json!({
+                "metadata": { "generation": 3 },
+                "spec": { "replicas": 1, "selector": {}, "template": {} },
+                "status": { "observedGeneration": 2, "conditions": pde }
+            })),
+            "Progressing"
+        );
+        // Deadline after observation.
+        assert_eq!(
+            state_of(serde_json::json!({
+                "metadata": { "generation": 3 },
+                "spec": { "replicas": 1, "selector": {}, "template": {} },
+                "status": { "observedGeneration": 3, "replicas": 2, "updatedReplicas": 1,
+                            "availableReplicas": 1, "conditions": pde }
+            })),
+            "ProgressDeadlineExceeded"
+        );
+        // Partial rollout.
+        assert_eq!(
+            state_of(serde_json::json!({
+                "metadata": { "generation": 3 },
+                "spec": { "replicas": 2, "selector": {}, "template": {} },
+                "status": { "observedGeneration": 3, "replicas": 2, "updatedReplicas": 1,
+                            "availableReplicas": 2 }
+            })),
+            "Progressing"
+        );
+        // Old replicas still terminating.
+        assert_eq!(
+            state_of(serde_json::json!({
+                "metadata": { "generation": 3 },
+                "spec": { "replicas": 2, "selector": {}, "template": {} },
+                "status": { "observedGeneration": 3, "replicas": 3, "updatedReplicas": 2,
+                            "availableReplicas": 2 }
+            })),
+            "Progressing"
+        );
+        // Available.
+        assert_eq!(
+            state_of(serde_json::json!({
+                "metadata": { "generation": 3 },
+                "spec": { "replicas": 2, "selector": {}, "template": {} },
+                "status": { "observedGeneration": 3, "replicas": 2, "updatedReplicas": 2,
+                            "availableReplicas": 2 }
+            })),
+            "Available"
+        );
+        // A deadline reason on a non-False condition is not a stalled rollout.
+        assert_eq!(
+            state_of(serde_json::json!({
+                "metadata": { "generation": 3 },
+                "spec": { "replicas": 1, "selector": {}, "template": {} },
+                "status": { "observedGeneration": 3, "replicas": 1, "updatedReplicas": 1,
+                            "availableReplicas": 1, "conditions": [{
+                    "type": "Progressing", "status": "Unknown",
+                    "reason": "ProgressDeadlineExceeded" }] }
+            })),
+            "Available"
+        );
+        // Omitted spec.replicas defaults to 1: zero ready replicas is not Available.
+        assert_eq!(
+            state_of(serde_json::json!({
+                "metadata": { "generation": 1 },
+                "spec": { "selector": {}, "template": {} },
+                "status": { "observedGeneration": 1 }
+            })),
+            "Progressing"
+        );
+    }
+
+    #[test]
+    fn scale_patch_locks_and_never_lowers() {
+        let scale = |replicas: i32, rv: Option<&str>| -> Scale {
+            serde_json::from_value(serde_json::json!({
+                "metadata": { "resourceVersion": rv },
+                "spec": { "replicas": replicas }
+            }))
+            .unwrap()
+        };
+        let (current, patch) = scale_patch(&scale(3, Some("42")), 4).unwrap();
+        assert_eq!(current, 3);
+        assert_eq!(
+            patch,
+            serde_json::json!({
+                "metadata": { "resourceVersion": "42" },
+                "spec": { "replicas": 4 }
+            })
+        );
+        let err = scale_patch(&scale(3, Some("42")), 2).unwrap_err();
+        assert!(err.0.contains("refusing to scale down"), "{err}");
+        assert!(scale_patch(&scale(3, None), 4).is_err());
     }
 }

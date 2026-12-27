@@ -195,6 +195,8 @@ mod tests {
             ("failed-unit-nginx", "failed-unit-restart"),
             ("k8s-pod-crashloop", "k8s-pod-restart"),
             ("k8s-pod-backoff", "k8s-pod-log-restart"),
+            ("k8s-deployment-stuck", "k8s-deployment-rollout-undo"),
+            ("disk-high", "journal-vacuum-disk-high"),
         ];
         for (fixture_name, id) in pairs {
             let out = test(&fixture(fixture_name), None, false);
@@ -221,6 +223,20 @@ mod tests {
         assert_eq!(out["params"]["unit"], "nginx.service");
         assert_eq!(out["steps"][0]["capability"], "reset_failed");
         assert_eq!(out["steps"][1]["unit"], "nginx.service");
+        let out = test(&fixture("k8s-deployment-stuck"), None, false);
+        assert_eq!(out["steps"][0]["capability"], "rollout_undo");
+        assert_eq!(out["params"]["deployment"], "worker");
+    }
+
+    #[test]
+    fn dryrun_recovered_disk_check_is_no_proposal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let event = tmp.path().join("disk-ok.json");
+        let mut v: Value =
+            serde_json::from_str(&std::fs::read_to_string(fixture("disk-high")).unwrap()).unwrap();
+        v["payload"]["recovered"] = json!(true);
+        std::fs::write(&event, v.to_string()).unwrap();
+        assert_eq!(test(&event, None, false), json!({ "template": null }));
     }
 
     #[test]
@@ -310,6 +326,8 @@ mod tests {
             "failed-unit-restart",
             "k8s-pod-restart",
             "k8s-pod-log-restart",
+            "k8s-deployment-rollout-undo",
+            "journal-vacuum-disk-high",
         ] {
             assert!(reg.get(id).is_some(), "{id}");
         }

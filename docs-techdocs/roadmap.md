@@ -152,8 +152,8 @@ severity, kind and host — webhook and ntfy sinks shipped (#231, `RAVN_NOTIFY_F
 email (#239) and Slack (#240) remain, and routes are configured on the server, not in
 the portal. Plus richer portal
 dashboards, incident grouping, silences and maintenance windows (shipped, #233,
-[docs](silences.md)), and ChatOps
-approvals (review items F1–F8). Beyond this: more detection taps, more remediation templates, more models.
+[docs](silences.md)), and ChatOps approvals (shipped for ntfy and webhook, #254).
+Slack buttons follow the Slack sink (#240). Beyond this: more detection taps, more remediation templates, more models.
 
 The model-eval harness (`ravn-eval`) is a separate track and now produces a
 reproducible **scored comparison table** across several small models from a

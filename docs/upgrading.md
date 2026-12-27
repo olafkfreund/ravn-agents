@@ -31,6 +31,26 @@ The server writes a `control_state_audit` row as `reload:sighup` before
 activating the new rules. Failed reloads record `rules_error` when the
 database is writable.
 
+## Approve or reject from chat (#254)
+
+Migration `0019_chat_tokens.sql` runs at server startup. Notifications keep their
+existing format until the file named by `RAVN_NOTIFY_FILE` sets a top-level
+`chat_callback_url` and at least one sink sets `approver`. Expose
+`POST /chat/callback` through your proxy only when using chat decisions. Use
+HTTPS for both the sink and callback, or HTTP on loopback.
+
+Anyone with access to a mapped sink can decide as `chat:<approver>` using a
+single-use token for up to 15 minutes. Keep ntfy topics private and configure
+`token_file`. A webhook receiver posts the approve or reject token in the body.
+Chat cannot supply either approval required by `RAVN_SECOND_APPROVER_TIER`.
+Slack buttons follow the Slack sink (#240).
+
+To disable callbacks immediately on restart, remove all `approver` entries.
+You may then remove `chat_callback_url`. If you remove just one mapping while
+others remain, its issued tokens can still work until they expire. For a binary
+rollback, keep migration 0019 in the older build so its migrator recognises the
+applied version. The older code can leave the table in place.
+
 ## Evidence on faults ([#251](https://github.com/olafkfreund/ravn-agents/issues/251))
 
 A failed unit and a failing pod now carry `payload.evidence`: read-only

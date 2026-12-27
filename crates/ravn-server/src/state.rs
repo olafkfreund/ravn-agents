@@ -172,6 +172,8 @@ pub struct AppState {
 
     /// Health of the supervised tasks (#191).
     pub tasks: TaskHealth,
+    /// A callback URL and at least one sink approver are configured (#254).
+    pub chat_callbacks: bool,
     /// Outbound notifications (#231); `None` when `RAVN_NOTIFY_FILE` is unset.
     pub notifier: Option<Arc<crate::notify::Notifier>>,
 }

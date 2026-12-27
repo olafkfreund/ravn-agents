@@ -8,7 +8,7 @@
 //! queues at most one copy per sink on a bounded channel; one supervised
 //! worker delivers serially, at most once. A full queue drops and counts.
 //!
-//! Only redacted text leaves: the host and title pass through
+//! The host and title sent to sinks pass through
 //! `ravn_core::redact`. Never logged: a sink's URL (a webhook URL or ntfy
 //! topic can be the secret), its token, or a request body. That is why
 //! `Sink` has no `Debug`, transport errors go through
@@ -24,7 +24,7 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
 
-use crate::{metrics::Metrics, policy::glob_match, remediation::severity_str};
+use crate::{db, metrics::Metrics, policy::glob_match, remediation::severity_str};
 
 /// Queue capacity between the callers and the delivery worker.
 pub const QUEUE: usize = 256;
@@ -32,6 +32,7 @@ pub const QUEUE: usize = 256;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NotifyFile {
+    chat_callback_url: Option<String>,
     #[serde(default, rename = "sink")]
     sinks: Vec<SinkSpec>,
     #[serde(default, rename = "route")]
@@ -41,6 +42,7 @@ struct NotifyFile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SinkSpec {
+    approver: Option<String>,
     name: String,
     kind: SinkKind,
     url: String,
@@ -85,6 +87,7 @@ impl Kind {
 /// A delivery target. No `Debug` or `Display`: the URL and token must never
 /// reach a log line.
 struct Sink {
+    approver: Option<String>,
     name: String,
     kind: SinkKind,
     url: reqwest::Url,
@@ -109,8 +112,15 @@ impl Route {
 
 /// The loaded, checked notification file.
 pub struct NotifyConfig {
+    chat_url: Option<reqwest::Url>,
     sinks: Vec<Sink>,
     routes: Vec<Route>,
+}
+
+impl NotifyConfig {
+    pub fn chat_enabled(&self) -> bool {
+        self.chat_url.is_some() && self.sinks.iter().any(|sink| sink.approver.is_some())
+    }
 }
 
 /// Load and check the notification file. Any problem is an error that names
@@ -132,6 +142,24 @@ pub fn load_file(path: &Path) -> anyhow::Result<NotifyConfig> {
         anyhow!("parsing {} line {line}: {message}", path.display())
     })?;
 
+    let chat_url = file
+        .chat_callback_url
+        .as_deref()
+        .map(|raw| {
+            let valid = reqwest::Url::parse(raw).ok().filter(|url| {
+                !raw.contains([',', ';'])
+                    && (url.scheme() == "https" || (url.scheme() == "http" && is_loopback(url)))
+            });
+            valid.ok_or_else(|| {
+                let message =
+                    "chat_callback_url needs https or loopback http and no comma or semicolon";
+                match file.sinks.iter().find(|sink| sink.approver.is_some()) {
+                    Some(sink) => anyhow!("sink {:?}: {message}", sink.name),
+                    None => anyhow!("{message}"),
+                }
+            })
+        })
+        .transpose()?;
     let mut sinks: Vec<Sink> = Vec::new();
     for s in file.sinks {
         let name = s.name;
@@ -142,6 +170,20 @@ pub fn load_file(path: &Path) -> anyhow::Result<NotifyConfig> {
             .map_err(|_| anyhow!("sink {name:?}: url is not a valid URL"))?;
         if !matches!(url.scheme(), "http" | "https") {
             bail!("sink {name:?}: url scheme must be http or https");
+        }
+        if let Some(approver) = &s.approver {
+            if approver.trim().is_empty() {
+                bail!("sink {name:?}: approver is empty");
+            }
+            if chat_url.is_none() {
+                bail!("sink {name:?}: approver needs a chat_callback_url");
+            }
+        }
+        if (s.approver.is_some() || s.token_file.is_some())
+            && url.scheme() == "http"
+            && !is_loopback(&url)
+        {
+            bail!("sink {name:?}: a token needs an https url unless the host is loopback");
         }
         let token = match s.token_file {
             None => None,
@@ -155,13 +197,11 @@ pub fn load_file(path: &Path) -> anyhow::Result<NotifyConfig> {
                 if reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).is_err() {
                     bail!("sink {name:?}: the token is not a valid HTTP header value");
                 }
-                if url.scheme() == "http" && !is_loopback(&url) {
-                    bail!("sink {name:?}: a token needs an https url unless the host is loopback");
-                }
                 Some(token)
             }
         };
         sinks.push(Sink {
+            approver: s.approver,
             name,
             kind: s.kind,
             url,
@@ -193,7 +233,11 @@ pub fn load_file(path: &Path) -> anyhow::Result<NotifyConfig> {
     }
     let names: Vec<&str> = sinks.iter().map(|s| s.name.as_str()).collect();
     tracing::info!(sinks = ?names, routes = routes.len(), "loaded notification routing");
-    Ok(NotifyConfig { sinks, routes })
+    Ok(NotifyConfig {
+        chat_url,
+        sinks,
+        routes,
+    })
 }
 
 fn is_loopback(url: &reqwest::Url) -> bool {
@@ -266,12 +310,14 @@ pub struct Notifier {
 
 /// The worker side: sinks, the queue's receiver and the HTTP client.
 pub struct Delivery {
+    pool: Option<sqlx::PgPool>,
+    chat_url: Option<reqwest::Url>,
     sinks: Vec<Sink>,
     pub(crate) rx: mpsc::Receiver<(usize, Notification)>,
     http: reqwest::Client,
 }
 
-pub fn channel(config: NotifyConfig) -> (Notifier, Delivery) {
+pub fn channel(config: NotifyConfig, pool: Option<sqlx::PgPool>) -> (Notifier, Delivery) {
     let (tx, rx) = mpsc::channel(QUEUE);
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -284,6 +330,8 @@ pub fn channel(config: NotifyConfig) -> (Notifier, Delivery) {
             tx,
         },
         Delivery {
+            pool,
+            chat_url: config.chat_url,
             sinks: config.sinks,
             rx,
             http,
@@ -309,29 +357,49 @@ impl Notifier {
     }
 }
 
-async fn deliver(http: &reqwest::Client, sink: &Sink, n: &Notification) -> Result<(), String> {
+async fn deliver(
+    http: &reqwest::Client,
+    sink: &Sink,
+    n: &Notification,
+    callback: Option<(&reqwest::Url, &str, &str)>,
+) -> Result<(), String> {
     let req = http.post(sink.url.clone());
     let req = match sink.kind {
-        SinkKind::Webhook => req.json(&serde_json::json!({
-            "source": "ravn",
-            "kind": n.kind.as_str(),
-            "severity": severity_str(n.severity),
-            "host": n.host,
-            "title": n.title,
-            "event_id": n.event_id,
-            "proposal_id": n.proposal_id,
-            "incident_id": n.incident_id,
-            "occurred_at": n.occurred_at,
-        })),
+        SinkKind::Webhook => {
+            let mut body = serde_json::json!({
+                "source": "ravn",
+                "kind": n.kind.as_str(),
+                "severity": severity_str(n.severity),
+                "host": n.host,
+                "title": n.title,
+                "event_id": n.event_id,
+                "proposal_id": n.proposal_id,
+                "incident_id": n.incident_id,
+                "occurred_at": n.occurred_at,
+            });
+            if let Some((url, approve, reject)) = callback {
+                body["callback"] =
+                    serde_json::json!({"url": url.as_str(), "approve": approve, "reject": reject});
+            }
+            req.json(&body)
+        }
         // Header values must be ASCII without newlines, so the host goes in the body.
-        SinkKind::Ntfy => req
-            .header(
+        SinkKind::Ntfy => {
+            let req = if let Some((url, approve, reject)) = callback {
+                req.header("Actions", format!(
+                    "http, Approve, {url}, method=POST, body={approve}, clear=true; http, Reject, {url}, method=POST, body={reject}, clear=true"
+                ))
+            } else {
+                req
+            };
+            req.header(
                 "Title",
                 format!("Ravn {} {}", n.kind.as_str(), severity_str(n.severity)),
             )
             .header("Priority", (n.severity as u8 + 1).to_string())
             .header("Tags", format!("ravn,{}", n.kind.as_str()))
-            .body(format!("{}: {}", n.host, n.title)),
+            .body(format!("{}: {}", n.host, n.title))
+        }
     };
     let req = match &sink.token {
         Some(token) => req.bearer_auth(token),
@@ -351,11 +419,35 @@ async fn deliver(http: &reqwest::Client, sink: &Sink, n: &Notification) -> Resul
 /// waits for the lock the stopped one released.
 pub async fn run(delivery: Arc<Mutex<Delivery>>, metrics: Arc<Metrics>) {
     let mut d = delivery.lock().await;
-    let Delivery { sinks, rx, http } = &mut *d;
+    let Delivery {
+        sinks,
+        rx,
+        http,
+        pool,
+        chat_url,
+    } = &mut *d;
     // shortcut: serial delivery, one slow sink delays the rest by up to 10 s; per-sink workers when the dropped count shows it
     while let Some((i, n)) = rx.recv().await {
         let sink = &sinks[i];
-        match deliver(http, sink, &n).await {
+        let mut callback = None;
+        let tokens;
+        if let (Kind::Proposal, Some(approver), Some(url), Some(pool), Some(id)) = (
+            n.kind,
+            &sink.approver,
+            chat_url.as_ref(),
+            pool.as_ref(),
+            n.proposal_id,
+        ) {
+            match db::mint_chat_tokens(pool, id, approver, db::CHAT_TOKEN_TTL_SECS).await {
+                Ok(Some(pair)) => {
+                    tokens = pair;
+                    callback = Some((url, tokens.0.as_str(), tokens.1.as_str()));
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(sink = %sink.name, %error, "chat tokens not minted"),
+            }
+        }
+        match deliver(http, sink, &n, callback).await {
             Ok(()) => metrics.notifications.with_label_values(&["sent"]).inc(),
             Err(error) => {
                 metrics.notifications.with_label_values(&["failed"]).inc();
@@ -366,7 +458,7 @@ pub async fn run(delivery: Arc<Mutex<Delivery>>, metrics: Arc<Metrics>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::http::{HeaderMap, Method, StatusCode};
 
@@ -434,6 +526,7 @@ mod tests {
 
     fn sink(url: &str, kind: SinkKind, token: Option<String>) -> Sink {
         Sink {
+            approver: None,
             name: "s".into(),
             kind,
             url: reqwest::Url::parse(url).unwrap(),
@@ -446,7 +539,7 @@ mod tests {
     }
 
     /// An HTTP listener on 127.0.0.1 that records each request and answers `status`.
-    async fn capture(
+    pub(crate) async fn capture(
         status: StatusCode,
     ) -> (String, mpsc::UnboundedReceiver<(Method, HeaderMap, String)>) {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -463,6 +556,128 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (format!("http://{addr}/hook"), rx)
+    }
+
+    #[test]
+    fn chat_config_is_checked() {
+        let sink = "[[sink]]\nname='ops'\nkind='ntfy'\nurl='https://ntfy.example/topic'\n";
+        let mapped = format!("{sink}approver='alice'\n");
+        assert!(load_err(&mapped).contains("sink \"ops\""));
+        assert!(load_err(&format!(
+            "chat_callback_url='https://ravn.example/chat/callback'\n{sink}approver='  '\n"
+        ))
+        .contains("sink \"ops\""));
+        for bad in [
+            "ftp://h/x",
+            "http://h/x",
+            "https://h/x,y",
+            "https://h/x;y",
+            "bad",
+        ] {
+            let config = format!("chat_callback_url='{bad}/secret-path-231'\n{mapped}");
+            assert!(load_err(&config).contains("sink \"ops\""));
+        }
+        let insecure_sink = mapped.replace("https://ntfy.example", "http://ntfy.example");
+        assert!(
+            load_err(&format!("chat_callback_url='https://h/x'\n{insecure_sink}"))
+                .contains("https")
+        );
+        for good in ["https://h/x", "http://localhost/x", "http://[::1]/x"] {
+            let prefix = format!("chat_callback_url='{good}'\n");
+            assert!(load(&format!("{prefix}{mapped}")).0.unwrap().chat_enabled());
+            assert!(!load(&format!("{prefix}{sink}")).0.unwrap().chat_enabled());
+        }
+    }
+
+    #[tokio::test]
+    async fn ntfy_carries_actions() {
+        let (url, mut rx) = capture(StatusCode::OK).await;
+        let callback = reqwest::Url::parse("https://ravn.example/chat/callback").unwrap();
+        let (approve, reject) = ("ab".repeat(32), "cd".repeat(32));
+        let n = Notification::remediation(
+            Kind::Proposal,
+            &event(Severity::Error, "h"),
+            Uuid::now_v7(),
+            "t",
+        );
+        deliver(
+            &client(),
+            &sink(&url, SinkKind::Ntfy, None),
+            &n,
+            Some((&callback, &approve, &reject)),
+        )
+        .await
+        .unwrap();
+        let (_, headers, _) = rx.recv().await.unwrap();
+        assert_eq!(headers["actions"].to_str().unwrap(), format!(
+            "http, Approve, {callback}, method=POST, body={approve}, clear=true; http, Reject, {callback}, method=POST, body={reject}, clear=true"
+        ));
+    }
+
+    #[tokio::test]
+    async fn webhook_carries_callback() {
+        let (url, mut rx) = capture(StatusCode::OK).await;
+        let callback = reqwest::Url::parse("https://ravn.example/chat/callback").unwrap();
+        let (approve, reject) = ("ab".repeat(32), "cd".repeat(32));
+        let n = Notification::remediation(
+            Kind::Proposal,
+            &event(Severity::Error, "h"),
+            Uuid::now_v7(),
+            "t",
+        );
+        deliver(
+            &client(),
+            &sink(&url, SinkKind::Webhook, None),
+            &n,
+            Some((&callback, &approve, &reject)),
+        )
+        .await
+        .unwrap();
+        let (_, _, body) = rx.recv().await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v["callback"],
+            serde_json::json!({"url": callback.as_str(), "approve": approve, "reject": reject})
+        );
+    }
+
+    async fn check_without_actions(prefix: &str) {
+        let (url, mut rx) = capture(StatusCode::OK).await;
+        let config = load(&format!(
+            "{prefix}[[sink]]\nname='w'\nkind='webhook'\nurl='{url}'\n\
+            [[sink]]\nname='n'\nkind='ntfy'\nurl='{url}'\n\
+            [[route]]\nsink='w'\n[[route]]\nsink='n'\n"
+        ))
+        .0
+        .unwrap();
+        let (notifier, delivery) = channel(config, None);
+        let metrics = Arc::new(Metrics::new());
+        notifier.notify(
+            Notification::remediation(
+                Kind::Proposal,
+                &event(Severity::Error, "h"),
+                Uuid::now_v7(),
+                "t",
+            ),
+            &metrics,
+        );
+        drop(notifier);
+        run(Arc::new(Mutex::new(delivery)), metrics).await;
+        let (_, _, body) = rx.try_recv().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v.get("callback").is_none());
+        let (_, headers, _) = rx.try_recv().unwrap();
+        assert!(headers.get("actions").is_none());
+    }
+
+    #[tokio::test]
+    async fn unmapped_sink_gets_no_actions() {
+        check_without_actions("chat_callback_url='https://ravn.example/chat/callback'\n").await;
+    }
+
+    #[tokio::test]
+    async fn chat_off_sends_no_actions() {
+        check_without_actions("").await;
     }
 
     // ── load_ ──────────────────────────────────────────────────────────────
@@ -647,7 +862,14 @@ mod tests {
         let sinks = (0..sinks)
             .map(|_| sink("https://h/x", SinkKind::Webhook, None))
             .collect();
-        channel(NotifyConfig { sinks, routes })
+        channel(
+            NotifyConfig {
+                chat_url: None,
+                sinks,
+                routes,
+            },
+            None,
+        )
     }
 
     #[test]
@@ -723,7 +945,7 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/secret-path-231");
         let s = sink(&url, SinkKind::Webhook, Some(token()));
         let n = Notification::event(&event(Severity::Error, "web-01"));
-        let err = deliver(&client(), &s, &n).await.unwrap_err();
+        let err = deliver(&client(), &s, &n, None).await.unwrap_err();
         assert_eq!(err, "could not connect");
         assert!(!err.contains(&port.to_string()), "{err}");
         assert!(!err.contains("secret-path-231"), "{err}");
@@ -741,17 +963,21 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         // The client `channel` builds, not a default one.
-        let (_, d) = channel(NotifyConfig {
-            sinks: vec![],
-            routes: vec![],
-        });
+        let (_, d) = channel(
+            NotifyConfig {
+                chat_url: None,
+                sinks: vec![],
+                routes: vec![],
+            },
+            None,
+        );
         let s = sink(
             &format!("http://{addr}/x"),
             SinkKind::Webhook,
             Some(token()),
         );
         let n = Notification::event(&event(Severity::Error, "web-01"));
-        let err = deliver(&d.http, &s, &n).await.unwrap_err();
+        let err = deliver(&d.http, &s, &n, None).await.unwrap_err();
         assert!(err.contains("307"), "{err}");
         assert!(target_rx.try_recv().is_err(), "the redirect was followed");
     }
@@ -767,7 +993,7 @@ mod tests {
             .unwrap();
         let s = sink(&url, SinkKind::Webhook, None);
         let n = Notification::event(&event(Severity::Error, "web-01"));
-        assert_eq!(deliver(&http, &s, &n).await.unwrap_err(), "timed out");
+        assert_eq!(deliver(&http, &s, &n, None).await.unwrap_err(), "timed out");
     }
 
     // ── webhook_ / ntfy_ ───────────────────────────────────────────────────
@@ -776,10 +1002,11 @@ mod tests {
     async fn webhook_posts_json_with_bearer() {
         let (url, mut rx) = capture(StatusCode::OK).await;
         let config = NotifyConfig {
+            chat_url: None,
             sinks: vec![sink(&url, SinkKind::Webhook, Some(token()))],
             routes: vec![route(None, vec![], None)],
         };
-        let (notifier, delivery) = channel(config);
+        let (notifier, delivery) = channel(config, None);
         let metrics = Arc::new(Metrics::new());
         tokio::spawn(run(Arc::new(Mutex::new(delivery)), metrics.clone()));
         let e = event(Severity::Error, "web-01");
@@ -820,7 +1047,7 @@ mod tests {
         let s = sink(&url, SinkKind::Webhook, None);
         let id = Uuid::now_v7();
         let n = Notification::event(&event(Severity::Error, "web-01")).incident(id);
-        deliver(&client(), &s, &n).await.unwrap();
+        deliver(&client(), &s, &n, None).await.unwrap();
         let (_, _, body) = rx.recv().await.unwrap();
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["incident_id"], id.to_string());
@@ -831,7 +1058,7 @@ mod tests {
         let (url, _rx) = capture(StatusCode::INTERNAL_SERVER_ERROR).await;
         let s = sink(&url, SinkKind::Webhook, None);
         let n = Notification::event(&event(Severity::Error, "web-01"));
-        let err = deliver(&client(), &s, &n).await.unwrap_err();
+        let err = deliver(&client(), &s, &n, None).await.unwrap_err();
         assert!(err.contains("500"), "{err}");
     }
 
@@ -841,7 +1068,7 @@ mod tests {
         let s = sink(&url, SinkKind::Ntfy, None);
         let e = event(Severity::Critical, "web-01");
         let n = Notification::remediation(Kind::Proposal, &e, Uuid::now_v7(), "restart-unit");
-        deliver(&client(), &s, &n).await.unwrap();
+        deliver(&client(), &s, &n, None).await.unwrap();
         let (method, headers, body) = rx.recv().await.unwrap();
         assert_eq!(method, Method::POST);
         assert_eq!(headers["title"], "Ravn proposal critical");

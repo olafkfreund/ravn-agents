@@ -6,6 +6,7 @@
 
 mod alert;
 mod api;
+mod audit;
 mod auth;
 mod ca;
 mod command;
@@ -22,6 +23,7 @@ mod policy;
 mod remediation;
 mod silence;
 mod state;
+mod triage;
 
 use anyhow::Context;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
@@ -37,6 +39,10 @@ async fn main() -> anyhow::Result<()> {
     // Offline template dry-run (#235): before any config, tracing or connection.
     if std::env::args().nth(1).as_deref() == Some("templates") {
         return dryrun::main(std::env::args().skip(2).collect());
+    }
+    // Audit export and offline verification (#255): no server config.
+    if std::env::args().nth(1).as_deref() == Some("audit") {
+        return audit::main(std::env::args().skip(2).collect()).await;
     }
     let config = Config::from_env()?;
     init_tracing(&config);
@@ -312,6 +318,12 @@ async fn main() -> anyhow::Result<()> {
 
     let metrics = std::sync::Arc::new(metrics::Metrics::new());
 
+    if !config.nats_trusted_ids.is_empty() {
+        tracing::warn!(
+            count = config.nats_trusted_ids.len(),
+            "RAVN_NATS_TRUSTED_IDS: NATS may publish as these enrolled agents"
+        );
+    }
     let app_state = AppState {
         prepare_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(state::PREPARE_CONCURRENCY)),
         explain_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(state::EXPLAIN_CONCURRENCY)),
@@ -331,6 +343,7 @@ async fn main() -> anyhow::Result<()> {
         ingest_auth,
         ingest_token_review,
         ingest_allow: std::sync::Arc::new(config.ingest_allow.clone()),
+        nats_trusted_ids: std::sync::Arc::new(config.nats_trusted_ids.clone()),
         inference,
         user_auth,
         oidc_public,

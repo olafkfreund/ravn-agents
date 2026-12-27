@@ -141,6 +141,17 @@ impl IntoResponse for ApiError {
     }
 }
 
+impl IntoResponse for crate::audit::ExportError {
+    fn into_response(self) -> Response {
+        let status = match self {
+            Self::UnknownTable => StatusCode::BAD_REQUEST,
+            Self::TooMany => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Db(error) => return ApiError(error).into_response(),
+        };
+        (status, self.to_string()).into_response()
+    }
+}
+
 impl<E: Into<anyhow::Error>> From<E> for ApiError {
     fn from(err: E) -> Self {
         ApiError(err.into())
@@ -185,7 +196,7 @@ async fn list_events(
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect(),
-        source: present(params.source),
+        sources: present(params.source).into_iter().collect(),
         since: params.since,
         until: params.until,
         text,
@@ -944,6 +955,63 @@ async fn list_transitions(State(state): State<AppState>, Path(id): Path<Uuid>) -
     }
 }
 
+/// Query parameters for the audit export (#255).
+#[derive(Debug, Deserialize)]
+struct AuditExportParams {
+    table: String,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    format: Option<String>,
+}
+
+/// A contiguous, hash-chained piece of an audit table as JSONL or CSV (#255).
+/// `authorized` lets every viewer GET, so the admin check here is the guard.
+async fn export_audit(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Query(q): Query<AuditExportParams>,
+) -> Response {
+    if principal.role() != Some(Role::Admin) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (ext, content_type) = match q.format.as_deref().unwrap_or("jsonl") {
+        "jsonl" => ("jsonl", "application/x-ndjson"),
+        "csv" => ("csv", "text/csv"),
+        _ => return (StatusCode::BAD_REQUEST, "format must be jsonl or csv").into_response(),
+    };
+    let rows = match crate::audit::export(&state.pool, &q.table, q.from, q.to).await {
+        Ok(rows) => rows,
+        Err(error) => return error.into_response(),
+    };
+    let mut body = Vec::new();
+    let written = if ext == "csv" {
+        crate::audit::write_csv(&rows, &mut body)
+    } else {
+        crate::audit::write_jsonl(&rows, &mut body)
+    };
+    if let Err(error) = written {
+        return ApiError(error.into()).into_response();
+    }
+    tracing::info!(
+        actor = %principal.actor(),
+        table = %q.table,
+        from = ?q.from,
+        to = ?q.to,
+        rows = rows.len(),
+        "audit history exported"
+    );
+    // The table name passed the allowlist in `export`.
+    let disposition = format!("attachment; filename=\"{}.{ext}\"", q.table);
+    (
+        [
+            (CONTENT_TYPE, content_type.to_string()),
+            (axum::http::header::CONTENT_DISPOSITION, disposition),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 /// Authenticated HTTP ingest (#57): in-cluster agents POST a [`Message`] with
 /// their projected ServiceAccount token as a bearer credential. The token is
 /// validated against the cluster's OIDC JWKS (#57) and/or via Kubernetes
@@ -1538,6 +1606,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(reject_remediation),
         )
         .route("/api/remediations/{id}/transitions", get(list_transitions))
+        .route("/api/audit/export", get(export_audit))
         .route("/api/remediations/{id}/preview", get(preview_remediation))
         .route("/api/incidents", get(list_incidents))
         .route("/api/incidents/{id}", get(get_incident))
@@ -1830,6 +1899,7 @@ mod tests {
             ingest_auth: None,
             ingest_token_review: None,
             ingest_allow: Default::default(),
+            nats_trusted_ids: Default::default(),
             inference: None,
             user_auth: None,
             oidc_public: None,
@@ -2933,6 +3003,327 @@ mod tests {
         rem::drop_scratch_db(admin, pool, name).await;
     }
 
+    /// A message on `host` at `when` with this payload and severity (#253).
+    fn change_msg(
+        host: &str,
+        payload: ravn_core::Payload,
+        severity: ravn_core::Severity,
+        when: chrono::DateTime<chrono::Utc>,
+    ) -> ravn_core::Message {
+        let mut m = crate::ingest::tests::message(Uuid::now_v7(), host);
+        m.event.title = format!("{host} at {when}");
+        (m.event.payload, m.event.severity) = (payload, severity);
+        (m.event.occurred_at, m.event.observed_at) = (when, when);
+        m
+    }
+
+    /// A remediation record and its command for `host`, dispatched at `at` (#253).
+    async fn dispatched(
+        pool: &sqlx::PgPool,
+        host: &str,
+        template: &str,
+        namespace: Option<&str>,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        let params = match namespace {
+            Some(ns) => serde_json::json!({"params": {"namespace": ns}}),
+            None => serde_json::json!({"params": {}}),
+        };
+        sqlx::query(
+            "WITH r AS (INSERT INTO remediation_records (proposal_id, proposal_created_at, \
+               agent_id, host, template_id, risk_tier, event_id, proposal, command_id) \
+               VALUES ($1, $2, $1, $3, $4, 'low', $1, $5, $6)) \
+             INSERT INTO remediation_commands (command_id, proposal_id, proposal_created_at, \
+               agent_id, envelope, expires_at, created_at) \
+             VALUES ($6, $1, $2, $1, '{}', $2 + interval '1 hour', $2)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(at)
+        .bind(host)
+        .bind(template)
+        .bind(params)
+        .bind(Uuid::now_v7())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn kinds(changes: &[ravn_core::RecentChange]) -> Vec<&str> {
+        changes.iter().map(|c| c.kind.as_str()).collect()
+    }
+
+    /// The last live copy of event `id`, if any was broadcast.
+    fn last_broadcast(
+        live: &mut tokio::sync::broadcast::Receiver<db::StoredEvent>,
+        id: Uuid,
+    ) -> Option<db::StoredEvent> {
+        let mut found = None;
+        while let Ok(e) = live.try_recv() {
+            if e.id == id {
+                found = Some(e);
+            }
+        }
+        found
+    }
+
+    /// A fault is stored with the changes of the hour before it on its host,
+    /// newest first, at most 10; other hours, hosts and namespaces are not (#253).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn fault_gets_recent_changes() {
+        use crate::ingest::persist_message;
+        use crate::remediation::tests as rem;
+        use chrono::{Duration, Utc};
+        use ravn_core::{KubeWorkloadPayload, Payload, Severity};
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        db::maintain_event_partitions(&pool, 30, Utc::now())
+            .await
+            .unwrap();
+        let mut state = test_state(pool.clone()).await;
+        state.events_tx = tokio::sync::broadcast::channel(64).0;
+        let mut live = state.events_tx.subscribe();
+        let stored = |m: &ravn_core::Message| {
+            let (pool, id, at) = (pool.clone(), m.event.id, m.event.occurred_at);
+            async move { db::recent_changes_of(&pool, id, at).await.unwrap() }
+        };
+        let fault = |host: &str, at| change_msg(host, ing_fault(), Severity::Error, at);
+        let drift = |host: &str, at| {
+            change_msg(
+                host,
+                Payload::ConfigDrift(Default::default()),
+                Severity::Notice,
+                at,
+            )
+        };
+        let update = |at| {
+            change_msg(
+                "web-01",
+                Payload::Update(Default::default()),
+                Severity::Notice,
+                at,
+            )
+        };
+
+        // A fault with no change stores an empty list.
+        let lonely = fault("db-09", Utc::now());
+        assert!(persist_message(&state, &lonely).await);
+        assert_eq!(stored(&lonely).await, Some(vec![]));
+
+        db::seed_control_state(&pool, false).await.unwrap();
+        let patch = db::ControlPatch {
+            auto_remediation: Some(true),
+            ..Default::default()
+        };
+        db::update_control_state(&pool, "test-admin", patch)
+            .await
+            .unwrap();
+        // One second ahead, so the audit row is strictly before T.
+        let t = chrono::DateTime::from_timestamp_micros(
+            (Utc::now() + Duration::seconds(1)).timestamp_micros(),
+        )
+        .unwrap();
+        let near = drift("web-01", t - Duration::minutes(5));
+        for m in [
+            near.clone(),
+            update(t - Duration::minutes(30)),
+            update(t - Duration::minutes(61)),
+            drift("web-02", t - Duration::minutes(5)),
+        ] {
+            assert!(persist_message(&state, &m).await);
+        }
+        dispatched(
+            &pool,
+            "web-01",
+            "restart-unit",
+            None,
+            t - Duration::minutes(20),
+        )
+        .await;
+        dispatched(
+            &pool,
+            "web-02",
+            "restart-unit",
+            None,
+            t - Duration::minutes(20),
+        )
+        .await;
+
+        let hit = fault("web-01", t);
+        assert!(persist_message(&state, &hit).await);
+        let changes = stored(&hit).await.unwrap();
+        assert_eq!(
+            kinds(&changes),
+            ["control", "config_drift", "remediation", "update"]
+        );
+        assert_eq!(
+            changes[0].summary,
+            "controls changed: auto-remediation off → on"
+        );
+        assert_eq!(changes[1].event_id, Some(near.event.id));
+        assert_eq!(
+            changes[2].summary,
+            "remediation restart-unit dispatched (pending)"
+        );
+        let live_copy = last_broadcast(&mut live, hit.event.id).unwrap();
+        assert_eq!(live_copy.recent_changes, Some(serde_json::json!(changes)));
+        let app = router(state.clone());
+        let resp = app
+            .oneshot(
+                Request::get(format!("/api/events/{}", hit.event.id))
+                    .header(AUTHORIZATION, "Bearer test-viewer")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["recent_changes"], serde_json::json!(changes));
+
+        // A non-fault and a change itself store none.
+        let info = change_msg("web-01", ing_fault(), Severity::Info, t);
+        assert!(persist_message(&state, &info).await);
+        assert_eq!(stored(&info).await, None);
+        assert_eq!(stored(&near).await, None);
+
+        // The alert path is wired too.
+        let firing = webhook_alert(serde_json::json!({
+            "labels": {"alertname": "DiskFull", "host": "web-01"},
+            "startsAt": t.to_rfc3339(), "fingerprint": "fp-253"
+        }));
+        crate::alert::ingest_alerts(&state, "alertmanager", vec![firing])
+            .await
+            .unwrap();
+        let (id, at): (Uuid, chrono::DateTime<Utc>) =
+            sqlx::query_as("SELECT id, occurred_at FROM events WHERE source = 'alert'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let alert_changes = db::recent_changes_of(&pool, id, at).await.unwrap().unwrap();
+        assert_eq!(kinds(&alert_changes), kinds(&changes));
+
+        // At most 10, newest first.
+        for i in 0..12 {
+            let m = drift("web-03", t - Duration::minutes(2) + Duration::seconds(i));
+            assert!(persist_message(&state, &m).await);
+        }
+        let busy = fault("web-03", t);
+        assert!(persist_message(&state, &busy).await);
+        let many = stored(&busy).await.unwrap();
+        assert_eq!(many.len(), 10);
+        assert!(many.windows(2).all(|w| w[0].at >= w[1].at));
+
+        // A namespaced workload fault: its namespace or none, not another.
+        dispatched(
+            &pool,
+            "web-01",
+            "shop-fix",
+            Some("shop"),
+            t - Duration::minutes(15),
+        )
+        .await;
+        dispatched(
+            &pool,
+            "web-01",
+            "other-fix",
+            Some("other"),
+            t - Duration::minutes(15),
+        )
+        .await;
+        let pod = change_msg(
+            "web-01",
+            Payload::KubeWorkload(KubeWorkloadPayload {
+                namespace: "shop".into(),
+                name: "api-0".into(),
+                reason: "CrashLoopBackOff".into(),
+                ..Default::default()
+            }),
+            Severity::Error,
+            t,
+        );
+        assert!(persist_message(&state, &pod).await);
+        let summaries: Vec<String> = stored(&pod)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.summary)
+            .collect();
+        let has = |s: &str| summaries.iter().any(|x| x.contains(s));
+        assert!(
+            has("shop-fix") && has("restart-unit") && !has("other-fix"),
+            "{summaries:?}"
+        );
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    fn ing_fault() -> ravn_core::Payload {
+        crate::ingest::tests::message(Uuid::nil(), "x")
+            .event
+            .payload
+    }
+
+    /// A slow or failing change lookup never blocks or fails ingestion: the
+    /// event is stored and broadcast without changes (#253).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn triage_failure_stores_event() {
+        use crate::ingest::{persist_message, tests as ing};
+        use crate::remediation::tests as rem;
+        use std::time::{Duration, Instant};
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        state.events_tx = tokio::sync::broadcast::channel(16).0;
+        let mut live = state.events_tx.subscribe();
+        let check = |m: ravn_core::Message, live: &mut tokio::sync::broadcast::Receiver<_>| {
+            let copy = last_broadcast(live, m.event.id).expect("broadcast");
+            assert_eq!(copy.recent_changes, None);
+            let pool = pool.clone();
+            async move {
+                let row: Option<Option<serde_json::Value>> =
+                    sqlx::query_scalar("SELECT recent_changes FROM events WHERE id = $1")
+                        .bind(m.event.id)
+                        .fetch_optional(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(row, Some(None), "stored, without changes");
+            }
+        };
+
+        // Slow: the control read waits on a lock until Postgres cuts it. More
+        // faults than the pool has connections: none may be left held.
+        let mut lock = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE control_state_audit IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        for _ in 0..12 {
+            let m = ing::message(Uuid::now_v7(), "web-01");
+            let start = Instant::now();
+            assert!(persist_message(&state, &m).await);
+            let took = start.elapsed();
+            assert!(took < Duration::from_millis(2500), "{took:?}");
+            check(m, &mut live).await;
+        }
+        lock.rollback().await.unwrap();
+
+        // Failing: the read errors at once.
+        sqlx::query("ALTER TABLE control_state_audit RENAME TO csa_gone")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let failing = ing::message(Uuid::now_v7(), "web-01");
+        let start = Instant::now();
+        assert!(persist_message(&state, &failing).await);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        check(failing, &mut live).await;
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
     /// An approval-gated and an auto-executed remediation each notify once (#231).
     #[tokio::test]
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
@@ -2969,6 +3360,43 @@ mod tests {
         assert!(n.title.starts_with("auto-executed: "), "{}", n.title);
         assert!(delivery.rx.try_recv().is_err());
 
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// A proposal's rationale names the fault's recent changes (#253).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn rationale_names_recent_changes() {
+        use crate::ingest::persist_message;
+        use crate::remediation::tests as rem;
+        use std::sync::Arc;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        state.templates = Arc::new(rem::registry());
+        let now = chrono::Utc::now();
+        let drift = change_msg(
+            "web-01",
+            ravn_core::Payload::ConfigDrift(Default::default()),
+            ravn_core::Severity::Notice,
+            now - chrono::Duration::minutes(5),
+        );
+        assert!(persist_message(&state, &drift).await);
+        let fault = crate::ingest::tests::message(Uuid::now_v7(), "web-01");
+        assert!(persist_message(&state, &fault).await);
+        prepare_done(&state).await;
+        let rationale: String = sqlx::query_scalar(
+            "SELECT proposal->>'rationale' FROM remediation_records WHERE event_id = $1",
+        )
+        .bind(fault.event.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            rationale
+                .contains("Recent changes before this fault: 1; latest: config_drift web-01 at"),
+            "{rationale}"
+        );
         rem::drop_scratch_db(admin, pool, name).await;
     }
 
@@ -3589,6 +4017,95 @@ mod tests {
             .unwrap();
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(got.contains(&good_msg) && got.contains(&good_hb));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn nats_refuses_enrolled_agent_ids() {
+        use std::sync::Arc;
+        let pool = live_pool().await;
+        let [enrolled, trusted, fresh] = [(); 3].map(|_| Uuid::now_v7());
+        let ids = vec![enrolled, trusted, fresh];
+        for id in [enrolled, trusted] {
+            db::touch_agent(&pool, id, "prod").await.unwrap();
+            db::set_agent_token_hash(&pool, id, &ravn_crypto::agent_token_hash(&id.to_string()))
+                .await
+                .unwrap();
+        }
+        let message = |id| serde_json::to_vec(&ingest_body(id, "prod")).unwrap();
+        let beat = |id| serde_json::to_vec(&publish_body("heartbeat", id, "prod")).unwrap();
+        let mut state = test_state(pool.clone()).await;
+        state.nats_trusted_ids = Arc::new([trusted].into());
+        // `fresh` last: once it is in, the frames before it are done.
+        let mut frames = Vec::new();
+        for id in [enrolled, trusted, fresh] {
+            frames.push(("ravn.messages.", id, message(id)));
+            frames.push(("ravn.heartbeat.", id, beat(id)));
+        }
+        state.nats = fake_nats(frames).await;
+        let loops = [
+            tokio::spawn(crate::ingest::run(state.clone())),
+            tokio::spawn(crate::ingest::run_heartbeats(state.clone())),
+        ];
+        let events = || async {
+            sqlx::query_scalar::<_, Uuid>("SELECT agent_id FROM events WHERE agent_id = ANY($1)")
+                .bind(ids.clone())
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+        };
+        let beaten = |id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT last_heartbeat IS NOT NULL FROM agents WHERE agent_id = $1",
+                )
+                .bind(id)
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
+                .unwrap_or(false)
+            }
+        };
+        for _ in 0..100 {
+            if events().await.contains(&fresh) && beaten(fresh).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let mut got = events().await;
+        let beats = [
+            beaten(enrolled).await,
+            beaten(trusted).await,
+            beaten(fresh).await,
+        ];
+        loops.iter().for_each(|task| task.abort());
+        for table in ["events", "agents"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE agent_id = ANY($1)"))
+                .bind(ids.clone())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        got.sort();
+        assert_eq!(got, vec![trusted, fresh], "enrolled={enrolled}");
+        assert_eq!(beats, [false, true, true]);
+        assert_eq!(state.metrics.ingest_errors.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn nats_enrollment_check_fails_closed_on_db_error() {
+        let id = Uuid::now_v7();
+        let payload = serde_json::to_vec(&ingest_body(id, "prod")).unwrap();
+        let state = test_state(dead_pool()).await;
+        let accepted = crate::ingest::accept::<ravn_core::Message>(
+            &state,
+            &format!("ravn.messages.{id}"),
+            &payload,
+            |m| m.event.agent_id.0,
+        )
+        .await;
+        assert!(accepted.is_err(), "a failed lookup must drop the message");
     }
 
     #[tokio::test]
@@ -5254,10 +5771,10 @@ mod tests {
         )));
         let message = bare_kube_message();
         state.explain_slots = Arc::new(Semaphore::new(0));
-        crate::ingest::maybe_explain(&state, &message);
+        crate::ingest::maybe_explain(&state, &message, None);
         assert_eq!(state.metrics.explanation_errors.get(), 1);
         state.explain_slots = Arc::new(Semaphore::new(1));
-        crate::ingest::maybe_explain(&state, &message);
+        crate::ingest::maybe_explain(&state, &message, None);
         assert_eq!(state.explain_slots.available_permits(), 0);
         drop(
             timeout(Duration::from_secs(5), state.explain_slots.acquire())
@@ -5660,6 +6177,146 @@ mod tests {
         assert_eq!(
             raw(&app, generic, ok, "[]").await,
             StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    // ── Audit export (#255) ─────────────────────────────────────────────────
+
+    async fn audit_get(
+        app: &Router,
+        query: &str,
+        token: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        let request = Request::get(format!("/api/audit/export?{query}"))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let (parts, body) = response.into_parts();
+        let body = body.collect().await.unwrap().to_bytes();
+        (
+            parts.status,
+            parts.headers,
+            String::from_utf8(body.to_vec()).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn audit_export_admin_gets_verifiable_jsonl_and_csv() {
+        use chrono::SubsecRound;
+        let pool = live_pool().await;
+        let app = router(test_state(pool.clone()).await);
+        sqlx::query(
+            "INSERT INTO remediation_transitions (proposal_id, proposal_created_at, kind, actor)
+             VALUES (gen_random_uuid(), now(), 'proposed', 'audit-export-test')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO control_state_audit (actor, old, new) VALUES ('audit-export-test', '{}', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for table in ["remediation_transitions", "control_state_audit"] {
+            for (format, content_type) in [("jsonl", "application/x-ndjson"), ("csv", "text/csv")] {
+                let (status, headers, body) = audit_get(
+                    &app,
+                    &format!("table={table}&format={format}"),
+                    "test-admin",
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{table} {format}: {body}");
+                assert_eq!(headers[CONTENT_TYPE], content_type);
+                assert_eq!(
+                    headers[axum::http::header::CONTENT_DISPOSITION],
+                    format!("attachment; filename=\"{table}.{format}\"").as_str()
+                );
+                let ok = crate::audit::verify(&body, None).expect(&body);
+                assert!(ok.contains(table), "{ok}");
+            }
+        }
+
+        // Three rows written by one statement at a unique time a century ago.
+        let proposal = Uuid::now_v7();
+        let base = Utc::now().trunc_subsecs(6) - chrono::Duration::days(36_525);
+        sqlx::query(
+            "INSERT INTO remediation_transitions (proposal_id, proposal_created_at, at, kind, actor)
+             SELECT $1, $2, $2 + n * interval '1 second', 'proposed', 'audit-range-test'
+               FROM generate_series(0, 2) n",
+        )
+        .bind(proposal)
+        .bind(base)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stamp = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        let query = format!(
+            "table=remediation_transitions&from={}&to={}",
+            stamp(base),
+            stamp(base + chrono::Duration::seconds(3))
+        );
+        let (status, _, body) = audit_get(&app, &query, "test-admin").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(crate::audit::verify(&body, None).is_ok(), "{body}");
+        let proposals: Vec<String> = body
+            .lines()
+            .map(|line| {
+                let record: crate::audit::ExportRow = serde_json::from_str(line).unwrap();
+                let row: serde_json::Value = serde_json::from_str(&record.row).unwrap();
+                row["proposal_id"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_eq!(proposals, vec![proposal.to_string(); 3]);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn audit_export_is_admin_only() {
+        let mut state = test_state(live_pool().await).await;
+        let query = "table=remediation_transitions";
+        assert_eq!(
+            audit_get(&router(state.clone()), query, "test-viewer")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        state.agent_lookup = |_, _| Box::pin(async { Ok(Some((Uuid::nil(), "h".into()))) });
+        assert_eq!(
+            audit_get(&router(state), query, "an-agent").await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn audit_export_rejects_bad_input() {
+        let app = router(test_state(live_pool().await).await);
+        for query in [
+            "table=agents",
+            "table=remediation_transitions&format=xml",
+            "table=remediation_transitions&from=yesterday",
+        ] {
+            assert_eq!(
+                audit_get(&app, query, "test-admin").await.0,
+                StatusCode::BAD_REQUEST,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_error_status() {
+        use crate::audit::ExportError;
+        assert_eq!(
+            ExportError::TooMany.into_response().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            ExportError::UnknownTable.into_response().status(),
+            StatusCode::BAD_REQUEST
         );
     }
 }

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use chrono::Utc;
-use ravn_core::{redact, Event, Explanation, Payload};
+use ravn_core::{changes_prompt, redact, Event, Explanation, Payload, RecentChange};
 use serde::Deserialize;
 
 /// System prompt: constrains the model to a short explanation + one check,
@@ -71,12 +71,17 @@ impl InferenceClient {
 
     /// Request an explanation for an event. Returns `Err` on any transport or
     /// parse failure so the caller can log and move on (the alert already fired).
-    pub async fn explain(&self, event: &Event) -> anyhow::Result<Explanation> {
+    /// `changes` are the fault's recent changes (#253), given as context only.
+    pub async fn explain(
+        &self,
+        event: &Event,
+        changes: &[RecentChange],
+    ) -> anyhow::Result<Explanation> {
         let body = serde_json::json!({
             "model": self.model,
             "messages": [
                 { "role": "system", "content": SYSTEM_PROMPT },
-                { "role": "user", "content": build_user_prompt(event) },
+                { "role": "user", "content": build_user_prompt(event, changes) },
             ],
             "max_tokens": 512,
             "temperature": 0.2,
@@ -114,7 +119,7 @@ impl InferenceClient {
 }
 
 /// Build the user prompt describing a K8s event or an alert (#232) for the model.
-fn build_user_prompt(event: &Event) -> String {
+fn build_user_prompt(event: &Event, changes: &[RecentChange]) -> String {
     let head = format!("Event: {} (severity: {:?}).", event.title, event.severity);
     let detail = match &event.payload {
         Payload::KubeWorkload(p) => {
@@ -162,7 +167,12 @@ fn build_user_prompt(event: &Event) -> String {
         // K8s sources and alerts, but degrade gracefully.
         _ => event.title.clone(),
     };
-    redact(&format!("{head}\n{detail}"))
+    let changes = changes_prompt(changes);
+    if changes.is_empty() {
+        return redact(&format!("{head}\n{detail}"));
+    }
+    // The block redacts each change; the whole prompt is redacted again (#213).
+    redact(&format!("{head}\n{detail}\n{changes}"))
 }
 
 /// Parse the model's reply into (explanation, suggested_check), tolerating a
@@ -259,7 +269,43 @@ mod tests {
     }
 
     /// Fixture secrets (#213): none may reach the inference endpoint.
-    const SECRETS: [&str; 2] = ["Fixture-K8s-213", "Fixture-Tok-213"];
+    const SECRETS: [&str; 3] = ["Fixture-K8s-213", "Fixture-Tok-213", "Fixture-Change-213"];
+
+    /// A config drift change whose title holds a secret (#253).
+    fn secret_change(secret: &str) -> RecentChange {
+        RecentChange {
+            at: Utc::now() - chrono::Duration::minutes(5),
+            kind: "config_drift".into(),
+            summary: format!("config drift: /etc/app/env DB_PASSWORD={secret}"),
+            event_id: None,
+        }
+    }
+
+    #[test]
+    fn prompt_lists_recent_changes_redacted() {
+        let e = event(
+            Payload::KubeWorkload(KubeWorkloadPayload {
+                namespace: "shop".into(),
+                object_kind: "Pod".into(),
+                name: "api-0".into(),
+                reason: "CrashLoopBackOff".into(),
+                message: Some("back-off".into()),
+                ..Default::default()
+            }),
+            "CrashLoopBackOff: Pod shop/api-0",
+        );
+        let prompt = build_user_prompt(&e, &[secret_change("Fixture-Title-213")]);
+        for want in ["Context only", "/etc/app/env", "[REDACTED]"] {
+            assert!(prompt.contains(want), "{want} missing: {prompt}");
+        }
+        assert!(!prompt.contains("Fixture-Title-213"), "{prompt}");
+        // Without changes the prompt is today's, byte for byte.
+        assert_eq!(
+            build_user_prompt(&e, &[]),
+            "Event: CrashLoopBackOff: Pod shop/api-0 (severity: Error).\n\
+             Kubernetes workload signal: Pod shop/api-0 — reason CrashLoopBackOff. back-off"
+        );
+    }
 
     fn secret_event() -> Event {
         event(
@@ -305,7 +351,7 @@ mod tests {
             (ravn_core::AlertStatus::Firing, "Firing"),
             (ravn_core::AlertStatus::Resolved, "Resolved"),
         ] {
-            let prompt = build_user_prompt(&alert(status));
+            let prompt = build_user_prompt(&alert(status), &[]);
             for want in [
                 "Alert DiskFull",
                 word,
@@ -338,11 +384,14 @@ mod tests {
             Some("k".into()),
             Duration::from_secs(5),
         );
-        client.explain(&secret_event()).await.unwrap();
+        client
+            .explain(&secret_event(), &[secret_change(SECRETS[2])])
+            .await
+            .unwrap();
         let body = rx.recv().await.unwrap();
         let leaked: Vec<&str> = SECRETS.into_iter().filter(|s| body.contains(s)).collect();
         assert!(
-            leaked.is_empty() && body.contains("[REDACTED]"),
+            leaked.is_empty() && body.contains("[REDACTED]") && body.contains("/etc/app/env"),
             "left the control plane: {leaked:?}"
         );
     }
@@ -414,7 +463,7 @@ mod tests {
             container: Some("boom".into()),
             ..Default::default()
         });
-        let prompt = build_user_prompt(&event(p, "CrashLoopBackOff: Pod ravn-test/crasher"));
+        let prompt = build_user_prompt(&event(p, "CrashLoopBackOff: Pod ravn-test/crasher"), &[]);
         assert!(prompt.contains("ravn-test"));
         assert!(prompt.contains("CrashLoopBackOff"));
         assert!(prompt.contains("boom"));
@@ -428,7 +477,7 @@ mod tests {
             message: Some("kubelet under pressure".into()),
             ..Default::default()
         });
-        let prompt = build_user_prompt(&event(p, "MemoryPressure on node k3d-agent-0"));
+        let prompt = build_user_prompt(&event(p, "MemoryPressure on node k3d-agent-0"), &[]);
         assert!(prompt.contains("k3d-agent-0"));
         assert!(prompt.contains("MemoryPressure"));
     }

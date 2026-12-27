@@ -41,7 +41,7 @@ outbound network call, and how each is gated in air-gapped mode.
 | `ravn-agent` | Enrollment | `RAVN_ENROLL_ENDPOINT` + `RAVN_ENROLL_TOKEN_FILE` set | Calls the **internal** control plane, not the internet; idempotent after first boot |
 | `ravn-agent` | Inference explanations | `RAVN_INFERENCE_ENDPOINT` set | Calls the **local** llama-server on 127.0.0.1; loopback only |
 | `ravn-agent` | Command pull (remediation) | `RAVN_REMEDIATION=1` set | Calls the **internal** control plane; no external endpoint |
-| `ravn-agent` | Event and heartbeat publishing | Always; target is `RAVN_SERVER_URL` (default `nats://127.0.0.1:14222`) | Calls the **internal** control plane or its NATS; no external endpoint |
+| `ravn-agent` | Event and heartbeat publishing | Always; target is `RAVN_SERVER_URL` (default `nats://127.0.0.1:14222`) | Calls the **internal** control plane or its NATS; no external endpoint. An enrolled agent must use the control plane's `http(s)://` URL (#246) |
 | `ravn-agent` | NixOS generation diff | `nix store diff-closures` subprocess | Reads local Nix store only; no downloads |
 | `ravn-agent` | Pending security updates and reboot (apt/dnf hosts) | `apt-get -s dist-upgrade`, `dnf5`/`dnf -C updateinfo list --security`, `rpm -q` subprocesses, hourly | Read the local package caches only; no downloads |
 | `ravn-k8s` | Event ingest: HTTP when `RAVN_INGEST_URL` is set, otherwise NATS (`NATS_URL`) | Always | Points at the internal control plane or its NATS |
@@ -318,8 +318,8 @@ Internal CA (ca.crt / ca.key)
 
 The certificate is issued and stored, but nothing presents or verifies it yet:
 there is no mTLS.  Over HTTP an agent authenticates with the per-agent API
-token it received at enrollment; over NATS, the agent's default transport, it
-has no per-agent credential.  `ravn-server` serves plain HTTP, so put a TLS
+token it received at enrollment; over NATS there is no per-agent credential,
+and an enrolled agent refuses NATS (#246).  `ravn-server` serves plain HTTP, so put a TLS
 reverse proxy in front of it.  Rotating the CA therefore does not lock agents
 out today.
 

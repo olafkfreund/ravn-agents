@@ -32,6 +32,26 @@ fn decode<T: DeserializeOwned>(
     Ok(value)
 }
 
+/// [`decode`], then refuse an enrolled agent's id (#246): NATS carries no
+/// per-agent identity, so an enrolled agent publishes over HTTP with its own
+/// token, unless the admin trusts its id on NATS (`RAVN_NATS_TRUSTED_IDS`).
+pub(crate) async fn accept<T: DeserializeOwned>(
+    state: &AppState,
+    subject: &str,
+    payload: &[u8],
+    agent_id_of: impl Fn(&T) -> Uuid,
+) -> anyhow::Result<T> {
+    let value = decode(subject, payload, &agent_id_of)?;
+    let id = agent_id_of(&value);
+    if !state.nats_trusted_ids.contains(&id) {
+        anyhow::ensure!(
+            db::agent_token_hash_for(&state.pool, id).await?.is_none(),
+            "agent {id} is enrolled: it publishes over HTTP, not NATS"
+        );
+    }
+    Ok(value)
+}
+
 /// Run the ingestion loop until the subscription ends (e.g. on shutdown).
 pub async fn run(state: AppState) {
     let mut sub = match state.nats.subscribe(SUBJECT).await {
@@ -54,12 +74,16 @@ pub async fn run(state: AppState) {
     tracing::info!(subject = SUBJECT, "ingestion subscribed");
 
     while let Some(nats_msg) = sub.next().await {
-        match decode::<Message>(&nats_msg.subject, &nats_msg.payload, |m| m.event.agent_id.0) {
+        match accept::<Message>(&state, &nats_msg.subject, &nats_msg.payload, |m| {
+            m.event.agent_id.0
+        })
+        .await
+        {
             Ok(message) => {
                 persist_message(&state, &message).await;
             }
             Err(error) => {
-                // A malformed or misaddressed payload is dropped, not retried.
+                // A malformed, misaddressed or enrolled sender's payload is dropped, not retried.
                 state.metrics.ingest_errors.inc();
                 tracing::warn!(%error, subject = %nats_msg.subject, "dropping message");
             }
@@ -123,16 +147,19 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
         .events_ingested
         .with_label_values(&[&severity])
         .inc();
+    // Change-aware triage (#253): bounded, fail-open, new rows only.
+    let changes = crate::triage::attach(state, &message.event).await;
     // Fan out to live WebSocket subscribers (#29); ignored if none.
     let _ = state.events_tx.send(db::StoredEvent {
         silenced_by: silenced,
+        recent_changes: changes.as_ref().map(|c| serde_json::json!(c)),
         ..db::message_to_stored(message)
     });
     notify_tracked(state, &message.event, silenced).await;
 
     // K8s events arrive detection-only; enrich them with an explanation
     // asynchronously, off this path (#58).
-    maybe_explain(state, message);
+    maybe_explain(state, message, changes);
 
     // Remediation Prepare (#115): best-effort — match a template and record a
     // proposal. Never fails ingestion; waits only for a free Prepare slot (#193).
@@ -160,8 +187,13 @@ async fn notify_tracked(state: &AppState, event: &ravn_core::Event, silenced: Op
 
 /// Spawn an async explanation for a bare K8s event when inference is
 /// configured. Off the detection path: a slow or failed call never blocks
-/// ingestion, and the event keeps its deterministic title.
-pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
+/// ingestion, and the event keeps its deterministic title. `changes` (#253)
+/// go to the model as context and stay on the re-broadcast event.
+pub(crate) fn maybe_explain(
+    state: &AppState,
+    message: &Message,
+    changes: Option<Vec<ravn_core::RecentChange>>,
+) {
     use ravn_core::Source;
 
     let Some(inference) = state.inference.clone() else {
@@ -191,7 +223,10 @@ pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
     tokio::spawn(async move {
         let _permit = permit;
         let start = std::time::Instant::now();
-        match inference.explain(&event).await {
+        match inference
+            .explain(&event, changes.as_deref().unwrap_or_default())
+            .await
+        {
             Ok(explanation) => {
                 // #149: record inference latency for successful calls.
                 let elapsed = start.elapsed().as_secs_f64();
@@ -212,7 +247,10 @@ pub(crate) fn maybe_explain(state: &AppState, message: &Message) {
                     event,
                     explanation: Some(explanation),
                 };
-                let _ = events_tx.send(db::message_to_stored(&enriched));
+                let _ = events_tx.send(db::StoredEvent {
+                    recent_changes: changes.map(|c| serde_json::json!(c)),
+                    ..db::message_to_stored(&enriched)
+                });
             }
             Err(error) => {
                 metrics.explanation_errors.inc();
@@ -251,7 +289,11 @@ pub async fn run_heartbeats(state: AppState) {
     );
 
     while let Some(nats_msg) = sub.next().await {
-        match decode::<Heartbeat>(&nats_msg.subject, &nats_msg.payload, |h| h.agent_id.0) {
+        match accept::<Heartbeat>(&state, &nats_msg.subject, &nats_msg.payload, |h| {
+            h.agent_id.0
+        })
+        .await
+        {
             Ok(hb) => {
                 state.metrics.heartbeats.inc();
                 if let Err(error) = db::record_heartbeat(&state.pool, &hb).await {

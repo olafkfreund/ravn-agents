@@ -24,8 +24,9 @@ API="${RAVN_API:-http://localhost:${E2E_API_PORT:-18090}}"
 TIMEOUT="${E2E_TIMEOUT:-180}"
 COMPOSE="docker compose -p ${PROJECT} -f docker-compose.yml -f scripts/e2e-k8s.compose.yml"
 # One ID for the cluster: the controller reports with it, the executor pulls with it.
-# The controller here publishes over NATS. Over /ingest, RAVN_INGEST_ALLOW would
-# need `id:<this id>` in the controller's entry.
+# The controller here publishes over NATS with the id the executor enrolls under,
+# so the control plane trusts that id on NATS (RAVN_NATS_TRUSTED_IDS, #246). Over
+# /ingest, RAVN_INGEST_ALLOW would need `id:<this id>` in the controller's entry.
 AGENT_ID="$(cat /proc/sys/kernel/random/uuid)"
 
 # Throwaway CA and tokens for this run. Exported before the trap: compose needs
@@ -33,7 +34,8 @@ AGENT_ID="$(cat /proc/sys/kernel/random/uuid)"
 E2E_PKI="$(mktemp -d)"
 E2E_ADMIN_TOKEN="$(openssl rand -hex 24)"
 E2E_ENROLL_TOKEN="$(openssl rand -hex 24)"
-export E2E_PKI E2E_ADMIN_TOKEN E2E_ENROLL_TOKEN
+E2E_AGENT_ID="$AGENT_ID"
+export E2E_PKI E2E_ADMIN_TOKEN E2E_ENROLL_TOKEN E2E_AGENT_ID
 
 log() { echo "==> $*"; }
 fail() { echo "FAIL: $*"; exit 1; }

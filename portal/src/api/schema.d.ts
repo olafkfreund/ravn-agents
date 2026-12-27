@@ -107,6 +107,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/hosts/timeline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_host_timeline"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/knowledge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_knowledge"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/knowledge/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_knowledge"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/remediations/outcomes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_outcomes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/remediations/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_remediation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/topology": {
         parameters: {
             query?: never;
@@ -205,6 +285,92 @@ export interface components {
             /** @description Build version of the control plane. */
             version: string;
         };
+        HostTimeline: {
+            next?: null | components["schemas"]["TimelineCursor"];
+            rows: components["schemas"]["TimelineRow"][];
+        };
+        IssuedStep: {
+            capability: string;
+        } & {
+            [key: string]: unknown;
+        };
+        KnowledgeDetail: {
+            id: string;
+            markdown: string;
+        };
+        KnowledgeSummary: {
+            fault_signature: string;
+            id: string;
+            /** Format: date-time */
+            last_seen: string;
+            template_used: string;
+        };
+        OutcomeCounts: {
+            /** Format: int64 */
+            duration_samples: number;
+            /** Format: double */
+            mean_seconds?: number | null;
+            /** Format: int64 */
+            succeeded: number;
+            /** Format: double */
+            success_fraction?: number | null;
+            template_id?: string | null;
+            /** Format: int64 */
+            total: number;
+        };
+        PortalOutcomes: {
+            /** Format: date-time */
+            end: string;
+            overall: components["schemas"]["OutcomeCounts"];
+            /** Format: date-time */
+            start: string;
+            templates: components["schemas"]["OutcomeCounts"][];
+        };
+        /**
+         * @description Historical proposal detail. Issued capabilities describe the command, while
+         *     only an agent result reports execution.
+         */
+        PortalRecord: {
+            actor?: string | null;
+            /** Format: uuid */
+            agent_id: string;
+            /** Format: uuid */
+            command_id?: string | null;
+            command_state?: string | null;
+            /** Format: date-time */
+            created_at: string;
+            decision: string;
+            /** Format: date-time */
+            decision_at?: string | null;
+            detail?: string | null;
+            effectiveness?: string | null;
+            event?: null | components["schemas"]["StoredEvent"];
+            /** Format: uuid */
+            event_id: string;
+            /** Format: date-time */
+            expires_at?: string | null;
+            /** Format: date-time */
+            finished_at?: string | null;
+            host: string;
+            /** Format: uuid */
+            id: string;
+            issued_steps?: components["schemas"]["IssuedStep"][] | null;
+            observed_state?: string | null;
+            params: {
+                [key: string]: string;
+            };
+            policy_decision?: string | null;
+            rationale: string;
+            rejection_reason?: string | null;
+            result_status?: string | null;
+            risk_tier: string;
+            runbook_url?: string | null;
+            template_id: string;
+            /** Format: int32 */
+            template_version: number;
+            /** Format: date-time */
+            updated_at: string;
+        };
         /** @description Readiness response. */
         Readiness: {
             /**
@@ -243,19 +409,36 @@ export interface components {
              * @description When the control plane ingested it.
              */
             received_at: string;
+            /** @description Changes seen on the host in the hour before this fault (#253); null when not a fault. */
+            recent_changes?: Record<string, never>[] | null;
             severity: string;
             /**
              * Format: uuid
              * @description The operator silence that quieted this event at ingest (#233).
              */
             silenced_by?: string | null;
-            /** @description Changes seen on the host in the hour before this fault (#253); null when not a fault. */
-            recent_changes?: {
-                [key: string]: unknown;
-            }[] | null;
             source: string;
             title: string;
         };
+        TimelineCursor: {
+            /** Format: date-time */
+            before_at: string;
+            /** Format: uuid */
+            before_id: string;
+            before_stream: components["schemas"]["TimelineStream"];
+        };
+        TimelineRow: {
+            /** Format: date-time */
+            at: string;
+            decision?: string | null;
+            /** Format: uuid */
+            id: string;
+            kind: string;
+            source?: string | null;
+            title: string;
+        };
+        /** @enum {string} */
+        TimelineStream: "event" | "proposal";
         /** @description The fleet shaped for the topology diagram. */
         Topology: {
             /** @description Available grouping dimensions (label keys). */
@@ -482,6 +665,257 @@ export interface operations {
             };
             /** @description Unknown event */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_host_timeline: {
+        parameters: {
+            query: {
+                /** @description Exact host. */
+                host: string;
+                /** @description Page size, 1–100 (default 50). */
+                limit?: number | null;
+                before_at?: string | null;
+                before_stream?: null | components["schemas"]["TimelineStream"];
+                before_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostTimeline"];
+                };
+            };
+            /** @description Invalid request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Human role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Read failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    list_knowledge: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KnowledgeSummary"][];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Human role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Read failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_knowledge: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Opaque knowledge entry ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KnowledgeDetail"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Human role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown record */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Read failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_outcomes: {
+        parameters: {
+            query?: {
+                /** @description Proposal creation window in UTC days, 1–90 (default 7). */
+                days?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PortalOutcomes"];
+                };
+            };
+            /** @description Invalid request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Human role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Read failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_remediation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PortalRecord"];
+                };
+            };
+            /** @description Invalid request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Human role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown record */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Read failed */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

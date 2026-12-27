@@ -1,3 +1,5 @@
+import { Link } from "react-router-dom";
+import { RunbookLink } from "./RemediationRecord";
 import { useMemo, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -5,10 +7,6 @@ import {
   getMe,
   listRemediations,
   nextBefore,
-  listTransitions,
-  previewErrorMessage,
-  previewRemediation,
-  capabilityText,
   rejectRemediation,
   remediationErrorMessage,
   type RemediationRecord,
@@ -46,7 +44,7 @@ function ApprovalBadge({ record }: { record: RemediationRecord }) {
           <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
             <path strokeLinecap="round" strokeLinejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
           </svg>
-          Auto-Corrected
+          Auto-approved
         </span>
       );
     } else {
@@ -111,7 +109,7 @@ function ExecutionStatus({ record }: { record: RemediationRecord }) {
             <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-sev-warning opacity-75"></span>
             <span className="relative inline-flex rounded-full h-2 w-2 bg-sev-warning"></span>
           </span>
-          <span className="font-mono">Dispatched to agent, awaiting execution results...</span>
+          <span className="font-mono">No agent result recorded.</span>
         </div>
       );
     }
@@ -126,7 +124,7 @@ function ExecutionStatus({ record }: { record: RemediationRecord }) {
             <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
               <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
             </svg>
-            Corrected Successfully
+            Command succeeded
           </div>
           {result.observed_state && (
             <div className="mt-1 font-mono text-[11px] text-fg-mute">
@@ -203,7 +201,6 @@ export function Remediations() {
   });
 
   const [historyFilter, setHistoryFilter] = useState<"all" | "auto" | "manual" | "rejected">("all");
-  const [selectedRecord, setSelectedRecord] = useState<RemediationRecord | null>(null);
 
   const canDecide = roleQ.data === "admin" || roleQ.data === "operator";
   // The proposal whose approval is recorded and awaits a second approver.
@@ -247,23 +244,11 @@ export function Remediations() {
   const busy = approve.isPending || reject.isPending;
   const actionError = approve.error ?? reject.error;
 
-  const transitionsQ = useQuery({
-    queryKey: ["remediation-transitions", selectedRecord?.proposal.id],
-    queryFn: () => listTransitions(selectedRecord!.proposal.id),
-    enabled: Boolean(selectedRecord),
-  });
-  const previewQ = useQuery({
-    queryKey: ["remediation-preview", selectedRecord?.proposal.id],
-    queryFn: () => previewRemediation(selectedRecord!.proposal.id),
-    // Decided proposals: the steps that ran are in the transitions, not a preview.
-    enabled: Boolean(selectedRecord && isPending(selectedRecord)),
-    retry: false,
-  });
-
   return (
     <div className="space-y-5">
       <div>
         <h2 className="font-display text-2xl font-bold tracking-tight">Remediations</h2>
+        <Link to="/remediations/outcomes" className="text-accent-2 underline">Execution outcomes</Link>
         <p className="text-sm text-fg-mute">
           Proposed self-healing actions. Approve to sign and dispatch a command to the agent.
         </p>
@@ -327,9 +312,9 @@ export function Remediations() {
 
                 <p className="mt-2 text-sm text-fg-dim">{p.rationale}</p>
 
-                {Object.keys(p.params).length > 0 && (
+                {Object.keys(p.params ?? {}).length > 0 && (
                   <div className="mt-2 flex flex-wrap gap-1.5">
-                    {Object.entries(p.params).map(([k, v]) => (
+                    {Object.entries(p.params ?? {}).map(([k, v]) => (
                       <span key={k} className="rounded-full border border-line bg-surface-2 px-1.5 py-0.5 text-[11px]">
                         <span className="text-fg-mute">{k}:</span> <span className="text-accent-2">{v}</span>
                       </span>
@@ -352,13 +337,8 @@ export function Remediations() {
                   >
                     Reject
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedRecord(r)}
-                    className="ml-auto rounded-lg border border-line bg-surface-2 px-3 py-1.5 font-mono text-xs text-fg-mute hover:text-fg transition-colors"
-                  >
-                    Details
-                  </button>
+                  <RunbookLink url={p.runbook_url} />
+                  <Link to={`/remediations/${p.id}`} className="ml-auto rounded-lg border border-line bg-surface-2 px-3 py-1.5 font-mono text-xs text-fg-mute hover:text-fg transition-colors">Details</Link>
                 </div>
                 {awaitingSecond === p.id && (
                   <div className="mt-3 rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm text-fg-mute">
@@ -399,7 +379,7 @@ export function Remediations() {
                     : "text-fg-mute hover:text-fg"
                 }`}
               >
-                Auto-Corrected ({history.filter(r => r.decision.decision === "approved" && r.decision.by.kind === "policy_auto").length}{plus})
+                Auto-approved ({history.filter(r => r.decision.decision === "approved" && r.decision.by.kind === "policy_auto").length}{plus})
               </button>
               <button
                 onClick={() => setHistoryFilter("manual")}
@@ -460,9 +440,9 @@ export function Remediations() {
 
                   <p className="mt-2 text-sm text-fg-dim">{p.rationale}</p>
 
-                  {Object.keys(p.params).length > 0 && (
+                  {Object.keys(p.params ?? {}).length > 0 && (
                     <div className="mt-2 flex flex-wrap gap-1.5">
-                      {Object.entries(p.params).map(([k, v]) => (
+                      {Object.entries(p.params ?? {}).map(([k, v]) => (
                         <span key={k} className="rounded-full border border-line bg-surface-2 px-1.5 py-0.5 text-[11px]">
                           <span className="text-fg-mute">{k}:</span> <span className="text-accent-2">{v}</span>
                         </span>
@@ -474,13 +454,8 @@ export function Remediations() {
                     <div className="flex-1">
                       <ExecutionStatus record={r} />
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedRecord(r)}
-                      className="rounded-lg border border-line bg-surface-2 px-2.5 py-1 font-mono text-xs text-fg-mute hover:text-fg transition-colors"
-                    >
-                      Details
-                    </button>
+                    <RunbookLink url={p.runbook_url} />
+                    <Link to={`/remediations/${p.id}`} className="rounded-lg border border-line bg-surface-2 px-2.5 py-1 font-mono text-xs text-fg-mute hover:text-fg transition-colors">Details</Link>
                   </div>
                 </div>
               );
@@ -502,98 +477,6 @@ export function Remediations() {
         )}
       </section>
 
-      {/* Detail drawer */}
-      {selectedRecord && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={() => setSelectedRecord(null)}>
-          <div
-            className="h-full w-full max-w-md overflow-y-auto border-l border-line bg-surface p-5 shadow-xl space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h3 className="font-display text-lg font-bold">Remediation Details</h3>
-                <p className="font-mono text-xs text-fg-mute">{selectedRecord.proposal.id}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedRecord(null)}
-                className="rounded-lg border border-line bg-surface-2 px-2.5 py-1 font-mono text-xs text-fg-mute hover:text-fg"
-              >
-                Close
-              </button>
-            </div>
-
-            <div className="space-y-1 text-sm">
-              <div className="font-semibold">{selectedRecord.proposal.host}</div>
-              <div className="font-mono text-xs text-fg-mute">
-                {selectedRecord.proposal.template_id}@{selectedRecord.proposal.template_version}
-              </div>
-              <p className="text-fg-dim pt-1">{selectedRecord.proposal.rationale}</p>
-            </div>
-
-            {isPending(selectedRecord) && (
-              <div className="space-y-2 border-t border-line pt-4">
-                <h4 className="font-mono text-[11px] uppercase tracking-[0.14em] text-fg-mute">
-                  Steps approval will sign
-                </h4>
-                {previewQ.isLoading && <p className="text-xs text-fg-mute">Loading steps…</p>}
-                {previewQ.isError && (
-                  <p className="text-xs text-sev-error">{previewErrorMessage(previewQ.error)}</p>
-                )}
-                {previewQ.data && (
-                  <div className="space-y-2 font-mono text-[11px]">
-                    <ol className="list-decimal space-y-1 pl-5 text-fg">
-                      {previewQ.data.steps.map((s, i) => (
-                        <li key={i} className="break-all">{capabilityText(s)}</li>
-                      ))}
-                    </ol>
-                    {previewQ.data.preconditions.map((c, i) => (
-                      <div key={i} className="break-all text-fg-mute">
-                        before: {capabilityText(c.check)} = {c.equals}
-                      </div>
-                    ))}
-                    {previewQ.data.verify && (
-                      <div className="break-all text-fg-mute">
-                        verify: {capabilityText(previewQ.data.verify.check)} = {previewQ.data.verify.equals} within{" "}
-                        {previewQ.data.verify.timeout_s}s
-                      </div>
-                    )}
-                    <div className="text-fg-mute">rollback: {previewQ.data.rollback}</div>
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div className="space-y-2 border-t border-line pt-4">
-              <h4 className="font-mono text-[11px] uppercase tracking-[0.14em] text-fg-mute">
-                Transitions
-              </h4>
-              {transitionsQ.isLoading && <p className="text-xs text-fg-mute">Loading transitions…</p>}
-              {transitionsQ.isError && (
-                <p className="text-xs text-sev-error">{remediationErrorMessage(transitionsQ.error)}</p>
-              )}
-              {transitionsQ.data && transitionsQ.data.length === 0 && (
-                <p className="text-xs text-fg-mute">No transitions recorded.</p>
-              )}
-              {transitionsQ.data && transitionsQ.data.length > 0 && (
-                <ul className="space-y-2">
-                  {transitionsQ.data.map((t) => (
-                    <li key={t.id} className="rounded-lg border border-line bg-surface-2 p-2.5 text-xs space-y-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono font-semibold text-fg">{t.kind}</span>
-                        <span className="font-mono text-[11px] text-fg-mute" title={absoluteTime(t.at)}>
-                          {relativeTime(t.at)}
-                        </span>
-                      </div>
-                      <div className="font-mono text-[11px] text-fg-mute">actor: {t.actor}</div>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

@@ -2542,6 +2542,293 @@ pub async fn list_remediation_records(
     rows.into_iter().map(|r| r.into_record()).collect()
 }
 
+#[derive(Debug, Serialize, FromRow, ToSchema)]
+pub struct OutcomeCounts {
+    pub template_id: Option<String>,
+    pub succeeded: i64,
+    pub total: i64,
+    pub success_fraction: Option<f64>,
+    pub duration_samples: i64,
+    pub mean_seconds: Option<f64>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct PortalOutcomes {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub overall: OutcomeCounts,
+    pub templates: Vec<OutcomeCounts>,
+}
+
+pub async fn portal_outcomes(pool: &PgPool, days: i64) -> anyhow::Result<PortalOutcomes> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    let end: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *tx)
+        .await?;
+    outcomes_between(&mut tx, end - Duration::days(days), end).await
+}
+
+pub(crate) async fn outcomes_between(
+    conn: &mut PgConnection,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> anyhow::Result<PortalOutcomes> {
+    let rows = sqlx::query_as::<_, OutcomeCounts>(
+        "WITH cohort AS (
+            SELECT template_id, result_json->>'status' = 'succeeded' AS success,
+                   EXTRACT(EPOCH FROM ((result_json->>'finished_at')::timestamptz - proposal_created_at)) AS seconds
+            FROM remediation_records
+            WHERE proposal_created_at >= $1 AND proposal_created_at < $2 AND result_json IS NOT NULL
+         )
+         SELECT template_id, count(*) FILTER (WHERE success) AS succeeded, count(*) AS total,
+                (count(*) FILTER (WHERE success))::float8 / nullif(count(*), 0) AS success_fraction,
+                count(*) FILTER (WHERE success AND seconds >= 0) AS duration_samples,
+                (avg(seconds) FILTER (WHERE success AND seconds >= 0))::float8 AS mean_seconds
+         FROM cohort GROUP BY GROUPING SETS ((), (template_id))
+         ORDER BY GROUPING(template_id) DESC, template_id"
+    ).bind(start).bind(end).fetch_all(conn).await?;
+    let mut rows = rows.into_iter();
+    let overall = rows.next().context("missing overall aggregate")?;
+    Ok(PortalOutcomes {
+        start,
+        end,
+        overall,
+        templates: rows.collect(),
+    })
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TimelineStream {
+    Event,
+    Proposal,
+}
+
+#[derive(Clone, Copy, Serialize, ToSchema)]
+pub struct TimelineCursor {
+    pub before_at: DateTime<Utc>,
+    pub before_stream: TimelineStream,
+    pub before_id: Uuid,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct TimelineRow {
+    pub at: DateTime<Utc>,
+    pub id: Uuid,
+    pub kind: String,
+    pub title: String,
+    pub source: Option<String>,
+    pub decision: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct HostTimeline {
+    pub rows: Vec<TimelineRow>,
+    pub next: Option<TimelineCursor>,
+}
+
+pub async fn host_timeline(
+    pool: &PgPool,
+    host: &str,
+    limit: i64,
+    cursor: Option<TimelineCursor>,
+) -> anyhow::Result<HostTimeline> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL statement_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    let mut query = EventQuery {
+        host: Some(host.into()),
+        limit: limit + 1,
+        ..Default::default()
+    };
+    // shortcut: the proposal scan has a 5 s timeout; add (host, proposal_created_at DESC, proposal_id DESC) if scans time out.
+    let mut proposals = sqlx::QueryBuilder::new(
+        "SELECT proposal_created_at, proposal_id, template_id, decision_state FROM remediation_records WHERE host = "
+    );
+    proposals.push_bind(host);
+    if let Some(c) = cursor {
+        match c.before_stream {
+            TimelineStream::Event => {
+                query.before = Some((c.before_at, c.before_id));
+                proposals
+                    .push(" AND proposal_created_at <= ")
+                    .push_bind(c.before_at);
+            }
+            TimelineStream::Proposal => {
+                query.until = Some(c.before_at);
+                proposals
+                    .push(" AND (proposal_created_at, proposal_id) < (")
+                    .push_bind(c.before_at)
+                    .push(", ")
+                    .push_bind(c.before_id)
+                    .push(")");
+            }
+        }
+    }
+    proposals
+        .push(" ORDER BY proposal_created_at DESC, proposal_id DESC LIMIT ")
+        .push_bind(limit + 1);
+    let mut rows: Vec<_> = list_events_on(&mut tx, &query)
+        .await?
+        .into_iter()
+        .map(|e| TimelineRow {
+            at: e.occurred_at,
+            id: e.id,
+            kind: if matches!(e.source.as_str(), "update" | "config_drift") {
+                "change"
+            } else {
+                "event"
+            }
+            .into(),
+            title: e.title,
+            source: Some(e.source),
+            decision: None,
+        })
+        .collect();
+    let items: Vec<(DateTime<Utc>, Uuid, String, String)> =
+        proposals.build_query_as().fetch_all(&mut *tx).await?;
+    rows.extend(
+        items
+            .into_iter()
+            .map(|(at, id, title, decision)| TimelineRow {
+                at,
+                id,
+                kind: "proposal".into(),
+                title,
+                source: None,
+                decision: Some(decision),
+            }),
+    );
+    rows.sort_unstable_by_key(|r| std::cmp::Reverse((r.at, r.source.is_some(), r.id)));
+    let next = if rows.len() > limit as usize {
+        rows.truncate(limit as usize);
+        rows.last().map(|r| TimelineCursor {
+            before_at: r.at,
+            before_id: r.id,
+            before_stream: if r.source.is_some() {
+                TimelineStream::Event
+            } else {
+                TimelineStream::Proposal
+            },
+        })
+    } else {
+        None
+    };
+    Ok(HostTimeline { rows, next })
+}
+
+#[derive(Deserialize, Serialize, ToSchema)]
+pub struct IssuedStep {
+    pub capability: String,
+    #[serde(flatten)]
+    pub args: BTreeMap<String, serde_json::Value>,
+}
+
+/// Historical proposal detail. Issued capabilities describe the command, while
+/// only an agent result reports execution.
+#[derive(Serialize, ToSchema)]
+pub struct PortalRecord {
+    pub id: Uuid,
+    pub event_id: Uuid,
+    pub event: Option<StoredEvent>,
+    pub agent_id: Uuid,
+    pub host: String,
+    pub template_id: String,
+    pub template_version: u32,
+    pub risk_tier: String,
+    pub rationale: String,
+    pub params: BTreeMap<String, String>,
+    pub runbook_url: Option<String>,
+    pub policy_decision: Option<String>,
+    pub decision: String,
+    pub actor: Option<String>,
+    pub decision_at: Option<DateTime<Utc>>,
+    pub rejection_reason: Option<String>,
+    pub command_id: Option<Uuid>,
+    pub issued_steps: Option<Vec<IssuedStep>>,
+    pub command_state: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub result_status: Option<String>,
+    pub detail: Option<String>,
+    pub observed_state: Option<String>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub effectiveness: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pub async fn portal_record(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<PortalRecord>> {
+    #[derive(FromRow)]
+    struct DetailRow {
+        #[sqlx(flatten)]
+        record: RemediationRow,
+        steps: Option<sqlx::types::Json<Vec<IssuedStep>>>,
+        command_state: Option<String>,
+        expires_at: Option<DateTime<Utc>>,
+    }
+    let Some(row) = sqlx::query_as::<_, DetailRow>(&format!(
+        "SELECT r.proposal_id, r.proposal_created_at, r.proposal, r.decision_state, r.decision_json,
+                r.command_id, r.command_signature, r.result_json, r.fault_signature, r.updated_at, {EFFECTIVENESS_SQL}, c.envelope->'steps' AS steps, c.expires_at,
+            CASE WHEN c.command_id IS NULL THEN NULL WHEN c.outcome IS NOT NULL THEN c.outcome
+                 WHEN c.expires_at <= now() THEN 'expired' WHEN c.delivery_count > 0 THEN 'delivered'
+                 ELSE 'queued' END AS command_state
+         FROM remediation_records r LEFT JOIN remediation_commands c ON c.command_id = r.command_id
+         WHERE r.proposal_id = $1"
+    )).bind(id).fetch_optional(pool).await? else { return Ok(None) };
+    let record = row.record.into_record()?;
+    let proposal = record.proposal;
+    let (actor, decision_at, rejection_reason) = match &record.decision {
+        Decision::Pending => (None, None, None),
+        Decision::Approved { by } => (
+            Some(approver(by).to_owned()),
+            match by {
+                ApprovalRef::Human { approved_at, .. } => Some(*approved_at),
+                ApprovalRef::PolicyAuto => None,
+            },
+            None,
+        ),
+        Decision::Rejected { by, at, reason } => (Some(by.clone()), Some(*at), reason.clone()),
+        Decision::Expired { at } => (None, Some(*at), None),
+    };
+    let result = record.result;
+    Ok(Some(PortalRecord {
+        id,
+        event_id: proposal.event_id,
+        event: get_event(pool, proposal.event_id).await?,
+        agent_id: proposal.agent_id.0,
+        host: proposal.host,
+        template_id: proposal.template_id,
+        template_version: proposal.template_version,
+        risk_tier: enum_str(&proposal.risk_tier),
+        rationale: proposal.rationale,
+        params: proposal.params,
+        runbook_url: proposal.runbook_url,
+        policy_decision: proposal.policy_decision,
+        decision: decision_state_tag(&record.decision).into(),
+        actor,
+        decision_at,
+        rejection_reason,
+        command_id: record.command_id,
+        issued_steps: row.steps.map(|s| s.0),
+        command_state: row.command_state,
+        expires_at: row.expires_at,
+        result_status: result.as_ref().map(|r| enum_str(&r.status)),
+        detail: result.as_ref().and_then(|r| r.detail.clone()),
+        observed_state: result.as_ref().and_then(|r| r.observed_state.clone()),
+        finished_at: result.map(|r| r.finished_at),
+        effectiveness: record.effectiveness.map(|e| enum_str(&e)),
+        created_at: proposal.created_at,
+        updated_at: record.updated_at,
+    }))
+}
+
 /// Return the proposal of a record by id (decided or not), or `None`.
 pub async fn remediation_proposal(
     pool: &PgPool,

@@ -333,7 +333,8 @@ async fn stream_events(mut socket: WebSocket, state: AppState) {
 /// The OpenAPI specification for the control plane.
 #[derive(OpenApi)]
 #[openapi(
-    paths(health, ready, list_events, get_event, list_agents, get_agent, put_labels, delete_agent, list_categories, topology),
+    paths(health, ready, list_events, get_event, list_agents, get_agent, put_labels, delete_agent, list_categories, topology,
+        get_remediation, list_knowledge, get_knowledge, get_outcomes, get_host_timeline),
     components(schemas(Health, Readiness, StoredEvent, Agent, CategoryDimension, crate::db::CategoryValue,
         Topology, crate::db::TopologyGroup, crate::db::TopologyNode)),
     info(
@@ -631,6 +632,131 @@ async fn list_remediations(
             .list(limit, params.before, params.pending)
             .await?,
     ))
+}
+
+#[derive(Deserialize, IntoParams)]
+struct TimelineParams {
+    /// Exact host.
+    host: String,
+    /// Page size, 1–100 (default 50).
+    limit: Option<i64>,
+    before_at: Option<DateTime<Utc>>,
+    before_stream: Option<db::TimelineStream>,
+    before_id: Option<Uuid>,
+}
+
+#[utoipa::path(get, path = "/api/hosts/timeline", tag = "hosts",
+    params(TimelineParams),
+    responses((status = 200, body = db::HostTimeline),
+        (status = 400, description = "Invalid request"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Human role required"),
+        (status = 500, description = "Read failed")))]
+async fn get_host_timeline(
+    State(state): State<AppState>,
+    Query(q): Query<TimelineParams>,
+) -> Result<Response, ApiError> {
+    let cursor = match (q.before_at, q.before_stream, q.before_id) {
+        (None, None, None) => None,
+        (Some(before_at), Some(before_stream), Some(before_id)) => Some(db::TimelineCursor {
+            before_at,
+            before_stream,
+            before_id,
+        }),
+        _ => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                "timeline cursor requires at, stream and id",
+            )
+                .into_response())
+        }
+    };
+    let limit = q.limit.unwrap_or(50);
+    if q.host.trim().is_empty() || !(1..=100).contains(&limit) {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            "host required and limit must be between 1 and 100",
+        )
+            .into_response());
+    }
+    Ok(Json(db::host_timeline(&state.pool, &q.host, limit, cursor).await?).into_response())
+}
+
+#[derive(Deserialize, IntoParams)]
+struct OutcomesParams {
+    /// Proposal creation window in UTC days, 1–90 (default 7).
+    days: Option<i64>,
+}
+
+#[utoipa::path(get, path = "/api/remediations/outcomes", tag = "remediations",
+    params(OutcomesParams),
+    responses((status = 200, body = db::PortalOutcomes),
+        (status = 400, description = "Invalid request"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Human role required"),
+        (status = 500, description = "Read failed")))]
+async fn get_outcomes(
+    State(state): State<AppState>,
+    Query(params): Query<OutcomesParams>,
+) -> Result<Response, ApiError> {
+    let days = params.days.unwrap_or(7);
+    if !(1..=90).contains(&days) {
+        return Ok((StatusCode::BAD_REQUEST, "days must be between 1 and 90").into_response());
+    }
+    Ok(Json(db::portal_outcomes(&state.pool, days).await?).into_response())
+}
+
+#[utoipa::path(get, path = "/api/knowledge", tag = "knowledge",
+    responses((status = 200, body = [crate::knowledge::KnowledgeSummary]),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Human role required"),
+        (status = 500, description = "Read failed")))]
+async fn list_knowledge(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::knowledge::KnowledgeSummary>>, ApiError> {
+    Ok(Json(
+        tokio::task::spawn_blocking(move || state.knowledge.summaries()).await??,
+    ))
+}
+
+#[utoipa::path(get, path = "/api/knowledge/{id}", tag = "knowledge",
+    params(("id" = String, Path, description = "Opaque knowledge entry ID")),
+    responses((status = 200, body = crate::knowledge::KnowledgeDetail),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Human role required"),
+        (status = 404, description = "Unknown record"),
+        (status = 500, description = "Read failed")))]
+async fn get_knowledge(
+    State(state): State<AppState>,
+    path: Result<Path<String>, axum::extract::rejection::PathRejection>,
+) -> Result<Response, ApiError> {
+    let Ok(Path(id)) = path else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    Ok(
+        match tokio::task::spawn_blocking(move || state.knowledge.detail(&id)).await?? {
+            Some(entry) => Json(entry).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+    )
+}
+
+#[utoipa::path(get, path = "/api/remediations/{id}", tag = "remediations",
+    params(("id" = Uuid, Path)),
+    responses((status = 200, body = db::PortalRecord),
+        (status = 400, description = "Invalid request"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Human role required"),
+        (status = 404, description = "Unknown record"),
+        (status = 500, description = "Read failed")))]
+async fn get_remediation(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    Ok(match db::portal_record(&state.pool, id).await? {
+        Some(record) => Json(record).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    })
 }
 
 /// Approve a pending remediation (#115): sign a command for the proposal and
@@ -1655,6 +1781,11 @@ pub fn router(state: AppState) -> Router {
         .route("/chat/callback", axum::routing::post(chat_callback))
         .route("/command-keys", get(get_command_keys))
         .route("/api/remediations", get(list_remediations))
+        .route("/api/remediations/{id}", get(get_remediation))
+        .route("/api/knowledge", get(list_knowledge))
+        .route("/api/knowledge/{id}", get(get_knowledge))
+        .route("/api/remediations/outcomes", get(get_outcomes))
+        .route("/api/hosts/timeline", get(get_host_timeline))
         .route(
             "/api/remediations/{id}/approve",
             axum::routing::post(approve_remediation),
@@ -3925,6 +4056,7 @@ mod tests {
         assert_eq!(count("SELECT count(*) FROM remediation_commands").await, 0);
         let pending = state.remediations.list(10, None, true).await.unwrap();
         assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].proposal.policy_decision.as_deref(), Some("auto"));
         let rationale = &pending[0].proposal.rationale;
         assert!(
             rationale.ends_with(&format!("auto-execution held by silence {}", silence.id)),
@@ -5036,6 +5168,8 @@ mod tests {
             host: req.host.clone(),
             template_id: "failed-unit-restart".into(),
             template_version: 1,
+            runbook_url: None,
+            policy_decision: None,
             risk_tier: ravn_core::RiskTier::Safe,
             params: [("unit".into(), "test.service".into())].into(),
             rationale: "agent ownership test".into(),
@@ -5252,6 +5386,8 @@ mod tests {
             host: "store-test".into(),
             template_id: "failed-unit-restart".into(),
             template_version: 1,
+            runbook_url: None,
+            policy_decision: None,
             risk_tier: ravn_core::RiskTier::Safe,
             params: [("unit".into(), "test.service".into())].into(),
             rationale: "store test".into(),
@@ -5783,9 +5919,146 @@ mod tests {
         assert_eq!(role_for("a", None, Some("v")), None);
     }
 
+    const PORTAL_PATHS: [&str; 5] = [
+        "/api/remediations/{id}",
+        "/api/knowledge",
+        "/api/knowledge/{id}",
+        "/api/remediations/outcomes",
+        "/api/hosts/timeline",
+    ];
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn portal_routes_enforce_auth_and_serve_reads() {
+        use crate::remediation::tests as rem;
+        use sha2::{Digest, Sha256};
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        state.agent_lookup = |_, _| Box::pin(async { Ok(Some((Uuid::nil(), "host".into()))) });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("fault.md"), "---\nfault_signature: fault\ntemplate_used: gap\nlast_seen: 2026-01-01T00:00:00Z\n---\nbody").unwrap();
+        state.knowledge = crate::knowledge::KnowledgeBase::open(dir.path().to_str())
+            .unwrap()
+            .into();
+        let p = rem::fault();
+        state
+            .remediations
+            .insert(p.clone(), "fault".into())
+            .await
+            .unwrap();
+        let app = router(state);
+        let knowledge_id = format!("{:x}", Sha256::digest(b"fault.md"));
+        for path in [
+            format!("/api/remediations/{}", p.id),
+            "/api/knowledge".into(),
+            format!("/api/knowledge/{knowledge_id}"),
+            "/api/remediations/outcomes".into(),
+            "/api/hosts/timeline?host=host-1".into(),
+        ] {
+            let no_auth = Request::get(&path).body(Body::empty()).unwrap();
+            assert_eq!(
+                app.clone().oneshot(no_auth).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED,
+                "{path}"
+            );
+            assert_eq!(
+                call(&app, &path, "agent", None).await,
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+            assert_eq!(
+                call(&app, &path, "test-viewer", None).await,
+                StatusCode::OK,
+                "{path}"
+            );
+            assert_eq!(
+                call(&app, &path, "test-admin", Some(serde_json::json!({}))).await,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{path}"
+            );
+        }
+        for path in [
+            format!("/api/remediations/{}", Uuid::nil()),
+            "/api/knowledge/invalid".into(),
+            "/api/knowledge/..%2Foutside".into(),
+            "/api/knowledge/%FF".into(),
+            format!("/api/knowledge/{}", "a".repeat(64)),
+        ] {
+            assert_eq!(
+                call(&app, &path, "test-viewer", None).await,
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        for path in [
+            "/api/remediations/outcomes?days=0",
+            "/api/remediations/outcomes?days=91",
+            "/api/remediations/outcomes?days=x",
+            "/api/hosts/timeline?host=",
+            "/api/hosts/timeline",
+            "/api/hosts/timeline?host=h&limit=101",
+            "/api/hosts/timeline?host=h&limit=0",
+            "/api/hosts/timeline?host=h&before_stream=event",
+            "/api/hosts/timeline?host=h&before_id=bad",
+            "/api/hosts/timeline?host=h&before_stream=change",
+        ] {
+            assert_eq!(
+                call(&app, path, "test-viewer", None).await,
+                StatusCode::BAD_REQUEST,
+                "{path}"
+            );
+        }
+        drop(dir);
+        let request = Request::get("/api/knowledge")
+            .header(AUTHORIZATION, "Bearer test-viewer")
+            .body(Body::empty())
+            .unwrap();
+        let failed = app.oneshot(request).await.unwrap();
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            failed
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            b"internal error"
+        );
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    async fn portal_routes_publish_contract() {
+        let (_, served) = get_json("/openapi.json").await;
+        let checked: serde_json::Value =
+            serde_json::from_str(include_str!("../../../portal/openapi.json")).unwrap();
+        assert_eq!(
+            served, checked,
+            "regenerate the checked-in OpenAPI document"
+        );
+        for path in PORTAL_PATHS {
+            for doc in [&served, &checked] {
+                let op = &doc["paths"][path]["get"];
+                assert!(
+                    op["responses"]["200"]["content"]["application/json"]["schema"].is_object(),
+                    "{path}"
+                );
+                for status in ["401", "403", "500"] {
+                    assert!(op["responses"][status].is_object(), "{path} {status}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn rbac_by_route() {
         use axum::http::Method;
+        for path in PORTAL_PATHS {
+            for role in [Role::Viewer, Role::Operator, Role::Admin] {
+                assert!(authorized(&Method::GET, Some(path), role));
+            }
+        }
         let approve = Some("/api/remediations/{id}/approve");
         let reject = Some("/api/remediations/{id}/reject");
         let admin_only = [
@@ -6286,6 +6559,8 @@ mod tests {
                 host: "list-test".into(),
                 template_id: "failed-unit-restart".into(),
                 template_version: 1,
+                runbook_url: None,
+                policy_decision: None,
                 risk_tier: ravn_core::RiskTier::Safe,
                 params: [("unit".into(), format!("{id}.service"))].into(),
                 rationale: "list test".into(),
@@ -6343,6 +6618,8 @@ mod tests {
                 host: "list-test".into(),
                 template_id: "failed-unit-restart".into(),
                 template_version: 1,
+                runbook_url: None,
+                policy_decision: None,
                 risk_tier: ravn_core::RiskTier::Safe,
                 params: [("unit".into(), format!("{i}.service"))].into(),
                 rationale: "list test".into(),

@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom";
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { setLabels, type Agent, type StoredEvent } from "../lib/api";
@@ -87,6 +88,7 @@ export function AgentDrawer({
               )}
             </div>
             <h2 className="mt-0.5 font-display text-xl font-bold leading-snug">{agent.host}</h2>
+            <Link className="text-sm text-accent-2 underline" to={`/hosts/timeline?host=${encodeURIComponent(agent.host)}`}>Host timeline</Link>
           </div>
           <button
             type="button"

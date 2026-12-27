@@ -77,28 +77,23 @@ impl std::fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
-/// Validate a systemd unit name before it reaches a subprocess argument.
-///
-/// Even though arguments are passed directly (never through a shell), we accept
-/// only the conservative character set systemd unit names use, so nothing
-/// surprising can be smuggled through.
-pub fn is_valid_unit(unit: &str) -> bool {
-    !unit.is_empty()
-        && unit.len() <= 256
-        && unit
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':' | '\\'))
-}
+/// Validate a systemd unit name; lives in `ravn-core` since #247.
+pub use ravn_core::is_valid_unit;
 
 /// The unit a capability targets, if any. `nix_rollback` targets no unit.
 fn capability_unit(cap: &Capability) -> Option<&str> {
     match cap {
         Capability::ResetFailed { unit }
         | Capability::RestartUnit { unit }
-        | Capability::UnitState { unit } => Some(unit),
+        | Capability::UnitState { unit }
+        | Capability::ReloadUnit { unit } => Some(unit),
         Capability::NixRollback
+        | Capability::VacuumJournal { .. }
         | Capability::DeletePod { .. }
         | Capability::RestartDeployment { .. }
+        | Capability::RolloutUndo { .. }
+        | Capability::ScaleDeployment { .. }
+        | Capability::DeploymentState { .. }
         | Capability::PodState { .. } => None,
     }
 }
@@ -111,6 +106,19 @@ fn capability_kube_ids(cap: &Capability) -> Vec<(&'static str, &str)> {
             vec![("namespace", namespace.as_str()), ("pod", pod.as_str())]
         }
         Capability::RestartDeployment {
+            namespace,
+            deployment,
+        }
+        | Capability::RolloutUndo {
+            namespace,
+            deployment,
+        }
+        | Capability::ScaleDeployment {
+            namespace,
+            deployment,
+            ..
+        }
+        | Capability::DeploymentState {
             namespace,
             deployment,
         } => {
@@ -143,6 +151,9 @@ fn envelope_contains_kube_capability(env: &CommandEnvelope) -> bool {
             Capability::DeletePod { .. }
                 | Capability::RestartDeployment { .. }
                 | Capability::PodState { .. }
+                | Capability::RolloutUndo { .. }
+                | Capability::ScaleDeployment { .. }
+                | Capability::DeploymentState { .. }
         )
     };
     env.preconditions.iter().any(|c| is_kube(&c.check))
@@ -210,6 +221,10 @@ pub async fn handle_command(
                     "invalid Kubernetes identifier for {field}: {value:?}"
                 ));
             }
+        }
+        // A signed envelope can still carry an out-of-bounds literal (#247).
+        if let Err(e) = cap.check_bounds() {
+            return reject(e.to_string());
         }
     }
 
@@ -361,6 +376,14 @@ fn run_systemctl_sync(cap: &Capability) -> Result<Option<String>, ExecError> {
             run_ok(&mut systemctl("restart", unit))?;
             Ok(None)
         }
+        Capability::ReloadUnit { unit } => {
+            run_ok(&mut systemctl("reload", unit))?;
+            Ok(None)
+        }
+        Capability::VacuumJournal { max_size_mb } => {
+            run_vacuum(&mut journal_vacuum_cmd(*max_size_mb))?;
+            Ok(None)
+        }
         Capability::UnitState { unit } => {
             let out = systemctl("is-active", unit)
                 .output()
@@ -410,7 +433,46 @@ fn run_systemctl_sync(cap: &Capability) -> Result<Option<String>, ExecError> {
             "PodState ({namespace}/{pod_prefix}) reached systemctl executor — \
              K8s capabilities require an in-cluster executor"
         ))),
+        Capability::RolloutUndo { .. }
+        | Capability::ScaleDeployment { .. }
+        | Capability::DeploymentState { .. } => Err(ExecError(format!(
+            "{cap:?} reached systemctl executor — \
+             K8s capabilities require an in-cluster executor"
+        ))),
     }
+}
+
+/// `journalctl --vacuum-size=<N>M`: fixed arguments, only the bounded integer
+/// comes from the envelope.
+fn journal_vacuum_cmd(max_size_mb: u32) -> std::process::Command {
+    let mut cmd = std::process::Command::new("journalctl");
+    cmd.arg(format!("--vacuum-size={max_size_mb}M"));
+    cmd
+}
+
+/// journalctl logs `Failed to delete …` and can still exit 0 when it cannot
+/// unlink an archived file, so that text on stderr is a failure.
+fn vacuum_stderr_ok(stderr: &str) -> Result<(), ExecError> {
+    match stderr.lines().find(|l| l.contains("Failed to delete")) {
+        Some(line) => Err(ExecError(format!("journal vacuum: {}", line.trim()))),
+        None => Ok(()),
+    }
+}
+
+/// Run a journal vacuum: a non-zero exit or a failed delete is an error.
+fn run_vacuum(cmd: &mut std::process::Command) -> Result<(), ExecError> {
+    let out = cmd
+        .output()
+        .map_err(|e| ExecError(format!("spawning {cmd:?}: {e}")))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(ExecError(format!(
+            "{cmd:?} exited {}: {}",
+            out.status,
+            stderr.trim()
+        )));
+    }
+    vacuum_stderr_ok(&stderr)
 }
 
 fn run_ok(cmd: &mut std::process::Command) -> Result<(), ExecError> {
@@ -1040,6 +1102,124 @@ mod tests {
         };
         sign_envelope(key, &mut env);
         env
+    }
+
+    /// A signed envelope that runs `steps` only.
+    fn signed_steps_envelope(key: &SigningKey, steps: Vec<Capability>) -> CommandEnvelope {
+        let mut env = signed_kube_pod_restart_envelope(key, "payments", "api");
+        env.steps = steps;
+        env.sig = None;
+        sign_envelope(key, &mut env);
+        env
+    }
+
+    #[tokio::test]
+    async fn out_of_bounds_scale_rejected_before_steps() {
+        let key = generate_signing_key();
+        for steps in [
+            vec![Capability::ScaleDeployment {
+                namespace: "payments".into(),
+                deployment: "api".into(),
+                replicas: 0,
+            }],
+            vec![Capability::ScaleDeployment {
+                namespace: "payments".into(),
+                deployment: "api".into(),
+                replicas: 21,
+            }],
+            vec![Capability::VacuumJournal { max_size_mb: 100 }],
+        ] {
+            let env = signed_steps_envelope(&key, steps);
+            let exec = MockExecutor::new("active");
+            let result = handle_command(&exec, &ring_of(&key), &env).await;
+            assert_eq!(result.status, ActionStatus::Rejected, "{result:?}");
+            assert!(exec.ran.lock().unwrap().is_empty(), "no step may run");
+        }
+    }
+
+    #[test]
+    fn journal_vacuum_cmd_is_fixed_argv() {
+        let cmd = journal_vacuum_cmd(512);
+        assert_eq!(cmd.get_program(), "journalctl");
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            vec!["--vacuum-size=512M"]
+        );
+        let reload = systemctl("reload", "nginx.service");
+        assert_eq!(
+            reload.get_args().collect::<Vec<_>>(),
+            vec!["reload", "--", "nginx.service"]
+        );
+    }
+
+    #[test]
+    fn vacuum_stderr_guard() {
+        vacuum_stderr_ok("Vacuuming done, freed 0B of archived journals from /var/log/journal.")
+            .unwrap();
+        let err = vacuum_stderr_ok(
+            "Failed to delete archived journal /var/log/journal/x/system@y.journal: Read-only file system",
+        )
+        .unwrap_err();
+        assert!(err.0.contains("Read-only file system"), "{err}");
+    }
+
+    #[test]
+    fn run_vacuum_fails_on_failed_delete_with_exit_zero() {
+        let sh = |script: &str| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg("-c").arg(script);
+            cmd
+        };
+        run_vacuum(&mut sh("echo 'Vacuuming done' >&2")).unwrap();
+        let err = run_vacuum(&mut sh(
+            "echo 'Failed to delete x: Read-only file system' >&2",
+        ))
+        .unwrap_err();
+        assert!(err.0.contains("Failed to delete"), "{err}");
+        assert!(run_vacuum(&mut sh("exit 1")).is_err());
+    }
+
+    #[tokio::test]
+    async fn bad_reload_unit_rejected_before_steps() {
+        let key = generate_signing_key();
+        let env = signed_steps_envelope(
+            &key,
+            vec![Capability::ReloadUnit {
+                unit: "-x;rm".into(),
+            }],
+        );
+        let exec = MockExecutor::new("active");
+        let result = handle_command(&exec, &ring_of(&key), &env).await;
+        assert_eq!(result.status, ActionStatus::Rejected);
+        assert!(exec.ran.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn host_actuator_guard_flags_new_kube_capabilities() {
+        let key = generate_signing_key();
+        for step in [
+            Capability::RolloutUndo {
+                namespace: "ns".into(),
+                deployment: "web".into(),
+            },
+            Capability::ScaleDeployment {
+                namespace: "ns".into(),
+                deployment: "web".into(),
+                replicas: 2,
+            },
+            Capability::DeploymentState {
+                namespace: "ns".into(),
+                deployment: "web".into(),
+            },
+        ] {
+            assert!(envelope_contains_kube_capability(&signed_steps_envelope(
+                &key,
+                vec![step]
+            )));
+        }
+        let host =
+            signed_steps_envelope(&key, vec![Capability::VacuumJournal { max_size_mb: 512 }]);
+        assert!(!envelope_contains_kube_capability(&host));
     }
 
     #[tokio::test]

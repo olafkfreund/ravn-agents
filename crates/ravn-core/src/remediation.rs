@@ -85,7 +85,46 @@ pub enum Capability {
         /// Pod name or name-prefix to match. May be a `{{param}}` placeholder.
         pod_prefix: String,
     },
+    /// Undo a Deployment's rollout to the previous revision (as
+    /// `kubectl rollout undo`), with an optimistic lock on the read (#247).
+    RolloutUndo {
+        /// Kubernetes namespace of the Deployment.
+        namespace: String,
+        /// Deployment name. May be a `{{param}}` placeholder.
+        deployment: String,
+    },
+    /// Raise a Deployment's replica count to `replicas` (1 to
+    /// [`MAX_SCALE_REPLICAS`]). Never lowers it (#247).
+    ScaleDeployment {
+        /// Kubernetes namespace of the Deployment.
+        namespace: String,
+        /// Deployment name. May be a `{{param}}` placeholder.
+        deployment: String,
+        /// Target replica count; a TOML literal, never a placeholder.
+        replicas: u32,
+    },
+    /// Read-only: a Deployment's rollout state as `kubectl rollout status`
+    /// reads it: `Progressing`, `ProgressDeadlineExceeded` or `Available`.
+    DeploymentState {
+        /// Kubernetes namespace of the Deployment.
+        namespace: String,
+        /// Deployment name. May be a `{{param}}` placeholder.
+        deployment: String,
+    },
+
+    // ── Host capabilities added in #247 ─────────────────────────────────────
+    /// Reload a systemd unit (`systemctl reload`).
+    ReloadUnit { unit: String },
+    /// Vacuum archived journal files down to `max_size_mb` (at least
+    /// [`MIN_JOURNAL_VACUUM_MB`]).
+    VacuumJournal { max_size_mb: u32 },
 }
+
+/// The most replicas `scale_deployment` may ask for (#247).
+pub const MAX_SCALE_REPLICAS: u32 = 20;
+
+/// The smallest journal size `vacuum_journal` may shrink to, in MB (#247).
+pub const MIN_JOURNAL_VACUUM_MB: u32 = 256;
 
 impl Capability {
     /// Whether this capability only observes (never mutates) host state. Used to
@@ -93,14 +132,57 @@ impl Capability {
     pub fn is_read_only(&self) -> bool {
         matches!(
             self,
-            Capability::UnitState { .. } | Capability::PodState { .. }
+            Capability::UnitState { .. }
+                | Capability::PodState { .. }
+                | Capability::DeploymentState { .. }
         )
+    }
+
+    /// Reject a numeric field outside its bound (#247). Integers are TOML
+    /// literals, so this runs at template load, at render and in the actuator.
+    pub fn check_bounds(&self) -> Result<(), RenderError> {
+        let out = |field: &str, value: u32| {
+            Err(RenderError::OutOfBounds {
+                field: field.into(),
+                value: value.into(),
+            })
+        };
+        match self {
+            Capability::ScaleDeployment { replicas, .. }
+                if !(1..=MAX_SCALE_REPLICAS).contains(replicas) =>
+            {
+                out("replicas", *replicas)
+            }
+            Capability::VacuumJournal { max_size_mb } if *max_size_mb < MIN_JOURNAL_VACUUM_MB => {
+                out("max_size_mb", *max_size_mb)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The lowest risk tier a template using this capability may declare
+    /// (#247). Exhaustive, so a new variant must choose its floor.
+    pub fn min_risk_tier(&self) -> RiskTier {
+        match self {
+            Capability::ResetFailed { .. }
+            | Capability::RestartUnit { .. }
+            | Capability::UnitState { .. }
+            | Capability::NixRollback
+            | Capability::DeletePod { .. }
+            | Capability::RestartDeployment { .. }
+            | Capability::PodState { .. }
+            | Capability::DeploymentState { .. } => RiskTier::Safe,
+            Capability::RolloutUndo { .. }
+            | Capability::ScaleDeployment { .. }
+            | Capability::ReloadUnit { .. } => RiskTier::Guarded,
+            Capability::VacuumJournal { .. } => RiskTier::Dangerous,
+        }
     }
 
     /// Resolve `{{param}}` placeholders in this capability's string fields against
     /// `values`, returning a concrete capability with no placeholders left.
     pub fn resolve(&self, values: &BTreeMap<String, String>) -> Result<Capability, RenderError> {
-        Ok(match self {
+        let resolved = match self {
             Capability::ResetFailed { unit } => Capability::ResetFailed {
                 unit: resolve_str(unit, values)?,
             },
@@ -162,8 +244,83 @@ impl Capability {
                     pod_prefix: pp,
                 }
             }
-        })
+            Capability::RolloutUndo {
+                namespace,
+                deployment,
+            } => {
+                let (namespace, deployment) = resolve_ns_deployment(namespace, deployment, values)?;
+                Capability::RolloutUndo {
+                    namespace,
+                    deployment,
+                }
+            }
+            Capability::ScaleDeployment {
+                namespace,
+                deployment,
+                replicas,
+            } => {
+                let (namespace, deployment) = resolve_ns_deployment(namespace, deployment, values)?;
+                Capability::ScaleDeployment {
+                    namespace,
+                    deployment,
+                    replicas: *replicas,
+                }
+            }
+            Capability::DeploymentState {
+                namespace,
+                deployment,
+            } => {
+                let (namespace, deployment) = resolve_ns_deployment(namespace, deployment, values)?;
+                Capability::DeploymentState {
+                    namespace,
+                    deployment,
+                }
+            }
+            Capability::ReloadUnit { unit } => {
+                let unit = resolve_str(unit, values)?;
+                if !is_valid_unit(&unit) {
+                    return Err(RenderError::InvalidUnit(unit));
+                }
+                Capability::ReloadUnit { unit }
+            }
+            Capability::VacuumJournal { max_size_mb } => Capability::VacuumJournal {
+                max_size_mb: *max_size_mb,
+            },
+        };
+        resolved.check_bounds()?;
+        Ok(resolved)
     }
+}
+
+/// Resolve and check a (namespace, deployment) pair, as `RestartDeployment` does.
+fn resolve_ns_deployment(
+    namespace: &str,
+    deployment: &str,
+    values: &BTreeMap<String, String>,
+) -> Result<(String, String), RenderError> {
+    let ns = resolve_str(namespace, values)?;
+    let dep = resolve_str(deployment, values)?;
+    if !is_valid_k8s_label(&ns) {
+        return Err(RenderError::InvalidKubeIdentifier("namespace".into(), ns));
+    }
+    if !is_valid_k8s_label(&dep) {
+        return Err(RenderError::InvalidKubeIdentifier("deployment".into(), dep));
+    }
+    Ok((ns, dep))
+}
+
+/// Validate a systemd unit name before it reaches a subprocess argument.
+///
+/// Even though arguments are passed directly (never through a shell), we accept
+/// only the conservative character set systemd unit names use, so nothing
+/// surprising can be smuggled through. Moved here from the actuator (#247) so
+/// rendering can reject a bad `reload_unit` name too.
+pub fn is_valid_unit(unit: &str) -> bool {
+    !unit.is_empty()
+        && unit.len() <= 256
+        && unit
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':' | '\\'))
 }
 
 /// A read-only check plus the value it must equal — used for preconditions
@@ -361,6 +518,24 @@ impl Template {
         if self.steps.is_empty() {
             return Err(TemplateError::NoSteps);
         }
+        for step in &self.steps {
+            step.check_bounds()
+                .map_err(|e| TemplateError::OutOfBounds(e.to_string()))?;
+        }
+        // Each capability has a floor (#247): a template cannot mark a
+        // destructive step `safe` and so let a policy run it automatically.
+        let floor = self
+            .steps
+            .iter()
+            .map(Capability::min_risk_tier)
+            .max()
+            .unwrap_or(RiskTier::Safe);
+        if self.risk_tier < floor {
+            return Err(TemplateError::RiskTierBelowFloor {
+                tier: self.risk_tier,
+                floor,
+            });
+        }
         Ok(())
     }
 }
@@ -375,6 +550,10 @@ pub enum TemplateError {
     NonReadOnlyCheck,
     /// The template declared no steps to run.
     NoSteps,
+    /// A step's numeric field is outside its bound (#247).
+    OutOfBounds(String),
+    /// The template's tier is below the floor of one of its steps (#247).
+    RiskTierBelowFloor { tier: RiskTier, floor: RiskTier },
 }
 
 impl std::fmt::Display for TemplateError {
@@ -391,6 +570,11 @@ impl std::fmt::Display for TemplateError {
                 )
             }
             TemplateError::NoSteps => write!(f, "template declares no steps"),
+            TemplateError::OutOfBounds(e) => write!(f, "{e}"),
+            TemplateError::RiskTierBelowFloor { tier, floor } => write!(
+                f,
+                "risk_tier {tier:?} is below the floor {floor:?} of a step's capability"
+            ),
         }
     }
 }
@@ -475,6 +659,10 @@ pub enum RenderError {
     /// A Kubernetes identifier (namespace, pod, deployment name) failed RFC 1123
     /// DNS-label validation. The tuple is `(field_name, invalid_value)`.
     InvalidKubeIdentifier(String, String),
+    /// A numeric field is outside its bound (#247).
+    OutOfBounds { field: String, value: u64 },
+    /// A systemd unit name failed [`is_valid_unit`] (#247).
+    InvalidUnit(String),
 }
 
 impl std::fmt::Display for RenderError {
@@ -489,6 +677,12 @@ impl std::fmt::Display for RenderError {
                  (must be an RFC 1123 DNS label: 1–63 lowercase alphanumeric or '-' chars, \
                  start and end with alphanumeric)"
             ),
+            RenderError::OutOfBounds { field, value } => write!(
+                f,
+                "{field} = {value} is out of bounds (replicas 1..={MAX_SCALE_REPLICAS}, \
+                 max_size_mb >= {MIN_JOURNAL_VACUUM_MB})"
+            ),
+            RenderError::InvalidUnit(unit) => write!(f, "invalid systemd unit name: {unit:?}"),
         }
     }
 }
@@ -524,9 +718,10 @@ fn placeholders_in_capability(cap: &Capability) -> Vec<String> {
     match cap {
         Capability::ResetFailed { unit }
         | Capability::RestartUnit { unit }
-        | Capability::UnitState { unit } => placeholders_in_str(unit),
+        | Capability::UnitState { unit }
+        | Capability::ReloadUnit { unit } => placeholders_in_str(unit),
         // No string fields, so no placeholders.
-        Capability::NixRollback => Vec::new(),
+        Capability::NixRollback | Capability::VacuumJournal { .. } => Vec::new(),
         // K8s capabilities — collect from all string fields.
         Capability::DeletePod { namespace, pod } => {
             let mut v = placeholders_in_str(namespace);
@@ -534,6 +729,19 @@ fn placeholders_in_capability(cap: &Capability) -> Vec<String> {
             v
         }
         Capability::RestartDeployment {
+            namespace,
+            deployment,
+        }
+        | Capability::RolloutUndo {
+            namespace,
+            deployment,
+        }
+        | Capability::ScaleDeployment {
+            namespace,
+            deployment,
+            ..
+        }
+        | Capability::DeploymentState {
             namespace,
             deployment,
         } => {
@@ -1226,6 +1434,203 @@ mod tests {
         let tpl: Template = toml::from_str(template_src).expect("parse");
         tpl.validate().expect("template must be valid");
         assert_eq!(tpl.id, "k8s-pod-restart");
+    }
+
+    fn floor_template(tier: &str, step: &str) -> Template {
+        let src = format!(
+            r#"
+            id = "floor"
+            version = 1
+            title = "floor"
+            risk_tier = "{tier}"
+            [match]
+            source = "host_check"
+            [[steps]]
+            {step}
+        "#
+        );
+        toml::from_str(&src).expect("parse")
+    }
+
+    #[test]
+    fn risk_floor_rejects_safe_vacuum() {
+        let tpl = floor_template(
+            "safe",
+            r#"capability = "vacuum_journal"
+            max_size_mb = 512"#,
+        );
+        assert_eq!(
+            tpl.validate(),
+            Err(TemplateError::RiskTierBelowFloor {
+                tier: RiskTier::Safe,
+                floor: RiskTier::Dangerous
+            })
+        );
+    }
+
+    #[test]
+    fn risk_floor_rollout_undo_needs_guarded() {
+        let step = r#"capability = "rollout_undo"
+            namespace = "ns"
+            deployment = "web""#;
+        assert!(matches!(
+            floor_template("safe", step).validate(),
+            Err(TemplateError::RiskTierBelowFloor { .. })
+        ));
+        floor_template("guarded", step).validate().unwrap();
+        // Existing capabilities keep a `safe` floor.
+        floor_template(
+            "safe",
+            r#"capability = "restart_unit"
+            unit = "nginx.service""#,
+        )
+        .validate()
+        .unwrap();
+    }
+
+    #[test]
+    fn new_capability_floors() {
+        let (ns, dep) = (String::from("ns"), String::from("web"));
+        for (cap, floor) in [
+            (
+                Capability::RolloutUndo {
+                    namespace: ns.clone(),
+                    deployment: dep.clone(),
+                },
+                RiskTier::Guarded,
+            ),
+            (
+                Capability::ScaleDeployment {
+                    namespace: ns.clone(),
+                    deployment: dep.clone(),
+                    replicas: 2,
+                },
+                RiskTier::Guarded,
+            ),
+            (
+                Capability::ReloadUnit {
+                    unit: "nginx.service".into(),
+                },
+                RiskTier::Guarded,
+            ),
+            (
+                Capability::VacuumJournal { max_size_mb: 512 },
+                RiskTier::Dangerous,
+            ),
+            // Read-only verify check.
+            (
+                Capability::DeploymentState {
+                    namespace: ns.clone(),
+                    deployment: dep.clone(),
+                },
+                RiskTier::Safe,
+            ),
+        ] {
+            assert_eq!(cap.min_risk_tier(), floor, "{cap:?}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_out_of_bounds_literal() {
+        let tpl = floor_template(
+            "guarded",
+            r#"capability = "scale_deployment"
+            namespace = "ns"
+            deployment = "web"
+            replicas = 21"#,
+        );
+        assert!(matches!(tpl.validate(), Err(TemplateError::OutOfBounds(_))));
+    }
+
+    #[test]
+    fn check_bounds_edges() {
+        let scale = |replicas| Capability::ScaleDeployment {
+            namespace: "ns".into(),
+            deployment: "web".into(),
+            replicas,
+        };
+        let vacuum = |max_size_mb| Capability::VacuumJournal { max_size_mb };
+        for bad in [scale(0), scale(21), vacuum(255)] {
+            assert!(
+                matches!(bad.check_bounds(), Err(RenderError::OutOfBounds { .. })),
+                "{bad:?}"
+            );
+            assert!(bad.resolve(&BTreeMap::new()).is_err(), "{bad:?}");
+        }
+        for ok in [scale(1), scale(20), vacuum(256)] {
+            ok.check_bounds().unwrap();
+        }
+    }
+
+    #[test]
+    fn new_capabilities_round_trip_through_toml() {
+        #[derive(Serialize, Deserialize)]
+        struct W {
+            c: Capability,
+        }
+        for c in [
+            Capability::RolloutUndo {
+                namespace: "ns".into(),
+                deployment: "web".into(),
+            },
+            Capability::ScaleDeployment {
+                namespace: "ns".into(),
+                deployment: "web".into(),
+                replicas: 3,
+            },
+            Capability::DeploymentState {
+                namespace: "ns".into(),
+                deployment: "web".into(),
+            },
+            Capability::ReloadUnit {
+                unit: "nginx.service".into(),
+            },
+            Capability::VacuumJournal { max_size_mb: 512 },
+        ] {
+            let text = toml::to_string(&W { c: c.clone() }).unwrap();
+            let back: W = toml::from_str(&text).unwrap();
+            assert_eq!(back.c, c, "{text}");
+        }
+    }
+
+    #[test]
+    fn resolve_rejects_bad_deployment_and_unit_names() {
+        let mut v = BTreeMap::new();
+        v.insert("d".to_string(), "MyApp".to_string());
+        v.insert("u".to_string(), "-x;rm".to_string());
+        let undo = Capability::RolloutUndo {
+            namespace: "ns".into(),
+            deployment: "{{d}}".into(),
+        };
+        assert!(matches!(
+            undo.resolve(&v),
+            Err(RenderError::InvalidKubeIdentifier(..))
+        ));
+        let reload = Capability::ReloadUnit {
+            unit: "{{u}}".into(),
+        };
+        assert_eq!(
+            reload.resolve(&v),
+            Err(RenderError::InvalidUnit("-x;rm".into()))
+        );
+        v.insert("u".to_string(), "nginx.service".to_string());
+        assert_eq!(
+            reload.resolve(&v).unwrap(),
+            Capability::ReloadUnit {
+                unit: "nginx.service".into()
+            }
+        );
+    }
+
+    #[test]
+    fn deployment_state_is_read_only_new_actions_are_not() {
+        assert!(Capability::DeploymentState {
+            namespace: "ns".into(),
+            deployment: "web".into()
+        }
+        .is_read_only());
+        assert!(!Capability::ReloadUnit { unit: "a".into() }.is_read_only());
+        assert!(!Capability::VacuumJournal { max_size_mb: 512 }.is_read_only());
     }
 
     #[test]

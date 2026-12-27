@@ -28,6 +28,11 @@ sandbox:
   (`IPAddressDeny=any` + `IPAddressAllow=localhost`).
 - The agent gets just `systemd-journal` supplementary group access for the
   journald/auth taps — nothing more.
+- The remediation actuator (`ravn-actuator`) runs as root under
+  `ProtectSystem=strict` with no network. Besides its own state and runtime
+  directories it may write only `/var/log/journal` and `/run/log/journal`
+  (`ReadWritePaths`), so the typed `vacuum_journal` capability can delete
+  archived journal files (#247).
 
 ### Secret handling
 
@@ -48,7 +53,8 @@ sandbox:
   Secret **cluster-wide** (both grants are ClusterRoles, even with
   `RAVN_K8S_NAMESPACE` set). It requests only TLS Secrets, parses only
   `tls.crt` and never logs or sends Secret data. The optional executor may
-  `get`, `list` and `delete` pods and `get` and `patch` deployments. The Helm chart
+  `get`, `list` and `delete` pods, `get` and `patch` deployments, `get` and
+  `list` replicasets, and `get` and `patch` `deployments/scale` (#247). The Helm chart
   (`executor.enabled=true`) grants this **cluster-wide** through a ClusterRole,
   `kube-system` included; the raw manifests in `k8s/rbac/executor-rbac.yaml`
   grant it per namespace through Roles.

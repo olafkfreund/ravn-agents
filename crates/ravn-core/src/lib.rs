@@ -29,10 +29,11 @@ pub use payload::{
 };
 pub use redact::redact;
 pub use remediation::{
-    is_valid_k8s_label, is_valid_k8s_subdomain, ActionResult, ActionStatus, ApprovalRef,
-    Capability, CommandEnvelope, Condition, Decision, Effectiveness, MatchOp, Matcher, ParamType,
-    ParameterSpec, RemediationProposal, RemediationRecord, RenderError, RiskTier, Rollback,
-    Template, TemplateError, TemplateMatch, Verify,
+    is_valid_k8s_label, is_valid_k8s_subdomain, is_valid_unit, ActionResult, ActionStatus,
+    ApprovalRef, Capability, CommandEnvelope, Condition, Decision, Effectiveness, MatchOp, Matcher,
+    ParamType, ParameterSpec, RemediationProposal, RemediationRecord, RenderError, RiskTier,
+    Rollback, Template, TemplateError, TemplateMatch, Verify, MAX_SCALE_REPLICAS,
+    MIN_JOURNAL_VACUUM_MB,
 };
 
 /// Crate version, surfaced so the agent and server can report a build identity.

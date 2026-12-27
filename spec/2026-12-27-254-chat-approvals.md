@@ -46,7 +46,7 @@ use needs a row anyway, and a row needs no signing key.
 
 ### D3. One table, one migration
 
-`crates/ravn-server/migrations/0018_chat_tokens.sql`:
+`crates/ravn-server/migrations/0019_chat_tokens.sql`:
 
 ```sql
 -- Single-use chat approval tokens (#254). Only the SHA-256 of a token is stored.

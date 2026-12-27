@@ -15,7 +15,8 @@ files:
   - intent/2026-12-27-254-chat-approvals.md
   - spec/2026-12-27-254-chat-approvals.md
   - plan/2026-12-27-254-chat-approvals.md
-  - crates/ravn-server/migrations/0018_chat_tokens.sql
+  - crates/ravn-server/migrations/0019_chat_tokens.sql
+  - scripts/backup-restore-check.sh   # seed chat_tokens (agy-plan r1 F2)
   - crates/ravn-server/src/db.rs
   - crates/ravn-server/src/notify.rs
   - crates/ravn-server/src/api.rs         # approve_as/reject_as, the callback route, live tests
@@ -50,7 +51,7 @@ open). Commands and output are in the intent.
 - **D2. Token.** `ravn_crypto::new_agent_token()` (256-bit `OsRng`, 64 hex);
   stored only as `ravn_crypto::agent_token_hash` (SHA-256). No HMAC or
   Ed25519 signature: the row carries the binding (spec, alternatives).
-- **D3. Table.** Migration `0018_chat_tokens.sql` (exact SQL in step 1);
+- **D3. Table.** Migration `0019_chat_tokens.sql` (exact SQL in step 1);
   `CHAT_TOKEN_TTL_SECS = 900`; rows expired over a day ago are deleted at
   each mint.
 - **D4. Minting in the delivery worker**, only for `Kind::Proposal` to a sink
@@ -91,7 +92,7 @@ open). Commands and output are in the intent.
 | Outcome | Proven by | When |
 |---|---|---|
 | O1 with the feature not configured, notifications are unchanged and the callback answers 404 without a database lookup | `cargo test -p ravn-server --bin ravn-server -- notify::tests::chat_off_sends_no_actions`; live `chat_callback_off_is_404` | pre-merge |
-| O2 a proposal notification to a sink with an approver carries Approve and Reject; a sink without one carries none; only digests are stored and no token is logged | unit `chat_config_is_checked`, `ntfy_carries_actions`, `webhook_carries_callback`, `unmapped_sink_gets_no_actions`; live `mint_stores_only_digests` | pre-merge |
+| O2 a proposal notification to a sink with an approver carries Approve and Reject; a sink without one carries none; only digests are stored and no token is logged | unit `chat_config_is_checked`, `ntfy_carries_actions`, `webhook_carries_callback`, `unmapped_sink_gets_no_actions`; live `mint_stores_only_digests`, `run_mints_only_for_proposals` | pre-merge |
 | O3 a valid callback decides its proposal exactly once as `chat:<approver>`; reused, expired, unknown or mismatched tokens change nothing; one of concurrent uses succeeds | live `chat_callback_approves_once`, `chat_callback_rejects`, `chat_token_expired_or_unknown`, `chat_token_bound_to_record`, `chat_token_single_use_concurrent` | pre-merge |
 | O4 every portal check applies, and a chat approval is never one of the two approvals | live `chat_callback_respects_freeze`, `chat_callback_respects_expiry`, `chat_cannot_be_a_second_approver`; the existing approve and rbac tests pass unchanged | pre-merge |
 | O5 unauthenticated callers are throttled and a malformed body is refused before any database lookup | live `chat_callback_bad_body_and_throttle` | pre-merge |
@@ -107,7 +108,7 @@ of them in one session. Live tests follow the existing pattern
 the `api.rs` tests module, which has those helpers.
 
 1. Token store: migration and two database functions.
-   - New `crates/ravn-server/migrations/0018_chat_tokens.sql`:
+   - New `crates/ravn-server/migrations/0019_chat_tokens.sql`:
 
      ```sql
      -- Single-use chat approval tokens (#254). Only the SHA-256 of a token is stored.
@@ -137,12 +138,15 @@ the `api.rs` tests module, which has those helpers.
      proposal → two rows whose `token_hash` equals
      `agent_token_hash(token)` and no column equals either token; a decided
      proposal → `None`, no row) fails to compile before the functions exist.
-   → verify by `cargo test -p ravn-server --bin ravn-server -- --include-ignored mint_stores_only_digests`
+   - `scripts/backup-restore-check.sh`: seed two `chat_tokens` rows joined to
+     sample `remediation_records`, next to the other seeds, or the check
+     fails with `no sample rows in: chat_tokens`.
+   → verify by `cargo test -p ravn-server --bin ravn-server -- --include-ignored mint_stores_only_digests` and `scripts/backup-restore-check.sh` → PASS
    Deps: none
    Traps: compare `proposal_created_at` only in SQL against the stored
    column, never a chrono value from `proposal_json` (precision differs).
    No foreign key to the partitioned `remediation_records`. Never log or
-   `format!` a token into an error. Next free migration number is 0018
+   `format!` a token into an error. Next free migration number is 0019 (0016-0018 are #255, #253, #252)
    (`ls crates/ravn-server/migrations`); `audit.rs:323` and
    `remediation.rs:1844` build migrators from the same directory, so their
    tests must still pass.
@@ -174,7 +178,11 @@ the `api.rs` tests module, which has those helpers.
      `unmapped_sink_gets_no_actions`, `chat_off_sends_no_actions`, using the
      `capture` listener (`:438-460`); the actions tests call `deliver`
      directly with fixed test tokens.
-   → verify by `cargo test -p ravn-server --bin ravn-server -- notify::tests`
+   - Live test `run_mints_only_for_proposals`: drive `notify::run` with a
+     scratch `PgPool` and two sinks (one with `approver`, one without);
+     a `Kind::Proposal` mints exactly one token pair for the approver sink
+     and none for the other; a `Kind::Event` mints none.
+   → verify by `cargo test -p ravn-server --bin ravn-server -- notify::tests` and `cargo test -p ravn-server --bin ravn-server -- --include-ignored run_mints_only_for_proposals`
    Deps: 1
    Traps: `Sink` must stay without `Debug`/`Display`; keep
    `without_url()` on transport errors; TOML errors keep the
@@ -242,7 +250,7 @@ the `api.rs` tests module, which has those helpers.
    - `docs/architecture.md` "Output / alerting" (`:222-231`): one paragraph
      on chat approvals (D1, D6, D8).
    - `docs/upgrading.md`: a newest-first section "Approve or reject from
-     chat (#254)": migration 0018 runs at start; nothing changes until
+     chat (#254)": migration 0019 runs at start; nothing changes until
      `chat_callback_url` and `approver` are set; expose `POST /chat/callback`
      through the proxy only if used; rollback note.
    - `docs/roadmap.md:152-156`: ChatOps approvals shipped for ntfy and
@@ -271,6 +279,7 @@ export DATABASE_URL=postgres://ravn:ravn@127.0.0.1:55254/ravn
 cargo fmt --all --check
 cargo clippy -p ravn-server --all-targets -- -D warnings
 cargo test -p ravn-server -- --include-ignored     # all pass
+scripts/backup-restore-check.sh                    # PASS
 docker rm -f ravn254-pg
 ```
 
@@ -284,7 +293,7 @@ other approval.
 To remove it, revert the merge commit. The table is inert for the old code.
 An older binary refuses to start on an applied migration it does not know:
 keep the migration file when reverting, or drop the table and its row with
-`DROP TABLE chat_tokens; DELETE FROM _sqlx_migrations WHERE version = 18;`.
+`DROP TABLE chat_tokens; DELETE FROM _sqlx_migrations WHERE version = 19;`.
 
 ## Deviations
 
@@ -296,4 +305,7 @@ None yet.
 
 ## Review triage
 
-None yet.
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 [blocker] migration 0018 collides with #252 => fixed (plan and spec: `0019_chat_tokens.sql`, rollback `version = 19`)
+- agy-plan r1 F2 [blocker] new `chat_tokens` table not seeded in `scripts/backup-restore-check.sh` => fixed (plan step 1 and `## Tests`, `files:`)
+- agy-plan r1 F3 the delivery worker's minting path is never tested end to end => fixed (plan step 2: live test `run_mints_only_for_proposals`; O2 row)

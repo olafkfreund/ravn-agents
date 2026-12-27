@@ -12,6 +12,7 @@ const NAV: NavItem[] = [
   { to: "/agents", label: "Agents", glyph: "❖" },
   { to: "/topology", label: "Topology", glyph: "⬡" },
   { to: "/remediations", label: "Remediations", glyph: "⟳" },
+  { to: "/knowledge", label: "Knowledge", glyph: "▤" },
   { to: "/settings", label: "Settings", glyph: "⚙" },
   { to: "/silences", label: "Silences", glyph: "⊘" },
 ];

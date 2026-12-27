@@ -238,6 +238,8 @@ pub struct Template {
     pub id: String,
     pub version: u32,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runbook_url: Option<String>,
     pub risk_tier: RiskTier,
     /// The fault this template matches. `match` is a Rust keyword, hence the rename.
     #[serde(rename = "match")]
@@ -637,6 +639,10 @@ pub struct RemediationProposal {
     pub host: String,
     pub template_id: String,
     pub template_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runbook_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_decision: Option<String>,
     pub risk_tier: RiskTier,
     /// Resolved parameter values for the chosen template.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

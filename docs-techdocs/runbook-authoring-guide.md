@@ -8,6 +8,16 @@ This guide outlines the standardized structure, formatting, and content requirem
 
 All runbooks must be written in **GitHub Flavored Markdown (`.md`)** and placed in the designated local runbooks directory (configured in the Portal as `local_runbooks_dir`, typically `runbooks/` or `/wiki/`).
 
+### Link a remediation template to a runbook
+
+Set the optional top-level `runbook_url` before any table headers in the template TOML.
+
+```toml
+runbook_url = "https://ops.example.org/runbooks/failed-unit"
+```
+
+Use an absolute HTTP or HTTPS URL with a host. Credentials, control characters and surrounding whitespace are rejected during template loading. Each new proposal stores the validated link. Operators can open it from the approval queue or the permanent remediation record. Editing the template affects future proposals.
+
 ### Standard Markdown Outline
 A standard runbook should follow this hierarchical structure:
 

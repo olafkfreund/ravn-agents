@@ -22,12 +22,6 @@ export function EventDrawer({ event, onClose }: { event: StoredEvent | null; onC
 
   if (!event) return null;
   const m = severityMeta(event.severity);
-  const expl = (event.explanation ?? null) as unknown as {
-    text?: string;
-    suggested_check?: string;
-    model?: string;
-  } | null;
-  const changes = event.recent_changes as { at: string; kind: string; summary: string }[] | null | undefined;
 
   return (
     <div className="fixed inset-0 z-50">
@@ -58,85 +52,117 @@ export function EventDrawer({ event, onClose }: { event: StoredEvent | null; onC
           </button>
         </div>
 
-        {/* Body */}
-        <div className="flex-1 space-y-6 overflow-y-auto p-5">
-          {/* Explanation — Ravn's differentiator */}
-          <section className={`rounded-xl border p-4 ${expl?.text ? "border-accent-2/40 bg-accent-2/8" : "border-line bg-surface-2"}`}>
-            <div className="mb-2 flex items-center gap-2">
-              <span className="text-accent-2">✦</span>
-              <h3 className="font-mono text-[11px] uppercase tracking-[0.16em] text-fg-dim">
-                Explanation
-              </h3>
-            </div>
-            {expl?.text ? (
-              <>
-                <p className="text-sm leading-relaxed text-fg">{expl.text}</p>
-                {expl.suggested_check && (
-                  <div className="mt-3">
-                    <p className="font-mono text-[10px] uppercase tracking-wider text-fg-mute">Suggested check</p>
-                    <pre className="mt-1 overflow-x-auto rounded-lg border border-line bg-bg p-3 font-mono text-xs text-accent-2">
+        <EventContent event={event} />
+      </aside>
+    </div>
+  );
+}
+
+type EvidenceItem = { check: { kind: string }; ok: boolean; output: string; truncated?: boolean };
+
+export function EventContent({ event }: { event: StoredEvent }) {
+  const expl = (event.explanation ?? null) as unknown as {
+    text?: string;
+    suggested_check?: string;
+    model?: string;
+  } | null;
+  const changes = event.recent_changes as { at: string; kind: string; summary: string }[] | null | undefined;
+
+  const raw = (event.payload as { evidence?: unknown } | null)?.evidence;
+  const evidence: EvidenceItem[] = Array.isArray(raw) ? raw.filter(item =>
+    typeof item?.check?.kind === "string" && typeof item.ok === "boolean" && typeof item.output === "string"
+    && (item.truncated === undefined || typeof item.truncated === "boolean")
+  ) : [];
+  return (
+    <div className="flex-1 space-y-6 overflow-y-auto p-5">
+      {/* Explanation — Ravn's differentiator */}
+      <section className={`rounded-xl border p-4 ${expl?.text ? "border-accent-2/40 bg-accent-2/8" : "border-line bg-surface-2"}`}>
+        <div className="mb-2 flex items-center gap-2">
+          <span className="text-accent-2">✦</span>
+          <h3 className="font-mono text-[11px] uppercase tracking-[0.16em] text-fg-dim">
+            Explanation
+          </h3>
+        </div>
+        {expl?.text ? (
+          <>
+            <p className="text-sm leading-relaxed text-fg">{expl.text}</p>
+            {expl.suggested_check && (
+              <div className="mt-3">
+                <p className="font-mono text-[10px] uppercase tracking-wider text-fg-mute">Suggested check</p>
+                <pre className="mt-1 overflow-x-auto rounded-lg border border-line bg-bg p-3 font-mono text-xs text-accent-2">
 {expl.suggested_check}</pre>
-                  </div>
-                )}
-                {expl.model && <p className="mt-2 font-mono text-[10px] text-fg-mute">via {expl.model}</p>}
-              </>
-            ) : (
-              <p className="text-sm leading-relaxed text-fg-mute">
-                No explanation yet. Local inference attaches a plain-language summary and a suggested
-                check once the model has processed this event — detection never waits on it.
-              </p>
-            )}
-          </section>
-
-          {/* Recent changes before a fault (#253) */}
-          {Array.isArray(changes) && (
-            <div>
-              <p className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-fg-mute">Recent changes</p>
-              {changes.length === 0 ? (
-                <p className="text-sm text-fg-mute">No changes seen in the hour before.</p>
-              ) : (
-                <ul className="space-y-1 text-sm text-fg-dim">
-                  {changes.map((c, i) => (
-                    <li key={i} className="break-words">
-                      <span className="font-mono text-xs text-fg-mute">{absoluteTime(c.at)}</span> · {c.kind} · {c.summary}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-
-          {/* Metadata */}
-          <dl className="grid grid-cols-2 gap-4">
-            <Field label="Host" value={event.host} />
-            <Field label="Source" value={sourceLabel(event.source)} />
-            <Field label="Occurred" value={absoluteTime(event.occurred_at)} />
-            <Field label="Received" value={absoluteTime(event.received_at)} />
-            <Field label="Agent" value={event.agent_id} />
-            <Field label="Event ID" value={event.id} />
-          </dl>
-
-          {event.category_hints.length > 0 && (
-            <div>
-              <p className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-fg-mute">Categories</p>
-              <div className="flex flex-wrap gap-1.5">
-                {event.category_hints.map((c) => (
-                  <span key={c} className="rounded-full border border-line bg-surface-2 px-2 py-0.5 text-xs text-fg-dim">
-                    {c}
-                  </span>
-                ))}
               </div>
-            </div>
-          )}
+            )}
+            {expl.model && <p className="mt-2 font-mono text-[10px] text-fg-mute">via {expl.model}</p>}
+          </>
+        ) : (
+          <p className="text-sm leading-relaxed text-fg-mute">
+            No explanation yet. Local inference attaches a plain-language summary and a suggested
+            check once the model has processed this event — detection never waits on it.
+          </p>
+        )}
+      </section>
 
-          {/* Raw payload */}
-          <div>
-            <p className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-fg-mute">Payload</p>
-            <pre className="overflow-x-auto rounded-lg border border-line bg-bg p-3 font-mono text-xs leading-relaxed text-fg-dim">
-{JSON.stringify(event.payload, null, 2)}</pre>
+      {/* Recent changes before a fault (#253) */}
+      {Array.isArray(changes) && (
+        <div>
+          <p className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-fg-mute">Recent changes</p>
+          {changes.length === 0 ? (
+            <p className="text-sm text-fg-mute">No changes seen in the hour before.</p>
+          ) : (
+            <ul className="space-y-1 text-sm text-fg-dim">
+              {changes.map((c, i) => (
+                <li key={i} className="break-words">
+                  <span className="font-mono text-xs text-fg-mute">{absoluteTime(c.at)}</span> · {c.kind} · {c.summary}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {!Array.isArray(changes) && <p className="text-sm text-fg-mute">Recent changes were not recorded.</p>}
+
+      <section>
+        <h3 className="mb-2 font-mono text-xs uppercase text-fg-mute">Evidence</h3>
+        {evidence.length === 0 && <p className="text-sm text-fg-mute">No evidence recorded.</p>}
+        {evidence.map((item, i) => (
+          <div key={i} className="mb-2">
+            <p className="text-sm">{Object.values(item.check).filter(v => typeof v === "string").join(" ")} · {item.ok ? "ok" : "failed"}{item.truncated && " (truncated)"}</p>
+            <pre className="whitespace-pre-wrap break-words text-xs">{item.output}</pre>
+          </div>
+        ))}
+      </section>
+
+      {/* Metadata */}
+      <dl className="grid grid-cols-2 gap-4">
+        <Field label="Host" value={event.host} />
+        <Field label="Source" value={sourceLabel(event.source)} />
+        <Field label="Occurred" value={absoluteTime(event.occurred_at)} />
+        <Field label="Received" value={absoluteTime(event.received_at)} />
+        <Field label="Agent" value={event.agent_id} />
+        <Field label="Event ID" value={event.id} />
+      </dl>
+
+      {event.category_hints.length > 0 && (
+        <div>
+          <p className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-fg-mute">Categories</p>
+          <div className="flex flex-wrap gap-1.5">
+            {event.category_hints.map((c) => (
+              <span key={c} className="rounded-full border border-line bg-surface-2 px-2 py-0.5 text-xs text-fg-dim">
+                {c}
+              </span>
+            ))}
           </div>
         </div>
-      </aside>
+      )}
+
+      {/* Raw payload */}
+      <div>
+        <p className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-fg-mute">Payload</p>
+        <pre className="overflow-x-auto rounded-lg border border-line bg-bg p-3 font-mono text-xs leading-relaxed text-fg-dim">
+{JSON.stringify(event.payload, null, 2)}</pre>
+      </div>
     </div>
   );
 }

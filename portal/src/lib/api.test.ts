@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { approveRemediation, capabilityText, nextBefore, nextEventCursor, previewErrorMessage, previewRemediation } from "./api.ts";
+import { test, type TestContext } from "node:test";
+import { api, getKnowledge, listKnowledge, getOutcomes, getHostTimeline, getRemediation, safeRunbookUrl, approveRemediation, capabilityText, nextBefore, nextEventCursor, previewErrorMessage, previewRemediation } from "./api.ts";
 
 const page = (...ids: string[]) => ids.map((id) => ({ proposal: { id } }));
 
@@ -65,4 +65,69 @@ test("approveRemediation reports a pending second approval", async (t) => {
   assert.equal(await approveRemediation("p1"), true);
   assert.equal(await approveRemediation("p1"), false);
   assert.deepEqual(seen, ["POST /api/remediations/p1/approve", "POST /api/remediations/p1/approve"]);
+});
+
+function mockRead(t: TestContext, path: string, payload: unknown, errorStatus = 500) {
+  const { sessionStorage } = globalThis;
+  Object.assign(globalThis, { sessionStorage: { getItem: () => "test-token" } });
+  let calls = 0;
+  const mock = { onRequest({ request }: { request: Request }) {
+    calls++;
+    assert.equal(request.method, "GET");
+    assert.equal(request.headers.get("Authorization"), "Bearer test-token");
+    const url = new URL(request.url);
+    assert.equal(url.pathname + url.search, path);
+    return calls === 1 ? Response.json(payload) : new Response(null, { status: errorStatus });
+  } };
+  api.use(mock);
+  t.after(() => {
+    api.eject(mock);
+    Object.assign(globalThis, { sessionStorage });
+    assert.equal(calls, 2);
+  });
+}
+
+test("getRemediation requests the encoded record and distinguishes a missing proposal", async t => {
+  const record = { id: "p", decision: "pending", event: null, issued_steps: null };
+  mockRead(t, "/api/remediations/a%2Fb", record, 404);
+  assert.deepEqual(await getRemediation("a/b"), record);
+  await assert.rejects(getRemediation("a/b"), /not found/);
+});
+
+test("safeRunbookUrl accepts absolute HTTP(S) without credentials or controls", () => {
+  assert.equal(safeRunbookUrl("http://EXAMPLE.org"), "http://example.org/");
+  assert.equal(safeRunbookUrl("https://example.org/a"), "https://example.org/a");
+  for (const invalid of [null, "", "/local", "javascript:alert(1)", "data:text/html,test",
+    "https://user:pass@host/", "https://@host", " https://host", "https://ho\nst",
+    "http:example.org", "https:///example.org", "https://host\\@else"]) {
+    assert.equal(safeRunbookUrl(invalid), undefined);
+  }
+});
+
+test("listKnowledge returns an empty list and reports read failures", async t => {
+  mockRead(t, "/api/knowledge", []);
+  assert.deepEqual(await listKnowledge(), []);
+  await assert.rejects(listKnowledge(), /Could not load/);
+});
+
+test("getKnowledge preserves literal Markdown and reports a missing ID", async t => {
+  const detail = { id: "x", markdown: "<b>literal</b>" };
+  mockRead(t, "/api/knowledge/x%2Fy", detail, 404);
+  assert.deepEqual(await getKnowledge("x/y"), detail);
+  await assert.rejects(getKnowledge("x/y"), /not found/);
+});
+
+test("getOutcomes requests a proposal cohort and reports errors", async t => {
+  const result = { overall: { total: 0, success_fraction: null }, templates: [] };
+  mockRead(t, "/api/remediations/outcomes?days=30", result);
+  assert.deepEqual(await getOutcomes(30), result);
+  await assert.rejects(getOutcomes(30), /Could not load/);
+});
+
+test("getHostTimeline encodes the exact host and every server cursor field", async t => {
+  const cursor = { before_at: "2026-01-01T00:00:00+00:00", before_id: "id", before_stream: "event" } as const;
+  const page = { rows: [], next: null };
+  mockRead(t, "/api/hosts/timeline?host=a%2Fb%20%26%20c&limit=1&before_at=2026-01-01T00%3A00%3A00%2B00%3A00&before_id=id&before_stream=event", page);
+  assert.deepEqual(await getHostTimeline("a/b & c", cursor, 1), page);
+  await assert.rejects(getHostTimeline("a/b & c", cursor, 1), /Could not load/);
 });

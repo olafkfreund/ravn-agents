@@ -13,9 +13,9 @@ export type Topology = components["schemas"]["Topology"];
 export type TopologyNode = components["schemas"]["TopologyNode"];
 
 /** Typed control-plane client, generated from the server's OpenAPI spec.
- *  baseUrl is empty: in dev, Vite proxies /api to the backend; in prod the
+ *  Uses the portal origin: in dev, Vite proxies /api to the backend; in prod the
  *  portal is served from the same origin as the API. */
-export const api = createClient<paths>({ baseUrl: "" });
+export const api = createClient<paths>({ baseUrl: globalThis.location?.origin ?? "http://localhost" });
 
 // Attach the user's bearer token (#26) to every API call, and drop it on 401
 // so the app falls back to the login screen.
@@ -142,7 +142,9 @@ export interface RemediationProposal {
   template_id: string;
   template_version: number;
   risk_tier: RiskTier;
-  params: Record<string, string>;
+  params?: Record<string, string>;
+  runbook_url?: string | null;
+  policy_decision?: "auto" | "approve" | null;
   rationale: string;
   created_at: string;
 }
@@ -306,6 +308,48 @@ export interface Transition {
   kind: string;
   actor: string;
   detail?: unknown;
+}
+
+export async function getRemediation(id: string) {
+  const { data, response } = await api.GET("/api/remediations/{id}", { params: { path: { id } } });
+  if (!data) throw new Error(response.status === 404 ? "Remediation not found." : "Could not load the remediation record.");
+  return data;
+}
+
+export async function listKnowledge() {
+  const { data } = await api.GET("/api/knowledge");
+  if (!data) throw new Error("Could not load knowledge entries.");
+  return data;
+}
+
+export async function getKnowledge(id: string) {
+  const { data, response } = await api.GET("/api/knowledge/{id}", { params: { path: { id } } });
+  if (!data) throw new Error(response.status === 404 ? "Knowledge entry not found." : "Could not load the knowledge entry.");
+  return data;
+}
+
+export async function getOutcomes(days: number) {
+  const { data } = await api.GET("/api/remediations/outcomes", { params: { query: { days } } });
+  if (!data) throw new Error("Could not load remediation outcomes.");
+  return data;
+}
+
+export type TimelineCursor = components["schemas"]["TimelineCursor"];
+
+export async function getHostTimeline(host: string, cursor?: TimelineCursor, limit = 50) {
+  const { data } = await api.GET("/api/hosts/timeline", { params: { query: { host, limit, ...cursor } } });
+  if (!data) throw new Error("Could not load the host timeline.");
+  return data;
+}
+
+export function safeRunbookUrl(raw?: string | null): string | undefined {
+  if (!raw || raw !== raw.trim() || /[\p{Cc}\\]/u.test(raw)) return;
+  const authority = /^https?:\/\/([^/?#]+)/i.exec(raw)?.[1];
+  if (!authority || authority.includes("@")) return;
+  try {
+    const url = new URL(raw);
+    if (url.hostname && !url.username && !url.password) return url.href;
+  } catch { /* Invalid historical link. */ }
 }
 
 /** List append-only transitions for a remediation proposal. */

@@ -290,8 +290,26 @@ impl TemplateRegistry {
                 ravn_crypto::TEMPLATE_SIG_DOMAIN,
                 keys,
             )?;
-            let template: Template = toml::from_str(&text)
+            let mut template: Template = toml::from_str(&text)
                 .map_err(|e| anyhow::anyhow!("parsing template {}: {e}", path.display()))?;
+            if let Some(raw) = template.runbook_url.as_deref() {
+                let url = reqwest::Url::parse(raw)?;
+                let authority = raw
+                    .split_once("://")
+                    .filter(|(scheme, _)| scheme.eq_ignore_ascii_case(url.scheme()))
+                    .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default());
+                anyhow::ensure!(
+                    raw == raw.trim()
+                        && !raw.chars().any(char::is_control)
+                        && !raw.contains('\\')
+                        && matches!(url.scheme(), "http" | "https")
+                        && url.has_host()
+                        && authority.is_some_and(|a| !a.is_empty() && !a.contains('@')),
+                    "invalid runbook_url for template {}",
+                    template.id
+                );
+                template.runbook_url = Some(url.to_string());
+            }
             template
                 .validate()
                 .map_err(|e| anyhow::anyhow!("invalid template {}: {e}", path.display()))?;
@@ -462,6 +480,8 @@ pub fn build_proposal(
         host: event.host.clone(),
         template_id: template.id.clone(),
         template_version: template.version,
+        runbook_url: template.runbook_url.clone(),
+        policy_decision: None,
         risk_tier: template.risk_tier,
         params,
         rationale,
@@ -909,6 +929,11 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
     };
     let held = silences.map(|s| crate::silence::first_match(&s, &subject));
     let raw = state.policy.evaluate(&target, template.risk_tier);
+    proposal.policy_decision = match raw {
+        PolicyDecision::Auto => Some("auto".into()),
+        PolicyDecision::Approve => Some("approve".into()),
+        PolicyDecision::Forbid => None,
+    };
     let decision = hold_for_silence(raw, &held);
     // Some(id): a silence matched, so this remediation sends no notification.
     let silenced = held.as_ref().ok().copied().flatten();
@@ -1254,6 +1279,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn runbook_urls_validate_and_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = include_str!("../../../templates/failed-unit-restart.toml");
+        let file = dir.path().join("template.toml");
+        let event = failed_unit_event("nginx.service");
+        for raw in ["http://EXAMPLE.org", "https://EXAMPLE.org"] {
+            std::fs::write(&file, format!("runbook_url = {raw:?}\n{source}")).unwrap();
+            let reg = TemplateRegistry::load_dir(dir.path(), None).unwrap();
+            let tpl = reg.match_event(&event).unwrap();
+            let saved = serde_json::to_value(build_proposal(tpl, &event, BTreeMap::new())).unwrap();
+            std::fs::write(&file, source).unwrap();
+            let reloaded = TemplateRegistry::load_dir(dir.path(), None).unwrap();
+            assert!(reloaded.match_event(&event).unwrap().runbook_url.is_none());
+            let proposal: RemediationProposal = serde_json::from_value(saved).unwrap();
+            assert_eq!(
+                proposal.runbook_url.unwrap(),
+                format!("{}/", raw.to_lowercase())
+            );
+        }
+        for raw in [
+            "relative",
+            "ftp://host",
+            "https://name@host",
+            "https://@host",
+            " https://host",
+            "https://host ",
+            "https://ho\nst",
+            "http:example.org://other",
+        ] {
+            std::fs::write(&file, format!("runbook_url = {raw:?}\n{source}")).unwrap();
+            assert!(
+                TemplateRegistry::load_dir(dir.path(), None).is_err(),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
     fn build_command_resolves_placeholders_and_signs() {
         let reg = registry();
         let event = failed_unit_event("nginx.service");
@@ -1402,6 +1465,7 @@ pub(crate) mod tests {
             id: "k8s-pod-restart".to_string(),
             version: 1,
             title: "Restart a crashed Kubernetes pod".to_string(),
+            runbook_url: None,
             risk_tier: RiskTier::Guarded,
             match_: TemplateMatch {
                 source: Source::KubeWorkload,
@@ -1637,6 +1701,7 @@ pub(crate) mod tests {
             id: "internal".to_string(),
             version: 1,
             title: "matches every ravn_internal event".to_string(),
+            runbook_url: None,
             risk_tier: RiskTier::Guarded,
             match_: TemplateMatch {
                 source: Source::RavnInternal,
@@ -1691,6 +1756,7 @@ pub(crate) mod tests {
             id: "alert-unit-restart".to_string(),
             version: 1,
             title: "Restart the unit an alert names".to_string(),
+            runbook_url: None,
             risk_tier: RiskTier::Safe,
             match_: TemplateMatch {
                 source: Source::Alert,
@@ -1874,6 +1940,8 @@ pub(crate) mod tests {
             host: "host-1".into(),
             template_id: "failed-unit-restart".into(),
             template_version: 1,
+            runbook_url: None,
+            policy_decision: None,
             risk_tier: RiskTier::Safe,
             params: params
                 .iter()
@@ -2122,6 +2190,233 @@ pub(crate) mod tests {
             Decided::NotFound
         );
         assert!(b.insert(again(&p), String::new()).await.is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn portal_record_reads_historical_command_without_delivery() {
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let store = RemediationStore::new(pool.clone());
+        let mut p = fault();
+        p.runbook_url = Some("https://example.org/runbook".into());
+        p.policy_decision = Some("approve".into());
+        let read = || crate::db::portal_record(&pool, p.id);
+        assert!(read().await.unwrap().is_none());
+        assert!(store.insert(p.clone(), "fault".into()).await.is_some());
+        let initial = read().await.unwrap().unwrap();
+        assert_eq!(initial.decision, "pending");
+        assert_eq!(initial.event_id, p.event_id);
+        assert!(initial.event.is_none() && initial.issued_steps.is_none());
+        assert_eq!(initial.runbook_url, p.runbook_url);
+        assert_eq!(initial.policy_decision, p.policy_decision);
+        let mut message = crate::ingest::tests::message(p.agent_id.0, &p.host);
+        message.event.id = p.event_id;
+        crate::db::insert_message(&pool, &message, None)
+            .await
+            .unwrap();
+        let mut historical = registry().get(&p.template_id).unwrap().clone();
+        historical.steps.reverse();
+        let cmd = build_command(
+            &p,
+            &historical,
+            &signer(),
+            ApprovalRef::Human {
+                user: "reader-test".into(),
+                approved_at: Utc::now(),
+            },
+            600,
+        )
+        .unwrap();
+        assert_eq!(store.approve(p.id, &cmd).await.unwrap(), Decided::Done);
+        let issued = read().await.unwrap().unwrap();
+        assert_eq!(issued.command_state.as_deref(), Some("queued"));
+        assert_eq!(issued.actor.as_deref(), Some("reader-test"));
+        assert_eq!(issued.event.unwrap().title, message.event.title);
+        assert_eq!(
+            serde_json::to_value(issued.issued_steps).unwrap(),
+            serde_json::to_value(&cmd.steps).unwrap()
+        );
+        let result = ActionResult {
+            command_id: cmd.command_id,
+            status: ActionStatus::Succeeded,
+            detail: Some("restarted".into()),
+            observed_state: Some("active".into()),
+            finished_at: Utc::now(),
+        };
+        store
+            .record_result(p.agent_id.0, "agent", &result)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE remediation_records SET effectiveness = 'recurred' WHERE proposal_id = $1",
+        )
+        .bind(p.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let done = read().await.unwrap().unwrap();
+        assert_eq!(done.result_status.as_deref(), Some("succeeded"));
+        assert_eq!(done.detail, result.detail);
+        assert_eq!(done.observed_state, result.observed_state);
+        assert_eq!(done.effectiveness.as_deref(), Some("recurred"));
+        let count: i32 = sqlx::query_scalar(
+            "SELECT delivery_count FROM remediation_commands WHERE command_id = $1",
+        )
+        .bind(cmd.command_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+        sqlx::query("DELETE FROM remediation_commands WHERE command_id = $1")
+            .bind(cmd.command_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let old = read().await.unwrap().unwrap();
+        assert_eq!(old.command_id, Some(cmd.command_id));
+        assert!(old.issued_steps.is_none() && old.command_state.is_none());
+        assert_eq!(old.result_status.as_deref(), Some("succeeded"));
+
+        let waiting = pending(&store).await;
+        let expired = approval(&waiting, RiskTier::Safe, "reader-test");
+        store.approve(waiting.id, &expired).await.unwrap();
+        sqlx::query("UPDATE remediation_commands SET expires_at = now() WHERE command_id = $1")
+            .bind(expired.command_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let terminal = db::portal_record(&pool, waiting.id).await.unwrap().unwrap();
+        assert_eq!(terminal.command_state.as_deref(), Some("expired"));
+        assert!(terminal.result_status.is_none());
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn portal_outcomes_counts_results_and_known_nonnegative_durations() {
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let start = at(0);
+        let end = start + Duration::days(1);
+        use ActionStatus::{Failed, Rejected, Succeeded};
+        for (template, created, outcome) in [
+            ("A", start, Some((Succeeded, 10))),
+            ("A", start, Some((Succeeded, 30))),
+            ("A", start, Some((Failed, 5))),
+            ("B", start, Some((Rejected, 5))),
+            ("pending", start, None),
+            ("rejected", start, None),
+            ("outside", start - Duration::seconds(1), Some((Failed, 10))),
+            ("skew", end, Some((Succeeded, -1))),
+        ] {
+            let p = RemediationProposal {
+                template_id: template.into(),
+                created_at: created,
+                ..fault()
+            };
+            let result = outcome.map(|(status, seconds)| ActionResult {
+                command_id: Uuid::now_v7(),
+                status,
+                detail: None,
+                observed_state: None,
+                finished_at: created + Duration::seconds(seconds),
+            });
+            let decision = match template {
+                "pending" => Decision::Pending,
+                "rejected" => Decision::Rejected {
+                    by: "test".into(),
+                    at: created,
+                    reason: None,
+                },
+                _ => Decision::Approved {
+                    by: ApprovalRef::PolicyAuto,
+                },
+            };
+            seed(&pool, &p, &decision, result.as_ref(), created, created).await;
+        }
+        let mut conn = pool.acquire().await.unwrap();
+        let window = db::outcomes_between(&mut conn, start, end).await.unwrap();
+        let metrics = |r: &db::OutcomeCounts| {
+            (
+                r.succeeded,
+                r.total,
+                r.success_fraction,
+                r.duration_samples,
+                r.mean_seconds,
+            )
+        };
+        assert_eq!((window.start, window.end), (start, end));
+        assert_eq!(metrics(&window.overall), (2, 4, Some(0.5), 2, Some(20.)));
+        assert_eq!(window.templates.len(), 2);
+        assert_eq!(window.templates[0].template_id.as_deref(), Some("A"));
+        assert_eq!(
+            metrics(&window.templates[0]),
+            (2, 3, Some(2. / 3.), 2, Some(20.))
+        );
+        assert_eq!(metrics(&window.templates[1]), (0, 1, Some(0.), 0, None));
+        let skew = db::outcomes_between(&mut conn, end, end + Duration::days(1))
+            .await
+            .unwrap();
+        assert_eq!(metrics(&skew.overall), (1, 1, Some(1.), 0, None));
+        let empty = db::outcomes_between(&mut conn, end, end).await.unwrap();
+        assert!(empty.templates.is_empty());
+        assert_eq!(metrics(&empty.overall), (0, 0, None, 0, None));
+        drop(conn);
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn portal_timeline_pages_mixed_streams_once() {
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let when = at(0);
+        let uuid = Uuid::from_u128;
+        for (host, source, id, time) in [
+            ("exact", "config_drift", 2, when),
+            ("exact", "update", 3, when),
+            ("exact", "failed_unit", 1, when - Duration::seconds(1)),
+            ("exact-other", "update", 4, when),
+        ] {
+            sqlx::query("INSERT INTO events (id, occurred_at, observed_at, agent_id, host, severity, source, title, payload, recent_changes)
+                VALUES ($1, $2, $2, gen_random_uuid(), $3, 'info', $4, $4, '{}', '[{\"kind\":\"update\"}]')")
+                .bind(uuid(id)).bind(time).bind(host).bind(source).execute(&pool).await.unwrap();
+        }
+        for (host, id) in [("exact", 3), ("exact", 4), ("exact-other", 6)] {
+            let p = RemediationProposal {
+                id: uuid(id),
+                created_at: when,
+                host: host.into(),
+                ..fault()
+            };
+            seed(&pool, &p, &Decision::Pending, None, when, when).await;
+        }
+        let mut cursor = None;
+        for (index, (kind, id, title)) in [
+            ("change", 3, "update"),
+            ("change", 2, "config_drift"),
+            ("proposal", 4, "failed-unit-restart"),
+            ("proposal", 3, "failed-unit-restart"),
+            ("event", 1, "failed_unit"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let page = db::host_timeline(&pool, "exact", 1, cursor).await.unwrap();
+            assert_eq!(page.rows.len(), 1);
+            let r = &page.rows[0];
+            assert_eq!(
+                (r.kind.as_str(), r.id, r.title.as_str()),
+                (kind, uuid(id), title)
+            );
+            assert_eq!(
+                r.decision.as_deref(),
+                (kind == "proposal").then_some("pending")
+            );
+            cursor = page.next;
+            assert_eq!(cursor.is_some(), index < 4);
+        }
+        let empty = db::host_timeline(&pool, "missing", 1, None).await.unwrap();
+        assert!(empty.rows.is_empty() && empty.next.is_none());
+        drop_scratch_db(admin, pool, name).await;
     }
 
     async fn pending(store: &RemediationStore) -> RemediationProposal {

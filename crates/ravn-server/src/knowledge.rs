@@ -178,6 +178,10 @@ impl Entry {
     /// shape [`Entry::to_markdown`] produces; unknown front-matter keys are
     /// ignored so the format can grow.
     pub fn from_markdown(text: &str) -> anyhow::Result<Self> {
+        Self::parse(text, Some(Utc::now()))
+    }
+
+    fn parse(text: &str, fallback_seen: Option<DateTime<Utc>>) -> anyhow::Result<Self> {
         let rest = text
             .strip_prefix("---\n")
             .ok_or_else(|| anyhow::anyhow!("entry missing front-matter opener"))?;
@@ -190,7 +194,7 @@ impl Entry {
         let mut params = std::collections::BTreeMap::new();
         let mut outcomes = Vec::new();
         let mut occurrences = 0u64;
-        let mut last_seen = Utc::now();
+        let mut last_seen = fallback_seen;
 
         let mut lines = front.lines().peekable();
         while let Some(line) = lines.next() {
@@ -205,7 +209,7 @@ impl Entry {
                 occurrences = v.trim().parse().unwrap_or(0);
             } else if let Some(v) = line.strip_prefix("last_seen:") {
                 if let Ok(ts) = DateTime::parse_from_rfc3339(v.trim()) {
-                    last_seen = ts.with_timezone(&Utc);
+                    last_seen = Some(ts.with_timezone(&Utc));
                 }
             } else if line.trim() == "outcomes:" {
                 // Block list: consume the indented `- { ... }` lines.
@@ -232,7 +236,7 @@ impl Entry {
             params,
             outcomes,
             occurrences,
-            last_seen,
+            last_seen: last_seen.ok_or_else(|| anyhow::anyhow!("missing valid last_seen"))?,
             body: body.to_string(),
         })
     }
@@ -328,6 +332,20 @@ fn unquote(s: &str) -> String {
     s.trim().trim_matches('"').to_string()
 }
 
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct KnowledgeSummary {
+    pub id: String,
+    pub fault_signature: String,
+    pub template_used: String,
+    pub last_seen: DateTime<Utc>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct KnowledgeDetail {
+    pub id: String,
+    pub markdown: String,
+}
+
 /// The knowledge base: a directory of markdown entries, or disabled (`None`).
 #[derive(Default)]
 pub struct KnowledgeBase {
@@ -353,6 +371,95 @@ impl KnowledgeBase {
     /// Whether the KB is enabled.
     pub fn is_enabled(&self) -> bool {
         self.dir.is_some()
+    }
+
+    pub fn summaries(&self) -> anyhow::Result<Vec<KnowledgeSummary>> {
+        let mut rows = self.read_entries(None, |id, entry, _| KnowledgeSummary {
+            id,
+            fault_signature: entry.fault_signature,
+            template_used: entry.template_used,
+            last_seen: entry.last_seen,
+        })?;
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(rows)
+    }
+
+    pub fn detail(&self, id: &str) -> anyhow::Result<Option<KnowledgeDetail>> {
+        if id.len() != 64
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .read_entries(Some(id), |id, _, markdown| KnowledgeDetail { id, markdown })?
+            .pop())
+    }
+
+    fn read_entries<T>(
+        &self,
+        wanted: Option<&str>,
+        project: impl Fn(String, Entry, String) -> T,
+    ) -> anyhow::Result<Vec<T>> {
+        use rustix::fs::{open, openat, Dir, FileType, Mode, OFlags};
+        use rustix::io::Errno;
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        const MAX_KB_BYTES: u64 = 64 * 1024;
+        let mut rows = Vec::new();
+        let Some(path) = &self.dir else {
+            return Ok(rows);
+        };
+        let dir = open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        for item in Dir::read_from(&dir)? {
+            let item = item?;
+            if !matches!(item.file_type(), FileType::RegularFile | FileType::Unknown) {
+                continue;
+            }
+            let basename = item.file_name();
+            let Some(stem) = basename.to_bytes().strip_suffix(b".md") else {
+                continue;
+            };
+            let id = format!("{:x}", Sha256::digest(basename.to_bytes()));
+            if wanted.is_some_and(|w| w != id) {
+                continue;
+            }
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let file = match openat(&dir, basename, flags, Mode::empty()) {
+                Ok(fd) => std::fs::File::from(fd),
+                Err(Errno::LOOP | Errno::NOENT | Errno::NXIO) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if !file.metadata()?.is_file() {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_KB_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_KB_BYTES {
+                tracing::warn!(%id, "ignoring oversized KB entry");
+                continue;
+            }
+            let Ok(markdown) = String::from_utf8(bytes) else {
+                continue;
+            };
+            let Ok(entry) = Entry::parse(&markdown, None) else {
+                continue;
+            };
+            if !entry.fault_signature.trim().is_empty()
+                && slug(&entry.fault_signature).as_bytes() == stem
+            {
+                rows.push(project(id, entry, markdown));
+                if wanted.is_some() {
+                    break;
+                }
+            }
+        }
+        Ok(rows)
     }
 
     /// Path of the entry file for a fault signature.
@@ -621,11 +728,74 @@ mod tests {
             host: event.host.clone(),
             template_id: "failed-unit-restart".into(),
             template_version: 3,
+            runbook_url: None,
+            policy_decision: None,
             risk_tier: RiskTier::Safe,
             params,
             rationale: "test".into(),
             created_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn portal_knowledge_confines_list_and_detail_to_valid_files() {
+        use sha2::{Digest, Sha256};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("kb");
+        let kb = KnowledgeBase::open(root.to_str()).unwrap();
+        let markdown = "---\nfault_signature: \"Fault:unit\"\ntemplate_used: fix@3\nlast_seen: 2026-01-01T00:00:00Z\n---\n<script>literal</script>\n";
+        let name = "fault-unit.md";
+        let id = |name: &str| format!("{:x}", Sha256::digest(name.as_bytes()));
+        std::fs::write(root.join(name), markdown).unwrap();
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested").join(name), markdown).unwrap();
+        for (file, text) in [
+            ("unrelated.md", markdown.to_string()),
+            ("empty.md", markdown.replace("Fault:unit", "")),
+            (
+                "undated.md",
+                markdown
+                    .replace("Fault:unit", "undated")
+                    .replace("2026-01-01T00:00:00Z", "bad"),
+            ),
+            (
+                "large.md",
+                markdown.replace("Fault:unit", "large") + &"x".repeat(65536),
+            ),
+            ("broken.md", "unrelated Markdown".into()),
+            ("fault-unit.md.tmp", markdown.into()),
+        ] {
+            std::fs::write(root.join(file), text).unwrap();
+        }
+        let secret = tmp.path().join("outside");
+        std::fs::write(&secret, markdown.replace("Fault:unit", "link") + "secret").unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("link.md")).unwrap();
+        let disabled = KnowledgeBase::default();
+        assert!(disabled.summaries().unwrap().is_empty());
+        assert!(disabled.detail(&id(name)).unwrap().is_none());
+        let rows = kb.summaries().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id(name));
+        assert_eq!(rows[0].fault_signature, "Fault:unit");
+        assert_eq!(rows[0].template_used, "fix@3");
+        assert_eq!(rows[0].last_seen.to_rfc3339(), "2026-01-01T00:00:00+00:00");
+        let detail = kb.detail(&rows[0].id).unwrap().unwrap();
+        assert_eq!(detail.id, id(name));
+        assert_eq!(detail.markdown, markdown);
+        for invalid in [
+            id("link.md"),
+            id("large.md"),
+            id("missing.md"),
+            id("unrelated.md"),
+            id("undated.md"),
+            id(name).to_uppercase(),
+            "../outside".into(),
+        ] {
+            assert!(kb.detail(&invalid).unwrap().is_none(), "{invalid}");
+        }
+        assert!(!serde_json::to_string(&rows)
+            .unwrap()
+            .contains(tmp.path().to_str().unwrap()));
     }
 
     #[test]

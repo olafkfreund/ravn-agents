@@ -163,5 +163,20 @@ pkgs.testers.runNixOSTest {
 
     # The actuator must be the privileged one; ravnd stays unprivileged.
     machine.succeed("test \"$(systemctl show -p User --value ravnd.service)\" != root")
+
+    # vacuum_journal (#247): under the actuator's ProtectSystem=strict sandbox a
+    # vacuum must be able to delete archived journal files.
+    rw = machine.succeed("systemctl show -p ReadWritePaths --value ravn-actuator.service").strip()
+    machine.succeed("journalctl --rotate && journalctl --rotate")
+    count = "find /var/log/journal -name '*@*.journal' | wc -l"
+    before = int(machine.succeed(count))
+    out = machine.succeed(
+        "systemd-run --wait --pipe -p ProtectSystem=strict "
+        + (f"-p 'ReadWritePaths={rw}' " if rw else "")
+        + "journalctl --vacuum-files=1 2>&1; echo exit=$?"
+    )
+    after = int(machine.succeed(count))
+    print(f"rw={rw!r} before={before} after={after} {out}")
+    assert "/var/log/journal" in rw and after < before, out
   '';
 }

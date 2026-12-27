@@ -749,6 +749,84 @@ async fn template_refusal(state: &AppState, id: Uuid, refusal: String) -> Respon
     }
 }
 
+#[derive(Deserialize)]
+struct ListIncidentsParams {
+    status: Option<String>,
+    limit: Option<i64>,
+}
+
+/// List incidents (#252), newest activity first; `status` is `open`,
+/// `acknowledged`, `resolved` or `active` (not resolved).
+async fn list_incidents(
+    State(state): State<AppState>,
+    Query(params): Query<ListIncidentsParams>,
+) -> Response {
+    let status = params.status.as_deref();
+    if !matches!(
+        status,
+        None | Some("open" | "acknowledged" | "resolved" | "active")
+    ) {
+        return (StatusCode::BAD_REQUEST, "invalid status").into_response();
+    }
+    let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
+    match db::list_incidents(&state.pool, status, limit).await {
+        Ok(incidents) => Json(incidents).into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+/// One incident with its newest events and the remediations they started (#252).
+async fn get_incident(State(state): State<AppState>, Path(id): Path<Uuid>) -> Response {
+    let detail = async {
+        let Some(incident) = db::get_incident(&state.pool, id).await? else {
+            return Ok(None);
+        };
+        let events = db::incident_events(&state.pool, id).await?;
+        let remediations = db::incident_remediations(&state.pool, id).await?;
+        anyhow::Ok(Some(serde_json::json!({
+            "incident": incident, "events": events, "remediations": remediations,
+        })))
+    };
+    match detail.await {
+        Ok(Some(detail)) => Json(detail).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "incident not found").into_response(),
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
+/// Acknowledge an open incident (#252). Mutating → requires admin.
+async fn acknowledge_incident(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    change_incident(&state, id, "acknowledged", &principal).await
+}
+
+/// Resolve an open or acknowledged incident (#252). Mutating → requires admin.
+async fn resolve_incident(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    change_incident(&state, id, "resolved", &principal).await
+}
+
+async fn change_incident(state: &AppState, id: Uuid, to: &str, principal: &Principal) -> Response {
+    match db::set_incident_status(&state.pool, id, to, &principal.actor()).await {
+        Ok(db::StatusChange::Changed(incident)) => Json(incident).into_response(),
+        Ok(db::StatusChange::WrongState) => (
+            StatusCode::CONFLICT,
+            format!("this incident cannot become {to} from its current status"),
+        )
+            .into_response(),
+        Ok(db::StatusChange::NotFound) => {
+            (StatusCode::NOT_FOUND, "incident not found").into_response()
+        }
+        Err(error) => ApiError(error).into_response(),
+    }
+}
+
 fn decision_error(refused: Decided) -> Response {
     match refused {
         Decided::NotFound => (StatusCode::NOT_FOUND, "no remediation with that id"),
@@ -1532,6 +1610,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/remediations/{id}/transitions", get(list_transitions))
         .route("/api/audit/export", get(export_audit))
         .route("/api/remediations/{id}/preview", get(preview_remediation))
+        .route("/api/incidents", get(list_incidents))
+        .route("/api/incidents/{id}", get(get_incident))
+        .route(
+            "/api/incidents/{id}/acknowledge",
+            axum::routing::post(acknowledge_incident),
+        )
+        .route(
+            "/api/incidents/{id}/resolve",
+            axum::routing::post(resolve_incident),
+        )
         .route("/api/control", get(get_control).put(put_control))
         .route("/api/silences", get(list_silences).post(create_silence))
         .route(
@@ -2575,6 +2663,185 @@ pub(crate) mod tests {
         let (_, n) = delivery.rx.try_recv().expect("the silence notifies");
         assert_eq!(n.kind, Kind::Event);
         assert!(delivery.rx.try_recv().is_err());
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// One `event` notification per incident, carrying its id; an untracked
+    /// event notifies as before; a recovery that resolves sends none (#252).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn notifies_once_per_incident() {
+        use crate::ingest::{persist_message, sweep_silence, tests as ing};
+        use crate::notify::Kind;
+        use crate::remediation::tests as rem;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        let mut delivery = test_notifier(&mut state);
+        let agent = Uuid::now_v7();
+
+        let message = ing::message(agent, "web-01");
+        for _ in 0..3 {
+            let mut m = message.clone();
+            m.event.id = Uuid::now_v7();
+            assert!(persist_message(&state, &m).await);
+        }
+        prepare_done(&state).await;
+        let mut events = Vec::new();
+        while let Ok((_, n)) = delivery.rx.try_recv() {
+            if n.kind == Kind::Event {
+                events.push(n);
+            }
+        }
+        assert_eq!(events.len(), 1, "a burst of one fault notifies once");
+        let incident: Uuid = sqlx::query_scalar("SELECT id FROM incidents")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(events[0].incident_id, Some(incident));
+
+        let mut info = ing::message(agent, "web-01");
+        info.event.severity = ravn_core::Severity::Info;
+        if let ravn_core::Payload::FailedUnit(p) = &mut info.event.payload {
+            p.unit = "other.service".into();
+        }
+        assert!(persist_message(&state, &info).await);
+        prepare_done(&state).await;
+        let (_, n) = delivery.rx.try_recv().expect("an untracked event notifies");
+        assert_eq!((n.kind, n.incident_id), (Kind::Event, None));
+        assert!(delivery.rx.try_recv().is_err());
+
+        let silent = Uuid::now_v7();
+        db::record_heartbeat(&pool, &ing::heartbeat(silent, "web-02"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE agents SET last_seen = now() - interval '10 minutes' WHERE agent_id = $1",
+        )
+        .bind(silent)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let window = std::time::Duration::from_secs(300);
+        assert_eq!(sweep_silence(&state, window, true).await.unwrap(), 1);
+        let (_, n) = delivery.rx.try_recv().expect("the silence notifies");
+        assert!(n.incident_id.is_some());
+        db::record_heartbeat(&pool, &ing::heartbeat(silent, "web-02"))
+            .await
+            .unwrap();
+        assert_eq!(sweep_silence(&state, window, true).await.unwrap(), 1);
+        assert!(
+            delivery.rx.try_recv().is_err(),
+            "the recovery resolves, silently"
+        );
+        let (status, by): (String, Option<String>) =
+            sqlx::query_as("SELECT status, resolved_by FROM incidents WHERE host = 'web-02'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((status.as_str(), by.as_deref()), ("resolved", Some("auto")));
+
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// Viewers read incidents, admins acknowledge and resolve them; wrong
+    /// states are 409, unknown ids 404 (#252).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn incidents_api() {
+        use crate::ingest::{persist_message, tests as ing};
+        use crate::remediation::tests as rem;
+
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let mut state = test_state(pool.clone()).await;
+        state.templates = std::sync::Arc::new(rem::registry());
+        let app = router(state.clone());
+        let message = ing::message(Uuid::now_v7(), "web-01");
+        assert!(persist_message(&state, &message).await);
+        prepare_done(&state).await;
+        let get = |uri: String| {
+            let app = app.clone();
+            async move {
+                let request = Request::get(&uri)
+                    .header(AUTHORIZATION, "Bearer test-viewer")
+                    .body(Body::empty())
+                    .unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice(&body).unwrap_or_default())
+            }
+        };
+
+        let (status, list): (_, serde_json::Value) =
+            get("/api/incidents?status=active".into()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+        let id = list[0]["id"].as_str().unwrap().to_string();
+        let (status, detail) = get(format!("/api/incidents/{id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["incident"]["status"], "open");
+        assert_eq!(detail["events"][0]["id"], message.event.id.to_string());
+        assert_eq!(
+            detail["remediations"].as_array().unwrap().len(),
+            1,
+            "{detail}"
+        );
+        assert_eq!(detail["remediations"][0]["decision_state"], "pending");
+
+        let ack = format!("/api/incidents/{id}/acknowledge");
+        let resolve = format!("/api/incidents/{id}/resolve");
+        let empty = || Some(serde_json::json!({}));
+        assert_eq!(
+            call(&app, &ack, "test-viewer", empty()).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, &resolve, "test-viewer", empty()).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, &ack, "test-admin", empty()).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, &ack, "test-admin", empty()).await,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            call(&app, &resolve, "test-admin", empty()).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, &resolve, "test-admin", empty()).await,
+            StatusCode::CONFLICT
+        );
+        let (_, detail) = get(format!("/api/incidents/{id}")).await;
+        assert_eq!(detail["incident"]["acknowledged_by"], "token:admin-token");
+        assert_eq!(detail["incident"]["resolved_by"], "token:admin-token");
+
+        assert_eq!(
+            get("/api/incidents?status=bogus".into()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let (status, all) = get("/api/incidents?status=resolved".into()).await;
+        assert_eq!((status, all.as_array().unwrap().len()), (StatusCode::OK, 1));
+        let ghost = Uuid::now_v7();
+        assert_eq!(
+            get(format!("/api/incidents/{ghost}")).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(
+                &app,
+                &format!("/api/incidents/{ghost}/resolve"),
+                "test-admin",
+                empty()
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
 
         rem::drop_scratch_db(admin, pool, name).await;
     }
@@ -5726,6 +5993,48 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(rows().await.len(), 2);
         assert_eq!(drain(), ["DiskFull: / is 97% full"]);
+        drop_scratch(admin, pool, name).await;
+    }
+
+    /// A resolved alert resolves its incident; a refire reopens it (#252).
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn alert_resolve_resolves_incident() {
+        use crate::alert::ingest_alerts;
+        use crate::remediation::tests as rem;
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let state = test_state(pool.clone()).await;
+        let alert = |status: &str| {
+            webhook_alert(serde_json::json!({
+                "labels": {"alertname": "DiskFull", "instance": "web-01:9100"},
+                "status": status, "startsAt": "2026-12-25T10:00:00Z", "fingerprint": "fp-1"
+            }))
+        };
+        let incident = || async {
+            sqlx::query_as::<_, (Uuid, String, Option<String>)>(
+                "SELECT id, status, resolved_by FROM incidents",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        };
+        ingest_alerts(&state, "alertmanager", vec![alert("firing")])
+            .await
+            .unwrap();
+        let open = incident().await;
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].1, "open");
+        ingest_alerts(&state, "alertmanager", vec![alert("resolved")])
+            .await
+            .unwrap();
+        assert_eq!(
+            incident().await,
+            [(open[0].0, "resolved".into(), Some("auto".into()))]
+        );
+        ingest_alerts(&state, "alertmanager", vec![alert("firing")])
+            .await
+            .unwrap();
+        assert_eq!(incident().await, [(open[0].0, "open".into(), None)]);
         drop_scratch(admin, pool, name).await;
     }
 

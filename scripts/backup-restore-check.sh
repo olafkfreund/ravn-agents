@@ -99,6 +99,16 @@ SELECT 'backup-restore-check', id, to_jsonb(s), to_jsonb(s) FROM silences s LIMI
 UPDATE events SET silenced_by = (SELECT id FROM silences WHERE kind = 'silence') WHERE host = 'host-1';
 INSERT INTO open_alerts (fingerprint, event_id, occurred_at)
 SELECT 'fp-' || id, id, occurred_at FROM events LIMIT 3;
+INSERT INTO incidents (id, key, host, title, severity, status, opened_at, last_seen_at,
+                       event_count, acknowledged_at, acknowledged_by, resolved_at, resolved_by)
+SELECT gen_random_uuid(), 'host-1|FailedUnit:demo-' || n || ':failed', 'host-1',
+       'unit failed: demo-' || n, 'error', s, now() - interval '1 hour', now(), 1,
+       CASE WHEN s <> 'open' THEN now() END, CASE WHEN s <> 'open' THEN 'backup-restore-check' END,
+       CASE WHEN s = 'resolved' THEN now() END, CASE WHEN s = 'resolved' THEN 'auto' END
+  FROM (VALUES (1, 'open'), (2, 'acknowledged'), (3, 'resolved')) AS v(n, s);
+INSERT INTO incident_events (incident_id, event_id, occurred_at)
+SELECT i.id, e.id, e.occurred_at
+  FROM incidents i, LATERAL (SELECT id, occurred_at FROM events ORDER BY id LIMIT 2) e;
 SQL
   # A later migration that adds a table or an append-only table must extend this script.
   guarded=$(sql "$src" -c "SELECT string_agg(DISTINCT c.relname, ' ' ORDER BY c.relname)

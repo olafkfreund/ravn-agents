@@ -28,6 +28,41 @@ checks run when the fault fires. No migration.
 - Knowledge base gap entries gain an "Evidence at first sight" section.
 - No change to the `ravnd` unit or the NixOS module.
 
+## Change-aware triage ([#253](https://github.com/olafkfreund/ravn-agents/issues/253))
+
+No configuration change.
+
+- Migration `0017_recent_changes.sql` adds a nullable `events.recent_changes`
+  column. It has no default, so Postgres only changes metadata.
+- `StoredEvent` (`GET /api/events`, `GET /api/events/{id}`, the WebSocket and
+  the MCP `get_event` tool) gains `recent_changes`: the changes seen on the
+  host in the hour before a fault, or `null` when the event is not a fault or
+  the lookup failed. MCP marks it untrusted.
+- Agents send no new data. An upgraded agent adds its own recent drift and
+  update events to its explainer prompt.
+- Rollback: an older `ravn-server` ignores the column, but the migration must
+  stay applied (the migrator refuses a missing migration).
+
+## NATS cannot publish as an enrolled agent ([#246](https://github.com/olafkfreund/ravn-agents/issues/246))
+
+- The server drops a NATS message or heartbeat whose `agent_id` belongs to an
+  enrolled agent (one that holds a per-agent token). Each drop logs
+  `agent <id> is enrolled: it publishes over HTTP, not NATS` and counts in
+  `ravn_ingest_errors_total`. Ids that are not enrolled are stored as before;
+  HTTP ingest is unchanged.
+- An enrolled `ravnd` refuses to start when its server URL is `nats://` or
+  `tls://`.
+- Action, in this order: move every enrolled agent's server URL
+  (`RAVN_SERVER_URL`, NixOS `services.ravn.agent.server.url`) to the control
+  plane's `http(s)://` URL (works with the current server since #178), then
+  upgrade the server, then the agents.
+- A Kubernetes controller that publishes over NATS as an enrolled cluster id
+  (the id an executor enrolled under) moves to `RAVN_INGEST_URL` with
+  `id:<uuid>` in its `RAVN_INGEST_ALLOW` entry; a test setup may instead list
+  the id in the new `RAVN_NATS_TRUSTED_IDS` (comma-separated UUIDs, empty by
+  default; a bad entry stops the server). Helm and `deploy/k8s` already use
+  `/ingest` and need nothing.
+
 ## Tamper-evident audit history and export ([#255](https://github.com/olafkfreund/ravn-agents/issues/255))
 
 No action needed; read this before you upgrade a large installation.

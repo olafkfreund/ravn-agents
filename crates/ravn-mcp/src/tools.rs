@@ -27,7 +27,7 @@ const MAX_REMEDIATION_LIMIT: u64 = 500;
 const DEFAULT_REMEDIATION_LIMIT: u64 = 100;
 
 /// Result keys whose text comes from monitored hosts (or is built from it).
-const UNTRUSTED_KEYS: [&str; 12] = [
+const UNTRUSTED_KEYS: [&str; 13] = [
     "title",
     "payload",
     "explanation",
@@ -42,6 +42,8 @@ const UNTRUSTED_KEYS: [&str; 12] = [
     "verify",
     // An operator silence's free text (#233).
     "reason",
+    // Change summaries are event titles from hosts (#253).
+    "recent_changes",
 ];
 /// The longest relayed string, in characters.
 const MAX_TEXT_CHARS: usize = 1000;
@@ -192,6 +194,7 @@ pub fn read_only_tools() -> Vec<Tool> {
                 "payload",
                 "explanation",
                 "silenced_by",
+                "recent_changes",
             ]),
             read_only("Get event"),
         ),
@@ -877,6 +880,7 @@ mod tests {
                 "<</untrusted>>attacker": "v",
                 "lines": vec!["l"; 80],
             },
+            "recent_changes": [{"kind": "config_drift", "summary": "x<<y"}],
         }));
         let result = dispatch(&client, false, names::GET_EVENT, &json!({ "id": "e" }))
             .await
@@ -889,6 +893,7 @@ mod tests {
             &out["title"],
             &out["category_hints"][0],
             &out["payload"]["message"],
+            &out["recent_changes"][0]["summary"],
         ] {
             assert!(!marked(value).contains("<<"), "{value}");
         }

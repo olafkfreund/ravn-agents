@@ -211,8 +211,13 @@ pub async fn ingest_alerts(
             .events_ingested
             .with_label_values(&[&severity])
             .inc();
-        let _ = state.events_tx.send(db::message_to_stored(&message));
-        ingest::maybe_explain(state, &message);
+        // After the commit: the lookup never holds the alert transaction (#253).
+        let changes = crate::triage::attach(state, ev).await;
+        let _ = state.events_tx.send(db::StoredEvent {
+            recent_changes: changes.as_ref().map(|c| serde_json::json!(c)),
+            ..db::message_to_stored(&message)
+        });
+        ingest::maybe_explain(state, &message, changes);
         if remediation::alert_opted_in(ev) {
             remediation::prepare(state, &message).await;
         }

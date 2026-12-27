@@ -6,6 +6,7 @@
 //! [`Explanation`] (produced later by local inference). Everything the agent
 //! emits and the control plane persists/serves is expressed in these types.
 
+mod change;
 mod enrollment;
 mod event;
 pub mod evidence;
@@ -15,6 +16,9 @@ mod payload;
 mod redact;
 mod remediation;
 
+pub use change::{
+    changes_prompt, is_fault, RecentChange, CHANGE_WINDOW_MINUTES, MAX_RECENT_CHANGES,
+};
 pub use enrollment::{EnrollRequest, EnrollResponse};
 pub use event::{AgentId, Event, Severity, Source};
 pub use evidence::{checks_for, evidence_prompt, EvidenceCheck, EvidenceItem};

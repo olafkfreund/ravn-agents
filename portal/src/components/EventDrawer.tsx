@@ -40,6 +40,7 @@ export function EventDrawer({ event, onClose }: { event: StoredEvent | null; onC
   const evidence = Array.isArray(rawEvidence)
     ? (rawEvidence as EvidenceItem[]).filter((i) => typeof i?.check?.kind === "string" && typeof i.output === "string")
     : [];
+  const changes = event.recent_changes as { at: string; kind: string; summary: string }[] | null | undefined;
 
   return (
     <div className="fixed inset-0 z-50">
@@ -99,6 +100,24 @@ export function EventDrawer({ event, onClose }: { event: StoredEvent | null; onC
               </p>
             )}
           </section>
+
+          {/* Recent changes before a fault (#253) */}
+          {Array.isArray(changes) && (
+            <div>
+              <p className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.14em] text-fg-mute">Recent changes</p>
+              {changes.length === 0 ? (
+                <p className="text-sm text-fg-mute">No changes seen in the hour before.</p>
+              ) : (
+                <ul className="space-y-1 text-sm text-fg-dim">
+                  {changes.map((c, i) => (
+                    <li key={i} className="break-words">
+                      <span className="font-mono text-xs text-fg-mute">{absoluteTime(c.at)}</span> · {c.kind} · {c.summary}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
 
           {/* Metadata */}
           <dl className="grid grid-cols-2 gap-4">

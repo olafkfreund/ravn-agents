@@ -107,6 +107,11 @@ controller:
     # grants the controller `list` on every Secret (see SECURITY.md).
     tlsSecrets: false
 
+  # Read the previous container log of a faulting pod for its evidence (#251).
+  # Off by default: it grants `get` on every pod's log, and it also lets the
+  # log scraper work, which then emits log-line events (see SECURITY.md).
+  podLogs: false
+
   replicaCount: 1
 
   resources:

@@ -147,7 +147,8 @@ pkgs.testers.runNixOSTest {
     systemd.services.dummy = {
       description = "Dummy healable unit (air-gapped test)";
       serviceConfig = {
-        ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+        # The fixture secret must reach the journal but no stored event (#251).
+        ExecStart = "${pkgs.bash}/bin/sh -c 'echo password=Fixture-Pw-251; exec ${pkgs.coreutils}/bin/sleep infinity'";
         Restart = "no";
       };
     };
@@ -187,6 +188,11 @@ pkgs.testers.runNixOSTest {
     # ── 4. Run the heal loop ────────────────────────────────────────────────
     # Drive dummy into failed state.
     machine.succeed("systemctl start dummy.service")
+    # The echo must have run before the kill, or the secret check proves nothing.
+    machine.wait_until_succeeds(
+        "journalctl -u dummy.service --no-pager | grep -q password=Fixture-Pw-251",
+        timeout=30,
+    )
     machine.succeed("systemctl kill -s SIGKILL dummy.service")
     machine.wait_until_succeeds("systemctl is-failed dummy.service", timeout=30)
 
@@ -209,6 +215,21 @@ pkgs.testers.runNixOSTest {
         raise Exception("no pending proposal for dummy.service")
 
     rid = pending_id()
+
+    # The failed-unit event carries a redacted evidence bundle (#251).
+    events = json.loads(
+        machine.succeed("curl -sf 'http://127.0.0.1:8080/api/events?source=failed_unit&limit=50'")
+    )
+    dummy = [e for e in events if e["payload"].get("unit") == "dummy.service"]
+    assert dummy, f"no failed_unit event for dummy.service: {events}"
+    event = dummy[-1]  # the first failure; the list is newest first
+    evidence = {i["check"]["kind"]: i for i in event["payload"].get("evidence", [])}
+    assert set(evidence) == {"unit_status", "journal_tail", "disk_usage"}, event
+    assert "Result=signal" in evidence["unit_status"]["output"], evidence["unit_status"]
+    assert "[REDACTED]" in evidence["journal_tail"]["output"], evidence["journal_tail"]
+    for item in evidence.values():
+        assert len(item["output"].encode()) <= 4096, item
+    assert "Fixture-Pw-251" not in json.dumps(event), event
 
     # Approve and wait for the heal.
     machine.succeed(f"curl -sf -X POST http://127.0.0.1:8080/api/remediations/{rid}/approve")

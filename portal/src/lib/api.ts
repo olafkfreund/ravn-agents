@@ -32,7 +32,7 @@ api.use({
 });
 
 /** API access role resolved by the control plane for the current user. */
-export type Role = "admin" | "viewer";
+export type Role = "admin" | "operator" | "viewer";
 
 /** Raised when `/api/me` rejects the presented token (401 or 403). */
 export class TokenRejected extends Error {
@@ -286,9 +286,13 @@ export function nextBefore(
   return last === before ? undefined : last;
 }
 
-/** Approve a pending remediation: signs a command and enqueues it for the agent. */
-export async function approveRemediation(id: string): Promise<void> {
-  await remediationFetch(`/api/remediations/${id}/approve`, { method: "POST" });
+/** Approve a pending remediation: signs a command and enqueues it for the agent.
+ *  `true` when the approval was recorded and a second, different approver must
+ *  approve before anything is queued (#245). */
+export async function approveRemediation(id: string): Promise<boolean> {
+  const res = await remediationFetch(`/api/remediations/${id}/approve`, { method: "POST" });
+  const body = (await res.json()) as { awaiting_second_approver?: boolean };
+  return body.awaiting_second_approver === true;
 }
 
 /** Reject a pending remediation. */

@@ -9,7 +9,7 @@ use anyhow::Context;
 use chrono::{DateTime, Days, Duration, NaiveDate, NaiveTime, Utc};
 use ravn_core::{
     ActionResult, ActionStatus, ApprovalRef, CommandEnvelope, Decision, Effectiveness, Heartbeat,
-    Message, RemediationProposal, RemediationRecord,
+    Message, RemediationProposal, RemediationRecord, RiskTier,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
@@ -45,6 +45,9 @@ pub struct StoredEvent {
     pub explanation: Option<serde_json::Value>,
     /// The operator silence that quieted this event at ingest (#233).
     pub silenced_by: Option<Uuid>,
+    /// Changes seen on the host in the hour before this fault (#253); null when not a fault.
+    #[schema(value_type = Option<Vec<Object>>)]
+    pub recent_changes: Option<serde_json::Value>,
 }
 
 /// Connect to PostgreSQL and verify the connection.
@@ -356,6 +359,7 @@ pub fn message_to_stored(msg: &Message) -> StoredEvent {
             .as_ref()
             .map(|e| serde_json::to_value(e).unwrap_or(serde_json::Value::Null)),
         silenced_by: None,
+        recent_changes: None,
     }
 }
 
@@ -378,6 +382,7 @@ pub fn synthetic_event_to_stored(ev: &ravn_core::Event) -> StoredEvent {
         payload: serde_json::to_value(&ev.payload).unwrap_or(serde_json::Value::Null),
         explanation: None,
         silenced_by: None,
+        recent_changes: None,
     }
 }
 
@@ -386,7 +391,7 @@ pub fn synthetic_event_to_stored(ev: &ravn_core::Event) -> StoredEvent {
 pub struct EventQuery {
     pub host: Option<String>,
     pub severities: Vec<String>,
-    pub source: Option<String>,
+    pub sources: Vec<String>,
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
     pub text: Option<String>,
@@ -396,10 +401,24 @@ pub struct EventQuery {
 
 /// Events matching `q`, newest first (`occurred_at DESC, id DESC`).
 pub async fn list_events(pool: &PgPool, q: &EventQuery) -> anyhow::Result<Vec<StoredEvent>> {
+    // Read-only: the transaction only scopes the timeout and is dropped without commit.
+    let mut tx = pool.begin().await.context("starting event list")?;
+    // shortcut: a rare `text` with no time range walks the whole index and is cut at 5 s; add pg_trgm if searches time out.
+    sqlx::query("SET LOCAL statement_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    list_events_on(&mut tx, q).await
+}
+
+/// `list_events` on a caller's connection, under the caller's timeout.
+pub async fn list_events_on(
+    conn: &mut PgConnection,
+    q: &EventQuery,
+) -> anyhow::Result<Vec<StoredEvent>> {
     let mut sql = sqlx::QueryBuilder::<sqlx::Postgres>::new(
         "SELECT id, occurred_at, observed_at, received_at, agent_id, host, \
-         severity, source, title, category_hints, payload, explanation, silenced_by \
-         FROM events WHERE true",
+         severity, source, title, category_hints, payload, explanation, silenced_by, \
+         recent_changes FROM events WHERE true",
     );
     // Only present filters, so each combination is planned with its values.
     if let Some(host) = &q.host {
@@ -410,8 +429,10 @@ pub async fn list_events(pool: &PgPool, q: &EventQuery) -> anyhow::Result<Vec<St
             .push_bind(&q.severities)
             .push(")");
     }
-    if let Some(source) = &q.source {
-        sql.push(" AND source = ").push_bind(source);
+    if !q.sources.is_empty() {
+        sql.push(" AND source = ANY(")
+            .push_bind(&q.sources)
+            .push(")");
     }
     if let Some(since) = q.since {
         sql.push(" AND occurred_at >= ").push_bind(since);
@@ -438,14 +459,8 @@ pub async fn list_events(pool: &PgPool, q: &EventQuery) -> anyhow::Result<Vec<St
     }
     sql.push(" ORDER BY occurred_at DESC, id DESC LIMIT ")
         .push_bind(q.limit);
-    // Read-only: the transaction only scopes the timeout and is dropped without commit.
-    let mut tx = pool.begin().await.context("starting event list")?;
-    // shortcut: a rare `text` with no time range walks the whole index and is cut at 5 s; add pg_trgm if searches time out.
-    sqlx::query("SET LOCAL statement_timeout = '5s'")
-        .execute(&mut *tx)
-        .await?;
     sql.build_query_as::<StoredEvent>()
-        .fetch_all(&mut *tx)
+        .fetch_all(conn)
         .await
         .context("listing events")
 }
@@ -455,7 +470,8 @@ pub async fn get_event(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<StoredE
     sqlx::query_as::<_, StoredEvent>(
         r#"
         SELECT id, occurred_at, observed_at, received_at, agent_id, host,
-               severity, source, title, category_hints, payload, explanation, silenced_by
+               severity, source, title, category_hints, payload, explanation, silenced_by,
+               recent_changes
         FROM events
         WHERE id = $1
         "#,
@@ -464,6 +480,87 @@ pub async fn get_event(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<StoredE
     .fetch_optional(pool)
     .await
     .context("fetching event")
+}
+
+/// Store the changes found for a new fault (#253).
+pub async fn set_recent_changes<'e>(
+    pool: impl PgExecutor<'e>,
+    id: Uuid,
+    at: DateTime<Utc>,
+    changes: &[ravn_core::RecentChange],
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE events SET recent_changes = $3 WHERE id = $1 AND occurred_at = $2")
+        .bind(id)
+        .bind(at)
+        .bind(sqlx::types::Json(changes))
+        .execute(pool)
+        .await
+        .context("storing recent changes")?;
+    Ok(())
+}
+
+/// The changes stored with an event; `None` when not a fault or not looked up.
+pub async fn recent_changes_of(
+    pool: &PgPool,
+    id: Uuid,
+    at: DateTime<Utc>,
+) -> anyhow::Result<Option<Vec<ravn_core::RecentChange>>> {
+    let row: Option<Option<sqlx::types::Json<Vec<ravn_core::RecentChange>>>> =
+        sqlx::query_scalar("SELECT recent_changes FROM events WHERE id = $1 AND occurred_at = $2")
+            .bind(id)
+            .bind(at)
+            .fetch_optional(pool)
+            .await
+            .context("reading recent changes")?;
+    Ok(row.flatten().map(|j| j.0))
+}
+
+/// Remediation commands dispatched to `host` in `[since, until)`, newest first,
+/// as (dispatched at, template, outcome). With a namespace, only those whose
+/// proposal has no namespace or the same one (#253).
+pub async fn recent_remediations<'e>(
+    pool: impl PgExecutor<'e>,
+    host: &str,
+    namespace: Option<&str>,
+    since: DateTime<Utc>,
+    until: DateTime<Utc>,
+    limit: i64,
+) -> anyhow::Result<Vec<(DateTime<Utc>, String, Option<String>)>> {
+    // shortcut: no created_at index on remediation_commands (one row per dispatched command); add one if the table grows past a few thousand rows.
+    sqlx::query_as(
+        "SELECT c.created_at, r.template_id, c.outcome \
+         FROM remediation_commands c JOIN remediation_records r ON r.command_id = c.command_id \
+         WHERE r.host = $1 AND c.created_at >= $3 AND c.created_at < $4 \
+           AND ($2::text IS NULL OR coalesce(r.proposal->'params'->>'namespace', $2) = $2) \
+         ORDER BY c.created_at DESC LIMIT $5",
+    )
+    .bind(host)
+    .bind(namespace)
+    .bind(since)
+    .bind(until)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .context("reading recent remediations")
+}
+
+/// Control changes in `[since, until)`, newest first, as (at, old, new) (#253).
+pub async fn recent_control_changes<'e>(
+    pool: impl PgExecutor<'e>,
+    since: DateTime<Utc>,
+    until: DateTime<Utc>,
+    limit: i64,
+) -> anyhow::Result<Vec<(DateTime<Utc>, serde_json::Value, serde_json::Value)>> {
+    sqlx::query_as(
+        "SELECT changed_at, old, new FROM control_state_audit \
+         WHERE changed_at >= $1 AND changed_at < $2 ORDER BY changed_at DESC LIMIT $3",
+    )
+    .bind(since)
+    .bind(until)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .context("reading recent control changes")
 }
 
 /// A registered agent with its derived liveness status and labels.
@@ -1014,6 +1111,13 @@ pub enum Decided {
     Frozen,
     /// Older than the proposal limit: marked expired, nothing run.
     Expired,
+    /// The first of two approvals is recorded; nothing queued (#245).
+    AwaitingSecond,
+    /// The second approval came from the first approver; nothing changed (#245).
+    SameApprover,
+    /// A shared credential (a static token or `insecure`) approved where two
+    /// named users must; nothing changed (#245).
+    NamedApproverRequired,
 }
 
 /// Outcome of an agent's report.
@@ -1134,7 +1238,11 @@ pub async fn expire_proposals(
              (proposal_id, proposal_created_at, kind, actor, detail)
          SELECT proposal_id, proposal_created_at, 'expired', 'system',
                 jsonb_build_object('ttl_secs', $2::bigint)
-         FROM gone",
+         FROM gone
+         -- The sort takes every row lock of `gone` before the first insert takes
+         -- the audit chain lock (#255): no deadlock with a decision that holds
+         -- a row and appends.
+         ORDER BY proposal_created_at, proposal_id",
     )
     .bind(sqlx::types::Json(&decision))
     .bind(ttl_secs as f64)
@@ -1438,12 +1546,15 @@ pub async fn insert_auto_approved_remediation(
 }
 
 /// Approve a pending proposal and queue its command, atomically: of any number
-/// of concurrent calls, one gets [`Decided::Done`].
+/// of concurrent calls, one gets [`Decided::Done`]. With `second_approver` set
+/// and the envelope's tier at or above it, the first approval is only recorded
+/// ([`Decided::AwaitingSecond`]) and a different identity must approve (#245).
 pub async fn approve_remediation(
     pool: &PgPool,
     proposal_id: Uuid,
     envelope: &CommandEnvelope,
     proposal_ttl_secs: i64,
+    second_approver: Option<RiskTier>,
 ) -> anyhow::Result<Decided> {
     let decision = Decision::Approved {
         by: envelope.approval_ref.clone(),
@@ -1462,6 +1573,51 @@ pub async fn approve_remediation(
     if expire_proposals(&mut tx, proposal_ttl_secs, Some(proposal_id)).await? > 0 {
         tx.commit().await?;
         return Ok(Decided::Expired);
+    }
+    if second_approver.is_some_and(|tier| envelope.risk_tier >= tier) {
+        // The row lock serializes approvals of one proposal, so a concurrent
+        // first approval is seen below (after `control_state`: freeze's order).
+        let locked: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT proposal_created_at FROM remediation_records
+             WHERE proposal_id = $1 AND decision_state = 'pending' FOR UPDATE",
+        )
+        .bind(proposal_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("locking remediation")?;
+        let Some(created_at) = locked else {
+            tx.rollback().await?;
+            return not_pending(pool, proposal_id).await;
+        };
+        let actor = approver(&envelope.approval_ref);
+        // A static token or `insecure` is shared: whoever holds it may also be
+        // the other approver, so only named users count here.
+        if !actor.starts_with("user:") {
+            tx.rollback().await?;
+            return Ok(Decided::NamedApproverRequired);
+        }
+        let first: Option<String> = sqlx::query_scalar(
+            "SELECT actor FROM remediation_transitions
+             WHERE proposal_id = $1 AND kind = 'first_approval' LIMIT 1",
+        )
+        .bind(proposal_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("reading first approval")?;
+        match first {
+            None => {
+                let detail = serde_json::json!({ "risk_tier": envelope.risk_tier });
+                let key = (proposal_id, created_at);
+                append_transition(&mut tx, key, "first_approval", actor, Some(detail)).await?;
+                tx.commit().await?;
+                return Ok(Decided::AwaitingSecond);
+            }
+            Some(first) if first == actor => {
+                tx.rollback().await?;
+                return Ok(Decided::SameApprover);
+            }
+            Some(_) => {} // a second, different approver: approve as usual
+        }
     }
     let created_at: Option<DateTime<Utc>> = sqlx::query_scalar(
         r#"
@@ -1655,7 +1811,9 @@ pub async fn mark_recurrence(
                 (proposal_id, proposal_created_at, kind, actor, detail)
          SELECT proposal_id, proposal_created_at, 'recurred', 'system',
                 jsonb_build_object('event_id', $4::uuid, 'occurred_at', $3)
-           FROM hit",
+           FROM hit
+         -- Every row lock before the audit chain lock, as in `expire_proposals`.
+         ORDER BY proposal_created_at, proposal_id",
     )
     .bind(host)
     .bind(fault_signature)
@@ -1951,7 +2109,9 @@ pub async fn expire_unverifiable(pool: &PgPool, keyring_kids: &[String]) -> anyh
              (proposal_id, proposal_created_at, kind, actor, detail)
          SELECT proposal_id, proposal_created_at, 'unverifiable', 'system',
                 jsonb_build_object('command_id', command_id, 'kid', kid)
-         FROM dead",
+         FROM dead
+         -- Every row lock before the audit chain lock, as in `expire_proposals`.
+         ORDER BY proposal_created_at, command_id",
     )
     .bind(keyring_kids)
     .execute(pool)
@@ -2192,6 +2352,53 @@ pub(crate) mod tests {
                 "{sql}:\n{plan}"
             );
         }
+        crate::remediation::tests::drop_scratch_db(admin, pool, name).await;
+    }
+
+    /// Migration 0017 (#253): every partition has the nullable column.
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn recent_changes_column() {
+        let (admin, pool, name) = crate::remediation::tests::migrated_scratch_db().await;
+        maintain_event_partitions(&pool, 30, Utc::now())
+            .await
+            .unwrap();
+        let message = crate::ingest::tests::message(Uuid::now_v7(), "h1");
+        insert_message(&pool, &message, None).await.unwrap();
+        sqlx::query("UPDATE events SET recent_changes = '[]'::jsonb WHERE id = $1")
+            .bind(message.event.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (with_column, partitions): (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM pg_attribute a \
+               WHERE a.attrelid = i.inhrelid AND a.attname = 'recent_changes')), count(*) \
+             FROM pg_inherits i WHERE i.inhparent = 'events'::regclass",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(partitions > 1);
+        assert_eq!(with_column, partitions);
+
+        let ev = &message.event;
+        let changes = [ravn_core::RecentChange {
+            at: ev.occurred_at - Duration::minutes(5),
+            kind: "update".into(),
+            summary: "nixos switched".into(),
+            event_id: Some(Uuid::now_v7()),
+        }];
+        set_recent_changes(&pool, ev.id, ev.occurred_at, &changes)
+            .await
+            .unwrap();
+        let stored = get_event(&pool, ev.id).await.unwrap().unwrap();
+        assert_eq!(stored.recent_changes, Some(serde_json::json!(changes)));
+        assert_eq!(
+            recent_changes_of(&pool, ev.id, ev.occurred_at)
+                .await
+                .unwrap(),
+            Some(changes.to_vec())
+        );
         crate::remediation::tests::drop_scratch_db(admin, pool, name).await;
     }
 

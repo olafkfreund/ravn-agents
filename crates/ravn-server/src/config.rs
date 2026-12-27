@@ -43,6 +43,9 @@ pub struct Config {
     /// Hosts each ingest ServiceAccount may report for (#178).
     /// `RAVN_INGEST_ALLOW`, required when ingest auth is configured.
     pub ingest_allow: IngestAllow,
+    /// Enrolled agent ids that may still publish over NATS (#246).
+    /// `RAVN_NATS_TRUSTED_IDS`, comma separated; empty by default.
+    pub nats_trusted_ids: HashSet<uuid::Uuid>,
     /// Origins that may call the API from a browser (#210). `RAVN_CORS_ORIGINS`,
     /// comma separated; empty: no CORS headers.
     pub cors_origins: Vec<HeaderValue>,
@@ -62,6 +65,11 @@ pub struct Config {
     /// active key is trusted). Drop the old pubkey here when rotating, remove it
     /// after the window.
     pub command_previous_keys_dir: Option<String>,
+    /// Public keys (one base64 key per file) trusted to sign the templates and
+    /// the policy file (#244). `RAVN_TEMPLATE_KEYS_DIR`. Set → every template and
+    /// the policy file need a valid `<file>.sig`, or the start fails; unset →
+    /// not checked (a warning).
+    pub template_keys_dir: Option<String>,
     /// Directory of curated remediation templates (#115). `RAVN_TEMPLATES_DIR`,
     /// default `templates`. Missing dir → no proposals.
     pub templates_dir: String,
@@ -71,6 +79,9 @@ pub struct Config {
     /// How long (seconds) a proposal may wait for a decision before it expires (#208).
     /// `RAVN_PROPOSAL_TTL_SECS`, default 3600, at least 60.
     pub proposal_ttl_secs: i64,
+    /// Least risk tier whose human approval needs a second, different approver
+    /// (#245). `RAVN_SECOND_APPROVER_TIER`; `None`: off.
+    pub second_approver_tier: Option<ravn_core::RiskTier>,
     /// How long (seconds) after a remediation succeeds the same fault on the
     /// same host counts as a recurrence (#234). `RAVN_REMEDIATION_SOAK_SECS`,
     /// default 900, 60 to 86 400.
@@ -140,6 +151,8 @@ pub struct OidcConfig {
     pub groups_claim: String,
     /// Group granting admin. `RAVN_OIDC_ADMIN_GROUP`.
     pub admin_group: Option<String>,
+    /// Group granting operator (approve and reject). `RAVN_OIDC_OPERATOR_GROUP`.
+    pub operator_group: Option<String>,
     /// Group required for viewer access. `RAVN_OIDC_VIEWER_GROUP` (optional;
     /// when unset, any authenticated user is a viewer).
     pub viewer_group: Option<String>,
@@ -246,6 +259,18 @@ fn is_host_port(authority: &str) -> bool {
 /// ServiceAccount `sub` → hosts it may report for; `*` means any host.
 pub type IngestAllow = HashMap<String, HashSet<String>>;
 
+/// `RAVN_SECOND_APPROVER_TIER` (#245): unset or empty is off; `guarded` or
+/// `dangerous`; anything else refuses to start.
+fn second_approver_tier(raw: Option<&str>) -> anyhow::Result<Option<ravn_core::RiskTier>> {
+    use ravn_core::RiskTier;
+    match raw {
+        None | Some("") => Ok(None),
+        Some("guarded") => Ok(Some(RiskTier::Guarded)),
+        Some("dangerous") => Ok(Some(RiskTier::Dangerous)),
+        Some(_) => anyhow::bail!("RAVN_SECOND_APPROVER_TIER must be guarded or dangerous"),
+    }
+}
+
 /// `RAVN_AGENT_SILENT_SECS` (#212): unset or unparsable is 300, `0` is off,
 /// and any other value is at least 60 (a few missed heartbeats must not flap).
 fn agent_silent_secs(raw: Option<&str>) -> u64 {
@@ -300,6 +325,22 @@ fn ingest_allow_from_env(
          ServiceAccounts and hosts: <sub>=<host>[,<host>];<sub>=*"
     );
     Ok(allow)
+}
+
+/// `RAVN_NATS_TRUSTED_IDS` (#246): enrolled agent ids that may still publish
+/// over NATS, comma separated. A bad or nil entry is an error.
+fn nats_trusted_ids_from_env(raw: Option<&str>) -> anyhow::Result<HashSet<uuid::Uuid>> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let id = uuid::Uuid::parse_str(s)
+                .with_context(|| format!("RAVN_NATS_TRUSTED_IDS: {s:?} is not a UUID"))?;
+            anyhow::ensure!(!id.is_nil(), "RAVN_NATS_TRUSTED_IDS: nil agent id");
+            Ok(id)
+        })
+        .collect()
 }
 
 /// Source of the OIDC JWKS document.
@@ -439,11 +480,14 @@ impl Config {
             &token,
             ingest_auth.is_some() || ingest_token_review.is_some(),
         )?;
+        let nats_trusted_ids =
+            nats_trusted_ids_from_env(token("RAVN_NATS_TRUSTED_IDS").as_deref())?;
         let cors_origins = parse_cors_origins(token("RAVN_CORS_ORIGINS").as_deref())?;
         let inference = Self::inference_from_env(&token)?;
         let oidc = Self::oidc_from_env(&token)?;
         let command_key_path = token("RAVN_COMMAND_KEY");
         let command_previous_keys_dir = token("RAVN_COMMAND_PREVIOUS_KEYS_DIR");
+        let template_keys_dir = token("RAVN_TEMPLATE_KEYS_DIR");
         let templates_dir = token("RAVN_TEMPLATES_DIR").unwrap_or_else(|| "templates".to_string());
         let command_ttl_secs = std::env::var("RAVN_COMMAND_TTL_SECS")
             .ok()
@@ -451,6 +495,8 @@ impl Config {
             .unwrap_or(300)
             .max(1);
         let proposal_ttl_secs = proposal_ttl_secs(std::env::var("RAVN_PROPOSAL_TTL_SECS").ok());
+        let second_approver_tier =
+            second_approver_tier(token("RAVN_SECOND_APPROVER_TIER").as_deref())?;
         let soak_secs = soak_secs(std::env::var("RAVN_REMEDIATION_SOAK_SECS").ok());
         let agent_silent_secs =
             agent_silent_secs(std::env::var("RAVN_AGENT_SILENT_SECS").ok().as_deref());
@@ -531,14 +577,17 @@ impl Config {
             ingest_auth,
             ingest_token_review,
             ingest_allow,
+            nats_trusted_ids,
             cors_origins,
             inference,
             oidc,
             command_key_path,
             command_previous_keys_dir,
+            template_keys_dir,
             templates_dir,
             command_ttl_secs,
             proposal_ttl_secs,
+            second_approver_tier,
             soak_secs,
             agent_silent_secs,
             kb_dir,
@@ -612,6 +661,7 @@ impl Config {
         let client_id = token("RAVN_OIDC_CLIENT_ID").unwrap_or_else(|| audience.clone());
         let groups_claim = token("RAVN_OIDC_GROUPS_CLAIM").unwrap_or_else(|| "groups".to_string());
         let admin_group = token("RAVN_OIDC_ADMIN_GROUP");
+        let operator_group = token("RAVN_OIDC_OPERATOR_GROUP");
         let viewer_group = token("RAVN_OIDC_VIEWER_GROUP");
         let scopes =
             token("RAVN_OIDC_SCOPES").unwrap_or_else(|| "openid profile email groups".to_string());
@@ -622,6 +672,7 @@ impl Config {
             client_id,
             groups_claim,
             admin_group,
+            operator_group,
             viewer_group,
             scopes,
         }))
@@ -803,6 +854,28 @@ mod tests {
     }
 
     #[test]
+    fn second_approver_tier_parses_and_refuses_others() {
+        use ravn_core::RiskTier;
+        assert_eq!(second_approver_tier(None).unwrap(), None);
+        assert_eq!(second_approver_tier(Some("")).unwrap(), None);
+        assert_eq!(
+            second_approver_tier(Some("guarded")).unwrap(),
+            Some(RiskTier::Guarded)
+        );
+        assert_eq!(
+            second_approver_tier(Some("dangerous")).unwrap(),
+            Some(RiskTier::Dangerous)
+        );
+        for raw in ["safe", "x"] {
+            let error = second_approver_tier(Some(raw)).unwrap_err().to_string();
+            assert!(
+                error.contains("RAVN_SECOND_APPROVER_TIER"),
+                "{raw:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn agent_silent_secs_parses() {
         assert_eq!(agent_silent_secs(None), 300);
         assert_eq!(agent_silent_secs(Some("x")), 300);
@@ -903,6 +976,23 @@ mod tests {
     }
 
     #[test]
+    fn nats_trusted_ids_parse_and_fail_closed() {
+        assert!(nats_trusted_ids_from_env(None).unwrap().is_empty());
+        assert!(nats_trusted_ids_from_env(Some(" , ")).unwrap().is_empty());
+        let [a, b] = [uuid::Uuid::now_v7(), uuid::Uuid::now_v7()];
+        let ids = nats_trusted_ids_from_env(Some(&format!(" {a} ,{b},"))).unwrap();
+        assert_eq!(ids, [a, b].into());
+        let error = nats_trusted_ids_from_env(Some(&format!("{a},nope")))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("RAVN_NATS_TRUSTED_IDS") && error.contains("\"nope\""),
+            "{error}"
+        );
+        assert!(nats_trusted_ids_from_env(Some(&uuid::Uuid::nil().to_string())).is_err());
+    }
+
+    #[test]
     fn nats_auth_needs_both_or_neither() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("password");
@@ -972,5 +1062,26 @@ mod tests {
             };
             assert_eq!(auth_token(name, &both).unwrap().as_deref(), Some("plain"));
         }
+    }
+
+    #[test]
+    fn oidc_operator_group() {
+        let oidc = |operator: Option<&str>| {
+            let operator = operator.map(str::to_string);
+            Config::oidc_from_env(&|k: &str| match k {
+                "RAVN_OIDC_ISSUER" => Some("https://idp.test".into()),
+                "RAVN_OIDC_JWKS_URL" => Some("https://idp.test/jwks".into()),
+                "RAVN_OIDC_AUDIENCE" => Some("ravn".into()),
+                "RAVN_OIDC_OPERATOR_GROUP" => operator.clone(),
+                _ => None,
+            })
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(
+            oidc(Some("ravn-ops")).operator_group.as_deref(),
+            Some("ravn-ops")
+        );
+        assert_eq!(oidc(None).operator_group, None);
     }
 }

@@ -93,8 +93,9 @@ in
       description = ''
         Control-plane endpoint the agent publishes to. Use `http://` or
         `https://` for a remote agent: it authenticates with the per-agent token
-        issued at enrollment (#178). `nats://` is for trusted local setups only,
-        as the agent sends no NATS password; `ws://` is the M0 WebSocket
+        issued at enrollment (#178). `nats://` is for unenrolled agents in
+        trusted local setups only: the agent sends no NATS credential, and an
+        enrolled agent refuses it (#246); `ws://` is the M0 WebSocket
         fallback (#22).
       '';
     };

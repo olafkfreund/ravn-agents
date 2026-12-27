@@ -124,6 +124,8 @@ pub struct AppState {
     pub ingest_token_review: Option<Arc<TokenReviewValidator>>,
     /// Hosts each ingest ServiceAccount may report for (#178).
     pub ingest_allow: Arc<crate::config::IngestAllow>,
+    /// Enrolled agent ids that may publish over NATS (#246).
+    pub nats_trusted_ids: Arc<std::collections::HashSet<uuid::Uuid>>,
     /// Shared inference client for async K8s-event explanations (#58). `None`
     /// disables explanation generation.
     pub inference: Option<Arc<InferenceClient>>,

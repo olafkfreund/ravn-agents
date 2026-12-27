@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { capabilityText, nextBefore, nextEventCursor, previewErrorMessage, previewRemediation } from "./api.ts";
+import { approveRemediation, capabilityText, nextBefore, nextEventCursor, previewErrorMessage, previewRemediation } from "./api.ts";
 
 const page = (...ids: string[]) => ids.map((id) => ({ proposal: { id } }));
 
@@ -45,4 +45,24 @@ test("nextEventCursor stops on a short page and on a server that ignores the cur
   assert.equal(nextEventCursor(events(), 2), undefined);
   assert.equal(nextEventCursor(events("a", "b", "c"), 2), undefined); // `limit` ignored
   assert.equal(nextEventCursor(events("a", "b"), 2, { before_at: "t-b", before_id: "b" }), undefined); // cursor ignored
+});
+
+test("approveRemediation reports a pending second approval", async (t) => {
+  const { fetch, sessionStorage } = globalThis;
+  t.after(() => Object.assign(globalThis, { fetch, sessionStorage }));
+  Object.assign(globalThis, {
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  });
+  const seen: string[] = [];
+  const replies = [
+    Response.json({ approved: false, awaiting_second_approver: true }, { status: 202 }),
+    Response.json({ approved: true, command_id: "c" }),
+  ];
+  globalThis.fetch = async (input: string | URL | Request, init?: RequestInit) => {
+    seen.push(`${init?.method} ${String(input)}`);
+    return replies.shift()!;
+  };
+  assert.equal(await approveRemediation("p1"), true);
+  assert.equal(await approveRemediation("p1"), false);
+  assert.deepEqual(seen, ["POST /api/remediations/p1/approve", "POST /api/remediations/p1/approve"]);
 });

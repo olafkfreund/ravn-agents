@@ -220,7 +220,7 @@ export function Incidents() {
             <ul className="mt-2 space-y-1 text-sm">
               {detail.remediations.map((r) => (
                 <li key={r.proposal_id} className="flex gap-3">
-                  <Link to="/remediations" className="font-mono text-accent hover:underline focus-ring">
+                  <Link to={`/remediations/${r.proposal_id}`} className="font-mono text-accent hover:underline focus-ring">
                     {r.template_id}
                   </Link>
                   <span className="text-fg-dim">{r.decision_state}</span>

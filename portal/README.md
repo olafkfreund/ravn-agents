@@ -48,8 +48,9 @@ CHROMIUM_PATH=$(which google-chrome-stable) BASE_URL=... pnpm capture
 
 The GIF is stitched from the stills with ImageMagick (`magick`) when present.
 
-## Scope
+## Remediation history
 
-This is the M0 scaffold (#27): app shell, nav, theme toggle, and an Events
-inventory table backed by `GET /api/events`. The live feed (#29), topology view
-(#31–33), and category management (#30) build on this.
+- Open **Details** on a pending or historical proposal to visit `/remediations/:id`. The record shows the triggering event, captured evidence and recent changes, the evaluated policy and actual decision, the issued steps, the agent result and the recurrence assessment. Pending records show a preview. Approval and rejection are available in the queue. Older proposals may lack a policy snapshot, runbook, retained event or command.
+- Open **Execution outcomes** from Remediations. The API `GET /api/remediations/outcomes?days=7` accepts 1–90 days. PostgreSQL supplies the clock. The UTC window includes its start and excludes its end, using proposal creation time. Each agent result counts once. The success fraction measures successful command execution. Mean time to resolve uses successful results with a known, nonnegative time from proposal to finish. The table includes the duration sample count.
+- **Knowledge** lists the local entries in the serving instance's `RAVN_KB_DIR`. The list is empty when the KB is disabled. `/knowledge/:id` displays the Markdown source as text. Use the opaque ID from `GET /api/knowledge` to read `GET /api/knowledge/{id}`.
+- Open **Host timeline** from an agent to visit `/hosts/timeline?host=…`. The API filters by exact host. Config drift and updates appear as changes, alongside events and proposals. `GET /api/hosts/timeline` accepts a limit from 1 to 100 (default 50). For the next page send the three returned cursor fields together, `before_at`, `before_stream` and `before_id`. A null cursor marks the final page.

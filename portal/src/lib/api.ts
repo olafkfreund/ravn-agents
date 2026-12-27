@@ -493,6 +493,76 @@ export async function putSettings(payload: Record<string, unknown>): Promise<voi
   });
 }
 
+// ── Incidents (#252) ───────────────────────────────────────────────────────
+// Not in the OpenAPI schema, like the remediation endpoints.
+
+export type IncidentStatus = "open" | "acknowledged" | "resolved";
+
+export interface Incident {
+  id: string;
+  key: string;
+  host: string;
+  title: string;
+  severity: string;
+  status: IncidentStatus;
+  opened_at: string;
+  last_seen_at: string;
+  event_count: number;
+  acknowledged_at?: string | null;
+  acknowledged_by?: string | null;
+  resolved_at?: string | null;
+  resolved_by?: string | null;
+}
+
+export interface IncidentRemediation {
+  proposal_id: string;
+  template_id: string;
+  decision_state: string;
+  proposal_created_at: string;
+}
+
+export interface IncidentDetail {
+  incident: Incident;
+  events: { id: string; occurred_at: string; severity: string; title: string }[];
+  remediations: IncidentRemediation[];
+}
+
+/** List incidents, newest activity first; `active` means not resolved. */
+export async function listIncidents(status?: IncidentStatus | "active"): Promise<Incident[]> {
+  const res = await remediationFetch(`/api/incidents${status ? `?status=${status}` : ""}`);
+  return (await res.json()) as Incident[];
+}
+
+export async function getIncident(id: string): Promise<IncidentDetail> {
+  const res = await remediationFetch(`/api/incidents/${encodeURIComponent(id)}`);
+  return (await res.json()) as IncidentDetail;
+}
+
+export async function acknowledgeIncident(id: string): Promise<void> {
+  await remediationFetch(`/api/incidents/${encodeURIComponent(id)}/acknowledge`, { method: "POST" });
+}
+
+export async function resolveIncident(id: string): Promise<void> {
+  await remediationFetch(`/api/incidents/${encodeURIComponent(id)}/resolve`, { method: "POST" });
+}
+
+/** A user-facing message for an incident API failure. */
+export function incidentErrorMessage(error: unknown): string {
+  const kind = error instanceof RemediationError ? error.kind : "unreachable";
+  switch (kind) {
+    case "conflict":
+      return (error as RemediationError).message;
+    case "not_found":
+      return "Incident not found — it may have been removed, or this ravn-server predates incidents (#252).";
+    case "unauthorized":
+      return "Not authorized to view incidents — sign in with an account that has access.";
+    case "server":
+      return "The control plane returned an error loading incidents.";
+    default:
+      return "Couldn’t reach the control plane.";
+  }
+}
+
 // ── System health / self-observability (#149) ──────────────────────────────
 
 /** Self-observability snapshot from /api/system/health. */

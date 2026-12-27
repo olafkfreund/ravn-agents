@@ -1,0 +1,46 @@
+# Template: k8s-deployment-rollout-undo (#247)
+#
+# Undoes a Deployment rollout that is stuck past its progress deadline, back
+# to the previous revision only (as `kubectl rollout undo`, no --to-revision).
+#
+# Risk: Guarded — it changes the running version of a workload. The floor of
+#       rollout_undo is guarded, so a person approves it by default.
+#
+# Precondition: the Deployment still reads ProgressDeadlineExceeded (guard
+#   against undoing a rollout a person has already fixed or replaced).
+#
+# Verify: within 300 s the Deployment reads Available (`kubectl rollout status`).
+#
+# Rollback: none — the undo is itself the rollback. If the previous revision
+#   is bad too, verify fails and the record says so; nothing further runs.
+#   A later stall raises a new proposal; approving it flips back to the other
+#   revision, as a second `kubectl rollout undo` would.
+
+id = "k8s-deployment-rollout-undo"
+version = 1
+title = "Undo a stuck Deployment rollout to the previous revision"
+risk_tier = "guarded"
+
+[match]
+source = "kube_workload"
+conditions = { "payload.reason" = "ProgressDeadlineExceeded", "payload.object_kind" = "Deployment" }
+
+[parameters]
+namespace  = { type = "string", from = "payload.namespace" }
+deployment = { type = "string", from = "payload.name" }
+
+[[preconditions]]
+check  = { capability = "deployment_state", namespace = "{{namespace}}", deployment = "{{deployment}}" }
+equals = "ProgressDeadlineExceeded"
+
+[[steps]]
+capability = "rollout_undo"
+namespace  = "{{namespace}}"
+deployment = "{{deployment}}"
+
+[verify]
+check     = { capability = "deployment_state", namespace = "{{namespace}}", deployment = "{{deployment}}" }
+equals    = "Available"
+timeout_s = 300
+
+rollback = "none"

@@ -8,6 +8,7 @@ import { RemediationRecord } from "./pages/RemediationRecord";
 import { Knowledge } from "./pages/Knowledge";
 import { Outcomes } from "./pages/Outcomes";
 import { HostTimeline } from "./pages/HostTimeline";
+import { Incidents } from "./pages/Incidents";
 import { Settings } from "./pages/Settings";
 import { Silences } from "./pages/Silences";
 
@@ -19,6 +20,7 @@ export function App() {
         <Route path="/events" element={<Events />} />
         <Route path="/agents" element={<Agents />} />
         <Route path="/topology" element={<Topology />} />
+        <Route path="/incidents" element={<Incidents />} />
         <Route path="/remediations" element={<Remediations />} />
         <Route path="/remediations/:id" element={<RemediationRecord />} />
         <Route path="/knowledge" element={<Knowledge />} />

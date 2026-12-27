@@ -2112,7 +2112,10 @@ pub(crate) mod tests {
             let (admin, pool, name) = rem::migrated_scratch_db().await;
             let mut state = test_state(pool.clone()).await;
             state.chat_callbacks = true;
-            state.templates = std::sync::Arc::new(rem::registry());
+            state.rules.replace(Rules {
+                templates: rem::registry(),
+                ..Default::default()
+            });
             let id = state
                 .remediations
                 .insert(proposal, String::new())
@@ -2337,7 +2340,10 @@ pub(crate) mod tests {
         let mut f = ChatFixture::new(guarded).await;
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/remediation-templates");
-        f.state.templates = std::sync::Arc::new(TemplateRegistry::load_dir(&dir, None).unwrap());
+        f.state.rules.replace(Rules {
+            templates: TemplateRegistry::load_dir(&dir, None).unwrap(),
+            ..Default::default()
+        });
         f.state.remediations = std::sync::Arc::new(
             RemediationStore::new(f.state.pool.clone())
                 .with_second_approver(Some(ravn_core::RiskTier::Guarded)),

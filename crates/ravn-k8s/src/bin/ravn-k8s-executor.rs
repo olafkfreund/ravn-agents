@@ -25,6 +25,9 @@
 //! - `pods/delete` in the namespaces it acts on.
 //! - `deployments/get,patch` in the namespaces it acts on.
 //! - `pods/list,get` in the namespaces it acts on.
+//! - `replicasets/get,list` in the namespaces it acts on (`rollout_undo`, #247).
+//! - `deployments/scale` `get,patch` in the namespaces it acts on
+//!   (`scale_deployment`, #247).
 
 use std::path::PathBuf;
 use std::sync::Arc;

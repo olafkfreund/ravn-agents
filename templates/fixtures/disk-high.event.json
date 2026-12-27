@@ -1,0 +1,20 @@
+{
+  "id": "019ed100-1000-7000-8000-000000000008",
+  "occurred_at": "2026-05-01T08:14:02Z",
+  "observed_at": "2026-05-01T08:14:02Z",
+  "agent_id": "019ed000-0000-7000-8000-0000000000aa",
+  "host": "web-01",
+  "severity": "warning",
+  "title": "Disk / 93.0% used",
+  "category_hints": [
+    "disk"
+  ],
+  "payload": {
+    "kind": "host_check",
+    "check": "disk",
+    "target": "/",
+    "recovered": false,
+    "detail": "93.0% used (threshold 90%)",
+    "value": 93.0
+  }
+}

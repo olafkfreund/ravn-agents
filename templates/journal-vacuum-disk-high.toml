@@ -1,0 +1,35 @@
+# Template: journal-vacuum-disk-high (#247)
+#
+# Frees disk space when a disk check goes bad by vacuuming archived journal
+# files down to 512 MB (`journalctl --vacuum-size=512M`).
+#
+# Risk: Dangerous — it deletes old logs for good. The floor of vacuum_journal
+#       is dangerous, so it never runs automatically; a person always decides.
+#       The disk event may be for another filesystem than /var/log/journal:
+#       check the target before approving.
+#
+# Precondition: none — the disk check already went bad.
+#
+# Verify: within 30 s journald is still active.
+#
+# Rollback: none — deleted journal files cannot be restored.
+
+id = "journal-vacuum-disk-high"
+version = 1
+title = "Vacuum archived journal files when a disk is filling up"
+risk_tier = "dangerous"
+
+[match]
+source = "host_check"
+conditions = { "payload.check" = "disk", "payload.recovered" = "false" }
+
+[[steps]]
+capability  = "vacuum_journal"
+max_size_mb = 512
+
+[verify]
+check     = { capability = "unit_state", unit = "systemd-journald.service" }
+equals    = "active"
+timeout_s = 30
+
+rollback = "none"

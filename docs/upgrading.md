@@ -6,6 +6,28 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Rollout undo, scale up, unit reload and journal vacuum ([#247](https://github.com/olafkfreund/ravn-agents/issues/247))
+
+Five typed capabilities: `rollout_undo`, `scale_deployment` (up only, at most
+20 replicas) and `deployment_state` in Kubernetes; `reload_unit` and
+`vacuum_journal` (at least 256 MB kept) on hosts. Two shipped templates use
+them: `k8s-deployment-rollout-undo` (guarded) and `journal-vacuum-disk-high`
+(dangerous).
+
+- **Upgrade actuators and executors before the server.** An old actuator or
+  executor cannot parse the new capabilities and fails the command closed.
+- **Re-apply the executor RBAC** (`kubectl apply -f k8s/rbac/executor-rbac.yaml`)
+  or upgrade the Helm chart. The executor gains `get`/`list` on replicasets and
+  `get`/`patch` on `deployments/scale`; nothing else.
+- **Rebuild the actuator unit.** It gains
+  `ReadWritePaths=-/var/log/journal -/run/log/journal` (NixOS module and
+  `dist/systemd/ravn-actuator.service`).
+- **Templates below a step's floor now fail to load.** `rollout_undo`,
+  `scale_deployment` and `reload_unit` need `risk_tier` at least `guarded`,
+  `vacuum_journal` needs `dangerous`. Out-of-bounds `replicas` or
+  `max_size_mb` literals fail to load too. Existing capabilities keep a `safe`
+  floor, so existing templates are unaffected.
+
 ## Change-aware triage ([#253](https://github.com/olafkfreund/ravn-agents/issues/253))
 
 No configuration change.

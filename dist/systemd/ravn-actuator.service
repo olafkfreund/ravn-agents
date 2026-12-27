@@ -68,6 +68,8 @@ Environment=RAVN_ACTUATOR_SOCKET=/run/ravn/actuator.sock
 # No network at all; only AF_UNIX to systemd D-Bus and its own socket.
 NoNewPrivileges=yes
 ProtectSystem=strict
+# vacuum_journal (#247) deletes archived journal files.
+ReadWritePaths=-/var/log/journal -/run/log/journal
 ProtectHome=yes
 PrivateTmp=yes
 ProtectClock=yes

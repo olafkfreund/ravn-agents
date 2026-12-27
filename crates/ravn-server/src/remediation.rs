@@ -149,6 +149,15 @@ pub fn event_field<'e>(event: &'e Event, path: &str) -> Option<&'e str> {
             Payload::KubeNode(p) => Some(p.condition.as_str()),
             _ => None,
         },
+        // Host checks (#249), for journal-vacuum-disk-high (#247).
+        "payload.check" => match &event.payload {
+            Payload::HostCheck(p) => Some(p.check.as_str()),
+            _ => None,
+        },
+        "payload.recovered" => match &event.payload {
+            Payload::HostCheck(p) => Some(if p.recovered { "true" } else { "false" }),
+            _ => None,
+        },
         _ if path.starts_with("payload.labels.") => match &event.payload {
             Payload::Alert(p) => p
                 .labels
@@ -194,6 +203,8 @@ pub fn validate_event_path(path: &str) -> bool {
             | "payload.container"
             | "payload.node"
             | "payload.condition"
+            | "payload.check"
+            | "payload.recovered"
     ) || path
         .strip_prefix("payload.labels.")
         .is_some_and(is_label_name)
@@ -1210,8 +1221,8 @@ pub(crate) mod tests {
             }
         }
         assert!(
-            checked >= 8,
-            "found {checked} templates; expected the 3 shipped and 5 examples"
+            checked >= 12,
+            "found {checked} templates; expected the 5 shipped and 7 examples"
         );
     }
 

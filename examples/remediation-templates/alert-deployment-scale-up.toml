@@ -1,0 +1,38 @@
+# Example: alert-deployment-scale-up (#247) — opt-in alert template (#232).
+#
+# Raises a Deployment to 4 replicas when an Alertmanager alert named
+# DeploymentSaturated fires with `ravn_remediate="true"` and `namespace` and
+# `deployment` labels. Not loaded by default: copy it into your templates dir.
+#
+# Risk: Guarded (the floor of scale_deployment). Ravn only scales up, to at
+#       most 20 replicas; asking for fewer than the current count is refused.
+#
+# An HPA on the same Deployment overrides a manual scale: do not use this for
+# autoscaled workloads. The alert's host must map to the cluster's agent
+# (docs/alert-ingest.md).
+
+id = "alert-deployment-scale-up"
+version = 1
+title = "Scale a saturated Deployment up to 4 replicas"
+risk_tier = "guarded"
+
+[match]
+source = "alert"
+conditions = { "payload.labels.alertname" = "DeploymentSaturated" }
+
+[parameters]
+namespace  = { type = "string", from = "payload.labels.namespace" }
+deployment = { type = "string", from = "payload.labels.deployment" }
+
+[[steps]]
+capability = "scale_deployment"
+namespace  = "{{namespace}}"
+deployment = "{{deployment}}"
+replicas   = 4
+
+[verify]
+check     = { capability = "deployment_state", namespace = "{{namespace}}", deployment = "{{deployment}}" }
+equals    = "Available"
+timeout_s = 300
+
+rollback = "none"

@@ -297,11 +297,35 @@ keep the migration file when reverting, or drop the table and its row with
 
 ## Deviations
 
-None yet.
+- The backup script normally starts two containers. For verification its Docker invocations use two fresh databases in the single `ravn254-pg` container. The migrations, dump, restore, row comparisons and audit checks run as written.
+- The existing HTTPS-or-loopback rule for sinks with credentials also applies to sinks with an approver. These requests now carry bearer credentials even if `token_file` is absent.
 
 ## Evidence
 
-None yet.
+- 1 red: `cargo test -p ravn-server --bin ravn-server -- --include-ignored mint_stores_only_digests` → failed to compile (E0425, `db::mint_chat_tokens` missing).
+- 1: `cargo test -p ravn-server --bin ravn-server -- --include-ignored mint_stores_only_digests` → 1 passed on Postgres 17.
+- 1: `scripts/backup-restore-check.sh` → PASS, 15 tables restored with matching counts and audit rows.
+- 2 red: `cargo test -p ravn-server --bin ravn-server -- notify::tests` → E0599 for missing `chat_enabled` and E0061 for the callback and pool arguments.
+- 2: `cargo test -p ravn-server --bin ravn-server -- notify::tests` → 30 passed, including config validation, both delivery formats and action-free notifications.
+- 2: `cargo test -p ravn-server --bin ravn-server -- --include-ignored run_mints_only_for_proposals` → 1 passed, six deliveries and one token pair.
+- O2: `cargo test -p ravn-server --bin ravn-server -- notify::tests` → 30 passed. The two live checks above verified digest-only storage and per-sink minting. Delivery logs contain sink name, kind and sanitized errors.
+- 3 red: `cargo test -p ravn-server --bin ravn-server -- --include-ignored chat_` → E0609 for missing `AppState.chat_callbacks` and E0425 for missing `approve_as`.
+- 3 red: `cargo test -p ravn-server --bin ravn-server -- --include-ignored chat_callback_approves_once` → before wiring the public route, the live request returned 401 instead of 200.
+- 3: `cargo test -p ravn-server --bin ravn-server -- --include-ignored chat_` → 12 passed, including all 10 callback tests.
+- O1: `cargo test -p ravn-server --bin ravn-server -- --include-ignored chat_` → the disabled route returned 404 with a closed pool, both delivery formats omitted actions, and the token stayed unused.
+- O3: `cargo test -p ravn-server --bin ravn-server -- --include-ignored chat_` → both decisions recorded `chat:alice`, invalid bindings, expiry and replay were refused, and eight concurrent requests queued exactly one command.
+- O4: `cargo test -p ravn-server --bin ravn-server -- --include-ignored chat_` → freeze returned 423, proposal expiry returned 409, and neither approval at the guarded tier could come from chat. Rejection succeeded.
+- O5: `cargo test -p ravn-server --bin ravn-server -- --include-ignored chat_` → malformed bodies returned 400 with a closed pool, and the 21st unknown token returned 429.
+- 3: `cargo clippy -p ravn-server --all-targets -- -D warnings` → passed.
+- 3: `cargo test -p ravn-server -- --include-ignored` → 309 passed, 0 ignored against Postgres 17, including the existing approval, RBAC and two-person tests.
+- 4: `grep -c 'chat_callback_url\|approver\|#240' examples/notify.toml docs/architecture.md docs/upgrading.md` → 7, 5 and 8 matching lines respectively.
+- 4: `scripts/techdocs-sync.sh && git status --short docs-techdocs` → generated 22 files. Only architecture.md, roadmap.md and upgrading.md differ from HEAD. Their bytes match the sources.
+- O6: `grep -c 'chat_callback_url\|approver\|#240' examples/notify.toml docs/architecture.md docs/upgrading.md` → all three describe how to enable chat decisions, who can use them and the Slack dependency.
+- 3: `cargo fmt --all --check` → passed after `cargo fmt --all`.
+- 3: `cargo clippy --workspace --all-targets -- -D warnings` → passed.
+- 3: `cargo test --workspace` → 638 passed, 0 failed, 94 ignored by default across unit, integration and documentation tests.
+- O1: `cargo test -p ravn-server --bin ravn-server -- notify::tests::chat_off_sends_no_actions` → passed with the final routing example in the worktree.
+- O4: `cargo test -p ravn-server -- --include-ignored` → final rerun on a fresh database in the same Postgres 17 container passed all 309 tests, 0 ignored. Container removed after verification.
 
 ## Review triage
 
@@ -309,3 +333,4 @@ None yet.
 - agy-plan r1 F1 [blocker] migration 0018 collides with #252 => fixed (plan and spec: `0019_chat_tokens.sql`, rollback `version = 19`)
 - agy-plan r1 F2 [blocker] new `chat_tokens` table not seeded in `scripts/backup-restore-check.sh` => fixed (plan step 1 and `## Tests`, `files:`)
 - agy-plan r1 F3 the delivery worker's minting path is never tested end to end => fixed (plan step 2: live test `run_mints_only_for_proposals`; O2 row)
+- agy-diff r1: 0 findings (verdict READY; checked token digests, atomic single use, identity mapping, the `user:` guard on the two-person rule, no token in logs, off by default, migration 0019 and the restore seed)

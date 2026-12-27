@@ -641,17 +641,21 @@ async fn approve_remediation(
     Path(id): Path<Uuid>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
+    approve_as(&state, id, principal.actor()).await
+}
+
+async fn approve_as(state: &AppState, id: Uuid, actor: String) -> Response {
     let proposal = match state.remediations.proposal(id).await {
         Ok(Some(proposal)) => proposal,
         Ok(None) => return decision_error(Decided::NotFound),
         Err(error) => return ApiError(error).into_response(),
     };
-    let template = match loaded_template(&state, &proposal) {
+    let template = match loaded_template(state, &proposal) {
         Ok(template) => template,
-        Err(refusal) => return template_refusal(&state, id, refusal).await,
+        Err(refusal) => return template_refusal(state, id, refusal).await,
     };
     let approval = ravn_core::ApprovalRef::Human {
-        user: principal.actor(),
+        user: actor,
         approved_at: chrono::Utc::now(),
     };
     let envelope = match crate::remediation::build_command(
@@ -690,15 +694,64 @@ async fn reject_remediation(
     Path(id): Path<Uuid>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
-    match state
-        .remediations
-        .reject(id, &principal.actor(), None)
-        .await
-    {
+    reject_as(&state, id, principal.actor()).await
+}
+
+async fn reject_as(state: &AppState, id: Uuid, actor: String) -> Response {
+    match state.remediations.reject(id, &actor, None).await {
         Ok(Decided::Done) => Json(serde_json::json!({ "rejected": true })).into_response(),
         Ok(refused) => decision_error(refused),
         Err(error) => ApiError(error).into_response(),
     }
+}
+
+async fn chat_callback(State(state): State<AppState>, req: Request) -> Response {
+    if !state.chat_callbacks {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let peer = peer_ip(&req);
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 256).await else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(token) = std::str::from_utf8(&body).map(str::trim) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if token.len() != 64
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if !state
+        .auth_throttle
+        .lock()
+        .expect("auth throttle lock poisoned")
+        .take(peer)
+    {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let binding =
+        match db::consume_chat_token(&state.pool, ravn_crypto::agent_token_hash(token)).await {
+            Ok(Some(binding)) => binding,
+            Ok(None) => {
+                return (StatusCode::FORBIDDEN, "invalid, expired or used token").into_response()
+            }
+            Err(error) => return ApiError(error).into_response(),
+        };
+    state
+        .auth_throttle
+        .lock()
+        .expect("auth throttle lock poisoned")
+        .refund(peer);
+    let actor = format!("chat:{}", binding.approver);
+    let response = match binding.action.as_str() {
+        "approve" => approve_as(&state, binding.proposal_id, actor).await,
+        "reject" => reject_as(&state, binding.proposal_id, actor).await,
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    tracing::info!(proposal = %binding.proposal_id, action = %binding.action, approver = %binding.approver, outcome = %response.status(), "chat decision");
+    response
 }
 
 /// The template a proposal was made from, if it is still loaded at the same
@@ -1209,6 +1262,7 @@ fn is_public(path: &str) -> bool {
             | "/api/system/health"
             | "/webhooks/alertmanager"
             | "/webhooks/generic"
+            | "/chat/callback"
     )
 }
 
@@ -1338,6 +1392,12 @@ fn authorized(method: &axum::http::Method, path: Option<&str>, role: Role) -> bo
         || (role == Role::Operator && path.is_some_and(|p| OPERATOR_ROUTES.contains(&p)))
 }
 
+fn peer_ip(req: &Request) -> IpAddr {
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |info| info.0.ip())
+}
+
 async fn auth_mw(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     if is_public(req.uri().path()) {
         return next.run(req).await;
@@ -1348,10 +1408,7 @@ async fn auth_mw(State(state): State<AppState>, mut req: Request, next: Next) ->
         .strip_prefix("/agents/")
         .and_then(|path| path.split_once('/'))
         .and_then(|(id, _)| id.parse::<Uuid>().ok());
-    let peer = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |info| info.0.ip());
+    let peer = peer_ip(&req);
     let has_bearer = req
         .headers()
         .get(AUTHORIZATION)
@@ -1517,6 +1574,7 @@ pub fn router(state: AppState) -> Router {
             "/agents/{id}/commands/{cmd}/result",
             axum::routing::post(post_command_result),
         )
+        .route("/chat/callback", axum::routing::post(chat_callback))
         .route("/command-keys", get(get_command_keys))
         .route("/api/remediations", get(list_remediations))
         .route(
@@ -1842,7 +1900,421 @@ mod tests {
             )),
             tasks: Default::default(),
             notifier: None,
+            chat_callbacks: false,
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn mint_stores_only_digests() {
+        use crate::remediation::tests as rem;
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let state = test_state(pool.clone()).await;
+        let proposal = rem::fault();
+        let id = proposal.id;
+        state
+            .remediations
+            .insert(proposal, String::new())
+            .await
+            .unwrap();
+        let (approve, reject) = db::mint_chat_tokens(&pool, id, "alice", 900)
+            .await
+            .unwrap()
+            .unwrap();
+        let rows: Vec<(String, Vec<u8>, String)> = sqlx::query_as(
+            "SELECT action, token_hash, to_jsonb(t)::text FROM chat_tokens t ORDER BY action",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        for ((action, hash, row), (expected, token)) in rows
+            .iter()
+            .zip([("approve", &approve), ("reject", &reject)])
+        {
+            assert_eq!(action, expected);
+            assert_eq!(hash.as_slice(), ravn_crypto::agent_token_hash(token));
+            assert!(!row.contains(&approve) && !row.contains(&reject));
+        }
+        state
+            .remediations
+            .reject(id, "user:alice", None)
+            .await
+            .unwrap();
+        assert!(db::mint_chat_tokens(&pool, id, "bob", 900)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM chat_tokens")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            2
+        );
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn run_mints_only_for_proposals() {
+        use crate::{notify, remediation::tests as rem};
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        let state = test_state(pool.clone()).await;
+        let id = state
+            .remediations
+            .insert(rem::fault(), String::new())
+            .await
+            .unwrap();
+        let (url, mut received) = notify::tests::capture(StatusCode::OK).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "chat_callback_url='{url}'\n\
+            [[sink]]\nname='mapped'\nkind='webhook'\nurl='{url}'\napprover='alice'\n\
+            [[sink]]\nname='plain'\nkind='webhook'\nurl='{url}'\n\
+            [[route]]\nsink='mapped'\n[[route]]\nsink='plain'\n"
+            ),
+        )
+        .unwrap();
+        let (notifier, delivery) =
+            notify::channel(notify::load_file(&path).unwrap(), Some(pool.clone()));
+        let event = crate::ingest::tests::message(Uuid::now_v7(), "h").event;
+        notifier.notify(
+            notify::Notification::remediation(notify::Kind::Proposal, &event, id, "t"),
+            &state.metrics,
+        );
+        notifier.notify(notify::Notification::event(&event), &state.metrics);
+        notifier.notify(
+            notify::Notification::remediation(notify::Kind::Auto, &event, id, "t"),
+            &state.metrics,
+        );
+        drop(notifier);
+        notify::run(
+            std::sync::Arc::new(tokio::sync::Mutex::new(delivery)),
+            state.metrics,
+        )
+        .await;
+        for i in 0..6 {
+            let (_, _, body) = received.try_recv().unwrap();
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body.get("callback").is_some(), i == 0);
+        }
+        let actors: Vec<String> = sqlx::query_scalar("SELECT approver FROM chat_tokens")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(actors, ["alice", "alice"]);
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    struct ChatFixture {
+        admin: sqlx::PgPool,
+        name: String,
+        state: AppState,
+        id: Uuid,
+        approve: String,
+        reject: String,
+    }
+
+    impl ChatFixture {
+        async fn new(proposal: ravn_core::RemediationProposal) -> Self {
+            use crate::remediation::tests as rem;
+            let (admin, pool, name) = rem::migrated_scratch_db().await;
+            let mut state = test_state(pool.clone()).await;
+            state.chat_callbacks = true;
+            state.templates = std::sync::Arc::new(rem::registry());
+            let id = state
+                .remediations
+                .insert(proposal, String::new())
+                .await
+                .unwrap();
+            let (approve, reject) =
+                db::mint_chat_tokens(&pool, id, "alice", db::CHAT_TOKEN_TTL_SECS)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            Self {
+                admin,
+                name,
+                state,
+                id,
+                approve,
+                reject,
+            }
+        }
+
+        async fn post(&self, body: &str) -> Response {
+            post_chat(router(self.state.clone()), body).await
+        }
+
+        async fn invalid(&self, token: &str) {
+            let response = self.post(token).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                "invalid, expired or used token"
+            );
+        }
+
+        async fn check_decision(&self, expected: &str) {
+            let state: String = sqlx::query_scalar(
+                "SELECT decision_state FROM remediation_records WHERE proposal_id = $1",
+            )
+            .bind(self.id)
+            .fetch_one(&self.state.pool)
+            .await
+            .unwrap();
+            assert_eq!(state, expected);
+        }
+
+        async fn check_actor(&self, kind: &str) {
+            let history = db::list_transitions(&self.state.pool, self.id)
+                .await
+                .unwrap();
+            let actors: Vec<_> = history
+                .iter()
+                .filter(|t| t.kind == kind)
+                .map(|t| t.actor.as_str())
+                .collect();
+            assert_eq!(actors, ["chat:alice"]);
+        }
+
+        async fn done(self) {
+            crate::remediation::tests::drop_scratch_db(self.admin, self.state.pool, self.name)
+                .await;
+        }
+    }
+
+    async fn post_chat(app: Router, body: &str) -> Response {
+        app.oneshot(
+            Request::post("/chat/callback")
+                .body(Body::from(body.to_owned()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn chat_callback_off_is_404() {
+        let f = ChatFixture::new(crate::remediation::tests::fault()).await;
+        let mut off = f.state.clone();
+        off.chat_callbacks = false;
+        off.pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+        off.pool.close().await;
+        assert_eq!(
+            post_chat(router(off), &f.approve).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM chat_tokens WHERE used_at IS NOT NULL"
+            )
+            .fetch_one(&f.state.pool)
+            .await
+            .unwrap(),
+            0
+        );
+        let get = Request::get("/chat/callback").body(Body::empty()).unwrap();
+        assert_eq!(
+            router(f.state.clone()).oneshot(get).await.unwrap().status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        f.done().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn chat_callback_approves_once() {
+        let f = ChatFixture::new(crate::remediation::tests::fault()).await;
+        assert_eq!(
+            f.post(&format!("{}\n", f.approve)).await.status(),
+            StatusCode::OK
+        );
+        f.invalid(&f.approve).await;
+        f.check_decision("approved").await;
+        f.check_actor("approved").await;
+        f.done().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn chat_callback_rejects() {
+        let f = ChatFixture::new(crate::remediation::tests::fault()).await;
+        assert_eq!(f.post(&f.reject).await.status(), StatusCode::OK);
+        f.check_decision("rejected").await;
+        f.check_actor("rejected").await;
+        f.done().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn chat_token_expired_or_unknown() {
+        let f = ChatFixture::new(crate::remediation::tests::fault()).await;
+        sqlx::query("UPDATE chat_tokens SET expires_at = now() - interval '1 second'")
+            .execute(&f.state.pool)
+            .await
+            .unwrap();
+        f.invalid(&f.approve).await;
+        f.invalid(&ravn_crypto::new_agent_token()).await;
+        f.check_decision("pending").await;
+        f.done().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn chat_token_bound_to_record() {
+        let f = ChatFixture::new(crate::remediation::tests::fault()).await;
+        sqlx::query("UPDATE chat_tokens SET proposal_created_at = proposal_created_at + interval '1 second'").execute(&f.state.pool).await.unwrap();
+        f.invalid(&f.approve).await;
+        f.check_decision("pending").await;
+        f.done().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn chat_token_single_use_concurrent() {
+        let f = ChatFixture::new(crate::remediation::tests::fault()).await;
+        let app = router(f.state.clone());
+        let mut uses = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let (app, token) = (app.clone(), f.approve.clone());
+            uses.spawn(async move { post_chat(app, &token).await.status() });
+        }
+        let (mut ok, mut forbidden) = (0, 0);
+        while let Some(result) = uses.join_next().await {
+            match result.unwrap() {
+                StatusCode::OK => ok += 1,
+                StatusCode::FORBIDDEN => forbidden += 1,
+                other => panic!("unexpected response {other}"),
+            }
+        }
+        assert_eq!((ok, forbidden), (1, 7));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM remediation_commands WHERE proposal_id = $1"
+            )
+            .bind(f.id)
+            .fetch_one(&f.state.pool)
+            .await
+            .unwrap(),
+            1
+        );
+        f.done().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn chat_callback_respects_freeze() {
+        let f = ChatFixture::new(crate::remediation::tests::fault()).await;
+        db::seed_control_state(&f.state.pool, false).await.unwrap();
+        assert_eq!(
+            put(
+                &router(f.state.clone()),
+                "/api/control",
+                "test-admin",
+                serde_json::json!({"freeze": true})
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(f.post(&f.approve).await.status(), StatusCode::LOCKED);
+        f.invalid(&f.approve).await;
+        f.check_decision("pending").await;
+        f.done().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn chat_callback_respects_expiry() {
+        let mut old = crate::remediation::tests::fault();
+        old.created_at -= chrono::Duration::hours(2);
+        let f = ChatFixture::new(old).await;
+        assert_eq!(f.post(&f.approve).await.status(), StatusCode::CONFLICT);
+        f.invalid(&f.approve).await;
+        f.check_decision("expired").await;
+        f.done().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn chat_cannot_be_a_second_approver() {
+        use crate::remediation::{RemediationStore, TemplateRegistry};
+        let mut guarded = crate::remediation::tests::fault();
+        guarded.template_id = "postgresql-restart".into();
+        guarded.risk_tier = ravn_core::RiskTier::Guarded;
+        let mut f = ChatFixture::new(guarded).await;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/remediation-templates");
+        f.state.templates = std::sync::Arc::new(TemplateRegistry::load_dir(&dir, None).unwrap());
+        f.state.remediations = std::sync::Arc::new(
+            RemediationStore::new(f.state.pool.clone())
+                .with_second_approver(Some(ravn_core::RiskTier::Guarded)),
+        );
+        assert_eq!(f.post(&f.approve).await.status(), StatusCode::FORBIDDEN);
+        let history = db::list_transitions(&f.state.pool, f.id).await.unwrap();
+        assert!(!history.iter().any(|t| t.kind == "first_approval"));
+        assert_eq!(
+            approve_as(&f.state, f.id, "user:bob".into()).await.status(),
+            StatusCode::ACCEPTED
+        );
+        let (approve, _) =
+            db::mint_chat_tokens(&f.state.pool, f.id, "alice", db::CHAT_TOKEN_TTL_SECS)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(f.post(&approve).await.status(), StatusCode::FORBIDDEN);
+        f.check_decision("pending").await;
+        assert_eq!(f.post(&f.reject).await.status(), StatusCode::OK);
+        f.check_actor("rejected").await;
+        f.done().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn chat_callback_bad_body_and_throttle() {
+        let f = ChatFixture::new(crate::remediation::tests::fault()).await;
+        let mut unavailable = f.state.clone();
+        unavailable.pool = sqlx::PgPool::connect_lazy("postgres://127.0.0.1:1/test").unwrap();
+        unavailable.pool.close().await;
+        let app = router(unavailable);
+        for bad in [
+            &f.approve[..63],
+            &"z".repeat(64),
+            &"A".repeat(64),
+            &"f".repeat(4096),
+        ] {
+            assert_eq!(
+                post_chat(app.clone(), bad).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM chat_tokens WHERE used_at IS NOT NULL"
+            )
+            .fetch_one(&f.state.pool)
+            .await
+            .unwrap(),
+            0
+        );
+        let app = router(f.state.clone());
+        let unknown = ravn_crypto::new_agent_token();
+        for _ in 0..20 {
+            assert_eq!(
+                post_chat(app.clone(), &unknown).await.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            post_chat(app, &unknown).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        f.done().await;
     }
 
     async fn call(
@@ -2510,7 +2982,8 @@ mod tests {
              [[route]]\nsink = \"s\"\n",
         )
         .unwrap();
-        let (notifier, delivery) = crate::notify::channel(crate::notify::load_file(&path).unwrap());
+        let (notifier, delivery) =
+            crate::notify::channel(crate::notify::load_file(&path).unwrap(), None);
         state.notifier = Some(std::sync::Arc::new(notifier));
         delivery
     }

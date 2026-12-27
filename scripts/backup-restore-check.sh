@@ -73,6 +73,10 @@ INSERT INTO remediation_records
        (proposal_id, proposal_created_at, agent_id, host, template_id, risk_tier, event_id, proposal)
 SELECT gen_random_uuid(), occurred_at, agent_id, host, 'restart-unit', 'low', id, '{}'
   FROM events LIMIT 20;
+INSERT INTO chat_tokens (token_hash, proposal_id, proposal_created_at, action, approver, expires_at)
+SELECT sha256(a.action::bytea), r.proposal_id, r.proposal_created_at, a.action, 'backup-restore-check',
+       now() + interval '15 minutes'
+  FROM (SELECT * FROM remediation_records LIMIT 1) r CROSS JOIN (VALUES ('approve'), ('reject')) a(action);
 INSERT INTO remediation_commands
        (command_id, proposal_id, proposal_created_at, agent_id, envelope, expires_at)
 SELECT gen_random_uuid(), proposal_id, proposal_created_at, agent_id, '{}', now() + interval '5 minutes'

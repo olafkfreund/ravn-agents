@@ -173,6 +173,7 @@ kubectl get events -n ravn-test
 | `controller.replicaCount` | Controller replicas (single-leader design) | `1` |
 | `nodeAgent.enabled` | Deploy the per-node DaemonSet | `true` |
 | `nodeAgent.tolerations` | DaemonSet tolerations | tolerate all taints |
+| `controller.podLogs` | Grant `get` on `pods/log`: previous-log evidence, and the log scraper starts emitting log-line events | `false` |
 | `executor.enabled` | Deploy the pod-healing executor | `false` |
 | `namespace.create` | Have the chart manage the Namespace object | `false` |
 | `imagePullSecrets` | Image pull secrets | `[]` |
@@ -276,6 +277,16 @@ By default that is an `emptyDir`, lost whenever the pod is replaced; set
   transparently.
 - **Audience binding** — the projected token is scoped to audience `ravn`; it
   cannot be presented to any other relying party.
+- **Evidence (#251)** — on a pod fault (warning or worse) the controller
+  attaches read-only evidence to the event: the pod's status and recent
+  events, the owning Deployment's rollout, and the previous container's last
+  50 log lines. At most 4 bundles are collected at once, 5 s each, off the
+  watch loop; a busy or slow one is published without evidence. Output is
+  redacted (best effort) and cut to 4 KiB per item. The previous log needs
+  `get` on `pods/log`, which is opt-in: `controller.podLogs=true`, or
+  `k8s/rbac/controller-pod-logs-rbac.yaml` with the raw manifests. Without it
+  that item says the grant is missing. The grant also lets the existing log
+  scraper read logs, so it starts sending log-line events.
 
 ## Executor (supervised pod healing)
 

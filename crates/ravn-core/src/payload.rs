@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::event::Source;
+use crate::evidence::EvidenceItem;
 
 /// Forward-compatibility bag for fields not (yet) modelled explicitly.
 pub type Extra = BTreeMap<String, Value>;
@@ -60,6 +61,15 @@ impl Payload {
             Payload::Alert(_) => Source::Alert,
         }
     }
+
+    /// The evidence bundle (#251); empty for payloads that carry none.
+    pub fn evidence(&self) -> &[EvidenceItem] {
+        match self {
+            Payload::FailedUnit(p) => &p.evidence,
+            Payload::KubeWorkload(p) => &p.evidence,
+            _ => &[],
+        }
+    }
 }
 
 /// A structured entry from the systemd journal (#9).
@@ -86,6 +96,9 @@ pub struct FailedUnitPayload {
     /// Recent journal lines for context.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_log: Vec<String>,
+    /// Read-only checks run when the fault fired (#251).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<EvidenceItem>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -164,6 +177,9 @@ pub struct KubeWorkloadPayload {
     /// Container the signal concerns, when narrower than the pod.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<String>,
+    /// Read-only checks run when the fault fired (#251).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<EvidenceItem>,
     #[serde(flatten)]
     pub extra: Extra,
 }

@@ -178,6 +178,7 @@ pub async fn check_event(
     state: &crate::state::AppState,
     event: &ravn_core::Event,
 ) -> anyhow::Result<Option<Uuid>> {
+    let rules = state.rules.snapshot();
     let active = crate::db::active_silences(&state.pool).await?;
     if active.is_empty() {
         return Ok(None);
@@ -191,7 +192,7 @@ pub async fn check_event(
     let subject = Subject {
         host: &event.host,
         source: &source,
-        template: state.templates.match_event(event).map(|t| t.id.as_str()),
+        template: rules.templates.match_event(event).map(|t| t.id.as_str()),
         namespace: crate::remediation::event_field(event, "payload.namespace"),
         labels: &labels,
     };

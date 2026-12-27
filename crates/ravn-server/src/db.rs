@@ -2297,15 +2297,25 @@ pub async fn update_control_state(
     .fetch_one(&mut *tx)
     .await
     .context("updating control state")?;
-    sqlx::query("INSERT INTO control_state_audit (actor, old, new) VALUES ($1, $2, $3)")
-        .bind(actor)
-        .bind(sqlx::types::Json(&old))
-        .bind(sqlx::types::Json(&new))
-        .execute(&mut *tx)
-        .await
-        .context("auditing control state change")?;
+    insert_control_audit(&mut *tx, actor, &old, &new).await?;
     tx.commit().await?;
     Ok(new)
+}
+
+pub async fn insert_control_audit<'e, T: Serialize + Sync>(
+    db: impl PgExecutor<'e>,
+    actor: &str,
+    old: &T,
+    new: &T,
+) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO control_state_audit (actor, old, new) VALUES ($1, $2, $3)")
+        .bind(actor)
+        .bind(sqlx::types::Json(old))
+        .bind(sqlx::types::Json(new))
+        .execute(db)
+        .await
+        .context("auditing control state change")?;
+    Ok(())
 }
 
 /// The silences in force now, by the database clock, in `starts_at, id`

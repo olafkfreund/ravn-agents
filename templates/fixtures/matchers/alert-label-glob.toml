@@ -1,0 +1,14 @@
+id = "alert-label-glob"
+version = 1
+title = "Alert label glob"
+risk_tier = "safe"
+
+[match]
+source = "alert"
+
+[match.conditions]
+"payload.labels.alertname" = { glob = "Disk*" }
+
+[[steps]]
+capability = "unit_state"
+unit = "nginx.service"

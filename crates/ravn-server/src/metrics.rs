@@ -6,6 +6,7 @@
 //! inference latency/failures, and kill-switch state.
 //!
 //! Metric inventory:
+//! - `ravn_rules_reloads_total{result}` — successful and failed template and policy reloads
 //! - `ravn_events_ingested_total{severity}` — events through the ingest path
 //! - `ravn_heartbeats_total` — heartbeat pulses received
 //! - `ravn_ingest_errors_total` — persist / decode failures on ingest
@@ -30,6 +31,7 @@ use prometheus::{
 
 pub struct Metrics {
     registry: Registry,
+    pub rules_reloads: IntCounterVec,
     /// Events ingested, labeled by severity.
     pub events_ingested: IntCounterVec,
     /// Heartbeats received.
@@ -75,6 +77,14 @@ impl Metrics {
         let registry = Registry::new();
 
         // ── existing ──────────────────────────────────────────────────────────
+        let rules_reloads = IntCounterVec::new(
+            Opts::new(
+                "ravn_rules_reloads_total",
+                "Template and policy reloads by result",
+            ),
+            &["result"],
+        )
+        .expect("valid metric");
         let events_ingested = IntCounterVec::new(
             Opts::new(
                 "ravn_events_ingested_total",
@@ -170,6 +180,7 @@ impl Metrics {
         // ── register ──────────────────────────────────────────────────────────
         for m in [
             Box::new(events_ingested.clone()) as Box<dyn prometheus::core::Collector>,
+            Box::new(rules_reloads.clone()),
             Box::new(heartbeats.clone()),
             Box::new(ingest_errors.clone()),
             Box::new(explanations_generated.clone()),
@@ -191,6 +202,7 @@ impl Metrics {
 
         Self {
             registry,
+            rules_reloads,
             events_ingested,
             heartbeats,
             ingest_errors,

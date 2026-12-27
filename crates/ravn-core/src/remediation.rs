@@ -378,14 +378,84 @@ pub struct ParameterSpec {
     pub from: String,
 }
 
+/// A string is an exact match; a table selects an operator.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Matcher {
+    Equals(String),
+    Op(MatchOp),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MatchOp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_of: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glob: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gte: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lte: Option<f64>,
+}
+
+impl<'de> Deserialize<'de> for Matcher {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Matcher;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string or matcher table")
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Matcher, E> {
+                Ok(Matcher::Equals(s.to_owned()))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Matcher, A::Error> {
+                MatchOp::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(Matcher::Op)
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+
+impl Matcher {
+    fn validate(&self, path: &str) -> Result<(), TemplateError> {
+        let Self::Op(op) = self else { return Ok(()) };
+        let reason = match (&op.one_of, &op.glob, op.gte, op.lte) {
+            (Some(list), None, None, None) if !(1..=64).contains(&list.len()) => {
+                "one_of requires 1 to 64 entries"
+            }
+            (Some(_), None, None, None) => return Ok(()),
+            (None, Some(glob), None, None) if !(1..=128).contains(&glob.len()) => {
+                "glob requires 1 to 128 bytes"
+            }
+            (None, Some(_), None, None) => return Ok(()),
+            (None, None, lo, hi) if lo.is_some() || hi.is_some() => {
+                if lo.into_iter().chain(hi).any(|n| !n.is_finite()) {
+                    "bounds must be finite"
+                } else if lo.zip(hi).is_some_and(|(a, b)| a > b) {
+                    "gte exceeds lte"
+                } else {
+                    return Ok(());
+                }
+            }
+            _ => "specify exactly one of one_of, glob, or numeric bounds",
+        };
+        Err(TemplateError::BadMatcher(format!(
+            "condition '{path}': {reason}"
+        )))
+    }
+}
+
 /// The fault signature a template matches.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TemplateMatch {
     /// The detection source this template responds to.
     pub source: Source,
-    /// Extra equality conditions on the event (e.g. `active_state = "failed"`).
+    /// Extra conditions on the event (e.g. `active_state = "failed"`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub conditions: BTreeMap<String, String>,
+    pub conditions: BTreeMap<String, Matcher>,
 }
 
 /// A pre-authored, deterministic remediation. Authored in git as TOML, reviewed
@@ -418,6 +488,9 @@ impl Template {
     /// preconditions, steps, or verify must be a declared parameter, and every
     /// check capability must be read-only.
     pub fn validate(&self) -> Result<(), TemplateError> {
+        for (path, matcher) in &self.match_.conditions {
+            matcher.validate(path)?;
+        }
         let declared: Vec<&str> = self.parameters.keys().map(String::as_str).collect();
 
         let check_placeholders = |cap: &Capability| -> Result<(), TemplateError> {
@@ -472,6 +545,7 @@ impl Template {
 /// Why a [`Template`] failed validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TemplateError {
+    BadMatcher(String),
     /// A `{{name}}` placeholder referenced a parameter the template didn't declare.
     UndeclaredParameter(String),
     /// A precondition or verify used a capability that mutates host state.
@@ -481,12 +555,16 @@ pub enum TemplateError {
     /// A step's numeric field is outside its bound (#247).
     OutOfBounds(String),
     /// The template's tier is below the floor of one of its steps (#247).
-    RiskTierBelowFloor { tier: RiskTier, floor: RiskTier },
+    RiskTierBelowFloor {
+        tier: RiskTier,
+        floor: RiskTier,
+    },
 }
 
 impl std::fmt::Display for TemplateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            TemplateError::BadMatcher(reason) => f.write_str(reason),
             TemplateError::UndeclaredParameter(p) => {
                 write!(f, "template uses undeclared parameter {{{{{p}}}}}")
             }
@@ -997,6 +1075,55 @@ mod tests {
     }
 
     #[test]
+    fn matcher_forms_round_trip() {
+        for form in [
+            r#"{ one_of = ["a", "b"] }"#,
+            r#""exit-code""#,
+            r#"{ glob = "x*" }"#,
+            "{ gte = 1 }",
+            "{ lte = 2 }",
+            "{ gte = 1, lte = 2 }",
+        ] {
+            let source = FAILED_UNIT_RESTART.replace(r#""exit-code""#, form);
+            let t: Template = toml::from_str(&source).unwrap();
+            t.validate().unwrap();
+            assert_eq!(t, toml::from_str(&toml::to_string(&t).unwrap()).unwrap());
+        }
+    }
+
+    #[test]
+    fn matcher_rejects_invalid_operators() {
+        let long_list = format!("{{ one_of = [{}] }}", vec![r#""a""#; 65].join(","));
+        let long_glob = format!(r#"{{ glob = "{}" }}"#, "é".repeat(65));
+        for form in [
+            "{}",
+            "{ one_of = [] }",
+            &long_list,
+            r#"{ glob = "" }"#,
+            &long_glob,
+            r#"{ glob = "*", one_of = ["a"] }"#,
+            r#"{ glob = "*", lte = 1 }"#,
+            r#"{ one_of = ["a"], gte = 1 }"#,
+            "{ gte = nan }",
+            "{ lte = inf }",
+            "{ gte = 3, lte = 2 }",
+        ] {
+            let source = FAILED_UNIT_RESTART.replace(r#""exit-code""#, form);
+            let err = toml::from_str::<Template>(&source)
+                .unwrap()
+                .validate()
+                .unwrap_err();
+            assert!(
+                matches!(err, TemplateError::BadMatcher(ref s) if s.contains("payload.result")),
+                "{err}"
+            );
+        }
+        let source = FAILED_UNIT_RESTART.replace(r#""exit-code""#, r#"{ prefix = "a" }"#);
+        let err = toml::from_str::<Template>(&source).unwrap_err();
+        assert!(err.message().contains("prefix"), "{err}");
+    }
+
+    #[test]
     fn example_template_parses_and_validates() {
         let tpl: Template = toml::from_str(FAILED_UNIT_RESTART).expect("parse");
         assert_eq!(tpl.id, "failed-unit-restart");
@@ -1004,11 +1131,8 @@ mod tests {
         assert_eq!(tpl.risk_tier, RiskTier::Safe);
         assert_eq!(tpl.match_.source, Source::FailedUnit);
         assert_eq!(
-            tpl.match_
-                .conditions
-                .get("payload.result")
-                .map(String::as_str),
-            Some("exit-code")
+            tpl.match_.conditions.get("payload.result"),
+            Some(&Matcher::Equals("exit-code".into()))
         );
         assert_eq!(tpl.steps.len(), 2);
         assert_eq!(tpl.verify.as_ref().unwrap().timeout_s, 30);

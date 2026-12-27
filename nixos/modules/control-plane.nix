@@ -222,6 +222,7 @@ in
 
       serviceConfig = {
         ExecStart = lib.getExe cfg.package;
+        ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
         Restart = "on-failure";
         RestartSec = 5;
 

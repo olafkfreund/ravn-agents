@@ -24,7 +24,7 @@ use std::path::Path;
 
 use chrono::{Duration, Utc};
 use ravn_core::{
-    is_valid_k8s_label, ActionResult, ApprovalRef, CommandEnvelope, Event, Payload,
+    is_valid_k8s_label, ActionResult, ApprovalRef, CommandEnvelope, Event, Matcher, Payload,
     RemediationProposal, RemediationRecord, RiskTier, Template,
 };
 use sqlx::PgPool;
@@ -149,15 +149,18 @@ pub fn event_field<'e>(event: &'e Event, path: &str) -> Option<&'e str> {
             Payload::KubeNode(p) => Some(p.condition.as_str()),
             _ => None,
         },
-        // Host checks (#249), for journal-vacuum-disk-high (#247).
-        "payload.check" => match &event.payload {
-            Payload::HostCheck(p) => Some(p.check.as_str()),
-            _ => None,
-        },
-        "payload.recovered" => match &event.payload {
-            Payload::HostCheck(p) => Some(if p.recovered { "true" } else { "false" }),
-            _ => None,
-        },
+        "payload.check" | "payload.target" | "payload.detail" | "payload.recovered" => {
+            let Payload::HostCheck(p) = &event.payload else {
+                return None;
+            };
+            Some(match path {
+                "payload.check" => &p.check,
+                "payload.target" => &p.target,
+                "payload.detail" => &p.detail,
+                _ if p.recovered => "true",
+                _ => "false",
+            })
+        }
         _ if path.starts_with("payload.labels.") => match &event.payload {
             Payload::Alert(p) => p
                 .labels
@@ -169,45 +172,54 @@ pub fn event_field<'e>(event: &'e Event, path: &str) -> Option<&'e str> {
     }
 }
 
-/// Returns `true` if `path` is a recognised dotted path into [`Event`].
-///
-/// This is distinct from `event_field` returning `Some` at runtime: a path may
-/// be structurally valid yet resolve to `None` for a particular payload variant
-/// (e.g. `payload.unit` is valid for `failed_unit` events but absent on
-/// `config_drift`). Validation at load time checks structure only; at runtime
-/// `None` means the condition simply does not match.
+fn is_numeric_path(path: &str) -> bool {
+    path == "payload.value"
+}
+
+fn event_number(event: &Event, path: &str) -> Option<f64> {
+    match &event.payload {
+        Payload::HostCheck(p) if is_numeric_path(path) => p.value,
+        _ => None,
+    }
+}
+
+const TEXT_PATHS: &[&str] = &[
+    "host",
+    "title",
+    "severity",
+    "payload.kind",
+    "payload.unit",
+    "payload.result",
+    "payload.message",
+    "payload.path",
+    "payload.new_hash",
+    "payload.old_hash",
+    "payload.diff",
+    "payload.action",
+    "payload.user",
+    "payload.remote_addr",
+    "payload.mechanism",
+    "payload.from",
+    "payload.to",
+    "payload.namespace",
+    "payload.name",
+    "payload.object_kind",
+    "payload.reason",
+    "payload.container",
+    "payload.node",
+    "payload.condition",
+    "payload.check",
+    "payload.target",
+    "payload.detail",
+    "payload.recovered",
+];
+
+/// Recognised text fields, including dynamic alert labels.
 pub fn validate_event_path(path: &str) -> bool {
-    matches!(
-        path,
-        "host"
-            | "title"
-            | "severity"
-            | "payload.kind"
-            | "payload.unit"
-            | "payload.result"
-            | "payload.message"
-            | "payload.path"
-            | "payload.new_hash"
-            | "payload.old_hash"
-            | "payload.diff"
-            | "payload.action"
-            | "payload.user"
-            | "payload.remote_addr"
-            | "payload.mechanism"
-            | "payload.from"
-            | "payload.to"
-            | "payload.namespace"
-            | "payload.name"
-            | "payload.object_kind"
-            | "payload.reason"
-            | "payload.container"
-            | "payload.node"
-            | "payload.condition"
-            | "payload.check"
-            | "payload.recovered"
-    ) || path
-        .strip_prefix("payload.labels.")
-        .is_some_and(is_label_name)
+    TEXT_PATHS.contains(&path)
+        || path
+            .strip_prefix("payload.labels.")
+            .is_some_and(is_label_name)
 }
 
 /// Prometheus' label name syntax, `[A-Za-z_][A-Za-z0-9_]*` (#232).
@@ -281,28 +293,39 @@ impl TemplateRegistry {
     /// With `keys` set, each `<name>.toml` needs a `<name>.toml.sig` that a
     /// trusted key made over the exact bytes parsed; one bad file aborts the load.
     pub fn load_dir(dir: &Path, keys: Option<&ravn_crypto::Keyring>) -> anyhow::Result<Self> {
+        Self::load_dir_with_mode(dir, keys, false)
+    }
+
+    pub(crate) fn load_dir_with_mode(
+        dir: &Path,
+        keys: Option<&ravn_crypto::Keyring>,
+        strict: bool,
+    ) -> anyhow::Result<Self> {
         let mut templates = Vec::new();
         let entries = match std::fs::read_dir(dir) {
             Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if !strict && e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::info!(dir = %dir.display(), "no templates directory; remediation proposals disabled");
                 return Ok(Self::default());
             }
             Err(e) => return Err(e.into()),
         };
+        let mut paths = Vec::new();
         for entry in entries {
             let path = entry?.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-                continue;
+            if path.extension().is_some_and(|e| e == "toml") {
+                paths.push(path);
             }
+        }
+        paths.sort();
+        for path in paths {
             let text = crate::command::verified_text(
                 &path,
                 std::fs::read(&path)?,
                 ravn_crypto::TEMPLATE_SIG_DOMAIN,
                 keys,
             )?;
-            let mut template: Template = toml::from_str(&text)
-                .map_err(|e| anyhow::anyhow!("parsing template {}: {e}", path.display()))?;
+            let mut template: Template = crate::rules::parse_file("template", &path, &text)?;
             if let Some(raw) = template.runbook_url.as_deref() {
                 let url = reqwest::Url::parse(raw)?;
                 let authority = raw
@@ -358,11 +381,27 @@ impl TemplateRegistry {
             let mut all_match = true;
             for (path, expected) in &template.match_.conditions {
                 let actual = event_field(event, path.as_str());
-                if actual != Some(expected.as_str()) {
+                let matched = match expected {
+                    Matcher::Equals(s) => actual == Some(s.as_str()),
+                    Matcher::Op(op) => {
+                        if let Some(list) = &op.one_of {
+                            actual.is_some_and(|s| list.iter().any(|v| v == s))
+                        } else if let Some(pattern) = &op.glob {
+                            actual.is_some_and(|s| crate::policy::glob_match(pattern, s))
+                        } else {
+                            event_number(event, path).is_some_and(|v| {
+                                !v.is_nan()
+                                    && op.gte.is_none_or(|lo| v >= lo)
+                                    && op.lte.is_none_or(|hi| v <= hi)
+                            })
+                        }
+                    }
+                };
+                if !matched {
                     tracing::debug!(
                         template = %template.id,
                         condition_path = %path,
-                        expected = %expected,
+                        ?expected,
                         actual = ?actual,
                         event_id = %event.id,
                         host = %event.host,
@@ -377,6 +416,10 @@ impl TemplateRegistry {
             }
         }
         None
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Template> {
+        self.templates.iter()
     }
 
     /// Look a template up by id.
@@ -395,37 +438,21 @@ const K8S_ID_PARAM_NAMES: &[&str] = &["namespace", "pod", "deployment", "name"];
 /// parameters is recognised by [`validate_event_path`]. Returns an error
 /// naming the first bad path.
 fn validate_template_paths(template: &Template) -> anyhow::Result<()> {
-    for path in template.match_.conditions.keys() {
-        if !validate_event_path(path.as_str()) {
-            anyhow::bail!(
-                "template '{}': condition path '{}' is not a recognised event field; \
-                 valid paths: host, title, severity, payload.kind, payload.unit, \
-                 payload.result, payload.message, payload.path, payload.new_hash, \
-                 payload.old_hash, payload.diff, payload.action, payload.user, \
-                 payload.remote_addr, payload.mechanism, payload.from, payload.to, \
-                 payload.namespace, payload.name, payload.object_kind, payload.reason, \
-                 payload.container, payload.node, payload.condition, \
-                 payload.labels.<name>",
-                template.id,
-                path
-            );
+    for (path, matcher) in &template.match_.conditions {
+        let numeric = matches!(matcher, Matcher::Op(op) if op.gte.is_some() || op.lte.is_some());
+        if !is_numeric_path(path) && !validate_event_path(path) {
+            anyhow::bail!("template '{}': condition path '{}' is not a recognised event field; valid paths: {}, payload.labels.<name>, payload.value", template.id, path, TEXT_PATHS.join(", "));
+        }
+        if numeric != is_numeric_path(path) {
+            anyhow::bail!("template '{}': condition '{}': numeric bounds require payload.value and payload.value requires numeric bounds", template.id, path);
         }
     }
     for (param_name, spec) in &template.parameters {
-        if !validate_event_path(spec.from.as_str()) {
-            anyhow::bail!(
-                "template '{}': parameter '{}' has unrecognised from-path '{}'; \
-                 valid paths: host, title, severity, payload.kind, payload.unit, \
-                 payload.result, payload.message, payload.path, payload.new_hash, \
-                 payload.old_hash, payload.diff, payload.action, payload.user, \
-                 payload.remote_addr, payload.mechanism, payload.from, payload.to, \
-                 payload.namespace, payload.name, payload.object_kind, payload.reason, \
-                 payload.container, payload.node, payload.condition, \
-                 payload.labels.<name>",
-                template.id,
-                param_name,
-                spec.from
-            );
+        if is_numeric_path(&spec.from) {
+            anyhow::bail!("template '{}': parameter '{param_name}': numeric path '{}' cannot be used as a string parameter", template.id, spec.from);
+        }
+        if !validate_event_path(&spec.from) {
+            anyhow::bail!("template '{}': parameter '{param_name}' has unrecognised from-path '{}'; valid paths: {}, payload.labels.<name>", template.id, spec.from, TEXT_PATHS.join(", "));
         }
     }
     Ok(())
@@ -864,8 +891,9 @@ pub async fn prepare(state: &crate::state::AppState, message: &ravn_core::Messag
 }
 
 async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
+    let rules = state.rules.snapshot();
     let signature = crate::knowledge::fault_signature(event);
-    let Some(template) = state.templates.match_event(event) else {
+    let Some(template) = rules.templates.match_event(event) else {
         // No template for this fault — record a gap so the catalog can grow.
         state.knowledge.record_gap(event);
         return;
@@ -912,7 +940,7 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
     let silences_use_labels = silences
         .as_ref()
         .is_ok_and(|s| crate::silence::any_uses_labels(s));
-    let labels = if state.policy.uses_labels() || silences_use_labels {
+    let labels = if rules.policy.uses_labels() || silences_use_labels {
         match db::agent_labels(&state.pool, event.agent_id.0).await {
             Ok(labels) => labels,
             Err(e) => {
@@ -939,7 +967,9 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
         labels: &labels,
     };
     let held = silences.map(|s| crate::silence::first_match(&s, &subject));
-    let raw = state.policy.evaluate(&target, template.risk_tier);
+    let raw = state
+        .policy
+        .evaluate(&rules.policy, &target, template.risk_tier);
     proposal.policy_decision = match raw {
         PolicyDecision::Auto => Some("auto".into()),
         PolicyDecision::Approve => Some("approve".into()),
@@ -1585,6 +1615,181 @@ pub(crate) mod tests {
     // ------------------------------------------------------------------
     // Issue #151: typed path resolution + startup validation
     // ------------------------------------------------------------------
+
+    fn write_matcher(dir: &Path, id: &str, source: &str, conditions: &str) {
+        let text = format!(
+            r#"id = "{id}"
+version = 1
+title = "matcher"
+risk_tier = "safe"
+[match]
+source = "{source}"
+conditions = {{ {conditions} }}
+[[steps]]
+capability = "unit_state"
+unit = "x.service"
+"#
+        );
+        std::fs::write(dir.join(format!("{id}.toml")), text).unwrap();
+    }
+
+    #[test]
+    fn load_dir_accepts_host_check_matchers() {
+        let dir = tempfile::tempdir().unwrap();
+        write_matcher(
+            dir.path(),
+            "disk",
+            "host_check",
+            r#""payload.check" = "disk""#,
+        );
+        TemplateRegistry::load_dir(dir.path(), None).unwrap();
+    }
+
+    #[test]
+    fn matcher_host_check() {
+        let dir = tempfile::tempdir().unwrap();
+        write_matcher(
+            dir.path(),
+            "disk",
+            "host_check",
+            r#""payload.check" = { one_of = ["disk"] }, "payload.target" = { glob = "/v?r*" }, "payload.detail" = { glob = "*used*" }, "payload.recovered" = "false", "payload.value" = { gte = 90, lte = 100 }"#,
+        );
+        let registry = TemplateRegistry::load_dir(dir.path(), None).unwrap();
+        let mut event = failed_unit_event("unused");
+        for (value, recovered, expected) in [
+            (Some(90.), false, true),
+            (Some(100.), false, true),
+            (Some(89.), false, false),
+            (Some(101.), false, false),
+            (Some(95.), true, false),
+            (None, false, false),
+            (Some(f64::NAN), false, false),
+        ] {
+            event.payload = Payload::HostCheck(ravn_core::HostCheckPayload {
+                check: "disk".into(),
+                target: "/var/log".into(),
+                detail: "disk used 95%".into(),
+                value,
+                recovered,
+                ..Default::default()
+            });
+            assert_eq!(
+                registry.match_event(&event).is_some(),
+                expected,
+                "{value:?} {recovered}"
+            );
+        }
+    }
+
+    #[test]
+    fn matcher_alert_label() {
+        for condition in [
+            r#""DiskFull""#,
+            r#"{ one_of = ["DiskFull", "DiskLow"] }"#,
+            r#"{ glob = "Disk?ull" }"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_matcher(
+                dir.path(),
+                "alert",
+                "alert",
+                &format!(r#""payload.labels.alertname" = {condition}"#),
+            );
+            let registry = TemplateRegistry::load_dir(dir.path(), None).unwrap();
+            let opts = (ALERT_OPT_IN_LABEL, "true");
+            for (labels, expected) in [
+                (vec![opts, ("alertname", "DiskFull")], true),
+                (vec![opts, ("alertname", "NetDown")], false),
+                (vec![opts], false),
+            ] {
+                let event = alert_event(&labels, Uuid::now_v7());
+                assert_eq!(
+                    registry.match_event(&event).is_some(),
+                    expected,
+                    "{labels:?} {condition}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn load_dir_rejects_invalid_matchers() {
+        let long_list = format!("{{ one_of = [{}] }}", vec![r#""a""#; 65].join(","));
+        let long_glob = format!(r#"{{ glob = "{}" }}"#, "x".repeat(129));
+        for (path, form) in [
+            ("host", "{}"),
+            ("host", "{ one_of = [] }"),
+            ("host", &long_list),
+            ("host", r#"{ glob = "" }"#),
+            ("host", &long_glob),
+            ("host", r#"{ glob = "*", one_of = ["a"] }"#),
+            ("host", r#"{ glob = "*", gte = 1 }"#),
+            ("host", r#"{ one_of = ["a"], lte = 1 }"#),
+            ("payload.value", "{ gte = nan }"),
+            ("payload.value", "{ lte = inf }"),
+            ("payload.value", "{ gte = 2, lte = 1 }"),
+            ("payload.value", r#""95""#),
+            ("payload.value", r#"{ one_of = ["95"] }"#),
+            ("payload.value", r#"{ glob = "*" }"#),
+            ("host", "{ gte = 1 }"),
+            ("payload.check", r#"{ prefix = "a" }"#),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_matcher(
+                dir.path(),
+                "bad",
+                "host_check",
+                &format!(r#""{path}" = {form}"#),
+            );
+            let err = TemplateRegistry::load_dir(dir.path(), None)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                err.contains(dir.path().join("bad.toml").to_str().unwrap()) && err.contains(path),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_dir_rejects_numeric_parameter() {
+        let dir = tempfile::tempdir().unwrap();
+        write_matcher(dir.path(), "bad", "host_check", "");
+        let path = dir.path().join("bad.toml");
+        let src = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!("{src}\n[parameters]\nn = {{ type = \"string\", from = \"payload.value\" }}"),
+        )
+        .unwrap();
+        let err = TemplateRegistry::load_dir(dir.path(), None)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains(path.to_str().unwrap())
+                && err
+                    .contains("numeric path 'payload.value' cannot be used as a string parameter"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn load_dir_sorts_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        for id in ["b", "a"] {
+            write_matcher(dir.path(), id, "failed_unit", "");
+        }
+        let registry = TemplateRegistry::load_dir(dir.path(), None).unwrap();
+        assert_eq!(
+            registry
+                .match_event(&failed_unit_event("nginx"))
+                .unwrap()
+                .id,
+            "a"
+        );
+    }
 
     /// A template with an unrecognised condition path must fail load_dir, not
     /// silently load and never match.

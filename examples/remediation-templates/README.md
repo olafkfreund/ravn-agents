@@ -3,10 +3,10 @@
 Copy-paste starting points for common remediation scenarios. **These are
 examples — they are NOT auto-loaded.** Copy the ones you want into your control
 plane's templates directory (the dir passed to `TemplateRegistry::load_dir`,
-e.g. `RAVN_TEMPLATES_DIR` / the `templates/` mount) and restart the server. The
-server validates every template at startup; a bad condition path or an
-undeclared `{{placeholder}}` fails the boot loudly (issue #151), so a typo can
-never silently no-op.
+e.g. `RAVN_TEMPLATES_DIR` / the `templates/` mount) and run
+`systemctl reload ravn-server`. The server validates every template. A bad
+condition path or an undeclared `{{placeholder}}` stops startup or, on
+reload, leaves the previous templates and policy in force.
 
 ## How a template works
 
@@ -45,7 +45,7 @@ A template whose `risk_tier` is below the floor of one of its steps fails to
 load (#247). `replicas` and `max_size_mb` are literal numbers, never
 `{{placeholders}}`.
 
-## Match sources & the fields you can condition on (equality only)
+## Match sources and conditions
 
 | `source` | useful `payload.*` paths |
 |---|---|
@@ -55,9 +55,34 @@ load (#247). `replicas` and `max_size_mb` are literal numbers, never
 | `auth` | `payload.action`, `payload.user`, `payload.remote_addr` |
 | `kube_workload` | `payload.reason`, `payload.namespace`, `payload.name`, `payload.object_kind` |
 | `kube_node` | `payload.condition`, `payload.node` |
-| `host_check` | `payload.check`, `payload.recovered` (`"true"`/`"false"`) |
+| `host_check` | `payload.check`, `payload.target`, `payload.detail`, `payload.recovered`, `payload.value` |
+| `alert` | `payload.labels.<name>`, for example `payload.labels.alertname` |
 
-Conditions are **exact-equality** on a field's value (e.g. `payload.reason = "OOMKilled"`).
+All conditions must match. Quote dotted paths so TOML treats each as one key.
+
+```toml
+[match]
+source = "host_check"
+
+[match.conditions]
+"payload.check" = "disk"
+"payload.target" = { one_of = ["/var", "/var/log"] }
+"payload.detail" = { glob = "*used*" }
+"payload.recovered" = "false"
+"payload.value" = { gte = 90, lte = 100 }
+```
+
+A plain string matches exactly. `one_of` takes 1–64 exact strings. A `glob`
+takes 1–128 bytes and matches the whole field. `*` matches any run of bytes,
+including the empty string, and `?` matches one byte. Use `*text*` for a
+contains match. Alert labels support all three text forms. An alert needs
+`ravn_remediate="true"` and a mapped agent before it can start a remediation.
+Use policy rules for host labels.
+
+Only `payload.value` accepts numeric bounds. Use `gte` for a minimum,
+`lte` for a maximum, or both for an inclusive range. Bounds must be finite.
+A missing field or NaN measurement fails the condition. Parameters take
+string fields, including `payload.recovered` as `"true"` or `"false"`.
 
 ## Risk tiers control automation
 
@@ -68,9 +93,6 @@ Conditions are **exact-equality** on a field's value (e.g. `payload.reason = "OO
 
 ## What you CANNOT express today (be honest with your teams)
 
-- **Substring/regex log matching** — conditions are exact-equality, so you can't
-  match "message contains OOM". (K8s OOM works because the controller sets a
-  typed `payload.reason = "OOMKilled"`.)
 - **Auth remediation** — there's no "block IP" / "lock user" capability, so auth
   events are detect-only.
 - **Node drain / cordon, or scaling down** — no node-level capability, and
@@ -132,8 +154,9 @@ server's user must not be able to write to it. Check the signatures before you
 ship with
 `ravn-server templates test <dir> <event.json> --policy policy.toml --keys keys`.
 Without `--keys` the dry-run does not check signatures and says so on stderr.
-To rotate the key, add the new public key, re-sign every file, then remove the
-old public key.
+Restart each server after changing the trusted key directory. For rotation, add
+the new public key and restart, re-sign and reload the files, then remove the
+old public key and restart.
 
 ## Files here
 

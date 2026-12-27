@@ -100,25 +100,35 @@ fn control_change(
     old: &serde_json::Value,
     new: &serde_json::Value,
 ) -> RecentChange {
-    let word = |v: &serde_json::Value| {
-        if v.as_bool() == Some(true) {
-            "on"
-        } else {
-            "off"
-        }
+    let summary = if let Some(templates) = new["rules"]["templates"].as_array() {
+        format!(
+            "templates and policy reloaded ({} templates)",
+            templates.len()
+        )
+    } else if new.get("rules_error").is_some() {
+        "templates and policy reload failed".into()
+    } else {
+        let word = |v: &serde_json::Value| {
+            if v.as_bool() == Some(true) {
+                "on"
+            } else {
+                "off"
+            }
+        };
+        let parts: Vec<String> = [
+            ("auto_remediation", "auto-remediation"),
+            ("freeze", "freeze"),
+        ]
+        .into_iter()
+        .filter(|(key, _)| old[key] != new[key])
+        .map(|(key, label)| format!("{label} {} → {}", word(&old[key]), word(&new[key])))
+        .collect();
+        format!("controls changed: {}", parts.join(", "))
     };
-    let parts: Vec<String> = [
-        ("auto_remediation", "auto-remediation"),
-        ("freeze", "freeze"),
-    ]
-    .into_iter()
-    .filter(|(key, _)| old[key] != new[key])
-    .map(|(key, label)| format!("{label} {} → {}", word(&old[key]), word(&new[key])))
-    .collect();
     RecentChange {
         at,
         kind: "control".into(),
-        summary: format!("controls changed: {}", parts.join(", ")),
+        summary,
         event_id: None,
     }
 }
@@ -126,6 +136,25 @@ fn control_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_change_summarizes_rule_reloads() {
+        for (row, expected) in [
+            (
+                serde_json::json!({"rules":{"templates":["a@1","b@2"]}}),
+                "templates and policy reloaded (2 templates)",
+            ),
+            (
+                serde_json::json!({"rules_error":"broken"}),
+                "templates and policy reload failed",
+            ),
+        ] {
+            assert_eq!(
+                control_change(Utc::now(), &serde_json::Value::Null, &row).summary,
+                expected
+            );
+        }
+    }
 
     #[test]
     fn control_change_names_only_changed_controls() {

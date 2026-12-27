@@ -17,7 +17,8 @@ use crate::inference::InferenceClient;
 use crate::knowledge::KnowledgeBase;
 use crate::metrics::Metrics;
 use crate::policy::{ControlSnapshot, PolicyEngine};
-use crate::remediation::{RemediationStore, TemplateRegistry};
+use crate::remediation::RemediationStore;
+use crate::rules::LiveRules;
 
 /// Public OIDC settings the portal SPA needs to start the auth-code+PKCE flow
 /// (#26). Served at `/auth/config`; contains no secrets.
@@ -140,8 +141,8 @@ pub struct AppState {
     /// Per-agent queue of signed commands awaiting pull, plus reported results
     /// (#114). The orchestrator (#115) enqueues; agents pull and report.
     pub command_queue: Arc<CommandQueue>,
-    /// Curated remediation templates loaded at startup (#115).
-    pub templates: Arc<TemplateRegistry>,
+    /// Curated templates and policy, published together on reload.
+    pub rules: Arc<LiveRules>,
     /// In-memory remediation records: proposals, decisions, results (#115).
     pub remediations: Arc<RemediationStore>,
     /// Per-environment remediation knowledge base (#118): deterministic

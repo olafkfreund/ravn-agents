@@ -1,0 +1,18 @@
+id = "host-disk-full"
+version = 1
+title = "Host disk full"
+risk_tier = "safe"
+
+[match]
+source = "host_check"
+
+[match.conditions]
+"payload.check" = "disk"
+"payload.recovered" = "false"
+"payload.value" = { gte = 90, lte = 100 }
+"payload.target" = { glob = "/var*" }
+"payload.detail" = { glob = "*used*" }
+
+[[steps]]
+capability = "unit_state"
+unit = "nginx.service"

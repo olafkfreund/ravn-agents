@@ -121,6 +121,10 @@ pkgs.testers.runNixOSTest {
     machine.wait_for_unit("ravnd.service")
     machine.wait_until_succeeds("curl -sf http://127.0.0.1:8080/health", timeout=90)
 
+    machine.succeed("systemctl reload ravn-server")
+    machine.wait_until_succeeds("journalctl -u ravn-server | grep -q 'templates and policy reloaded'")
+    machine.succeed("systemctl is-active --quiet ravn-server")
+
     # Drive the dummy unit into a failed state.
     machine.succeed("systemctl start dummy.service")
     machine.succeed("systemctl kill -s SIGKILL dummy.service")

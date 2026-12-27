@@ -1,0 +1,14 @@
+id = "unit-one-of"
+version = 1
+title = "Unit one of"
+risk_tier = "safe"
+
+[match]
+source = "failed_unit"
+
+[match.conditions]
+"payload.unit" = { one_of = ["nginx.service", "caddy.service"] }
+
+[[steps]]
+capability = "unit_state"
+unit = "nginx.service"

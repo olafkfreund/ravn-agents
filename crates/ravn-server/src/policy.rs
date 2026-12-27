@@ -43,10 +43,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use ravn_core::RiskTier;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// What policy decides should happen to a matched remediation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyDecision {
     /// Sign and enqueue the command immediately (approved by `policy:auto`).
@@ -60,7 +60,7 @@ pub enum PolicyDecision {
 /// One declarative policy rule: a `{tier × scope}` match mapped to a decision.
 /// Scope is a host glob, a template glob, label selectors and a namespace glob
 /// (#230), ANDed with the tier; an absent key matches anything.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyRule {
     /// Optional host glob (e.g. `web-*`, `*.prod`). Absent → matches any host.
@@ -117,7 +117,7 @@ impl PolicyRule {
 /// wins, so put narrower rules first; an unmatched target defaults to
 /// [`PolicyDecision::Approve`] (default-deny — nothing auto-executes unless a
 /// rule says so). Unknown keys are refused, so a typo cannot widen a rule.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     #[serde(default, rename = "rule")]
@@ -125,10 +125,27 @@ pub struct Policy {
 }
 
 impl Policy {
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Whether any rule selects on labels; prepare reads labels only then.
+    pub fn uses_labels(&self) -> bool {
+        self.rules.iter().any(|r| !r.labels.is_empty())
+    }
+
     /// Load and parse a policy TOML file. A missing file yields the default
     /// (empty) policy — every match becomes `approve`, exactly P1 behaviour.
     /// With `keys` set, the file needs a valid `<path>.sig` (#244).
     pub fn load_file(path: &Path, keys: Option<&ravn_crypto::Keyring>) -> anyhow::Result<Self> {
+        Self::load_file_with_mode(path, keys, false)
+    }
+
+    pub(crate) fn load_file_with_mode(
+        path: &Path,
+        keys: Option<&ravn_crypto::Keyring>,
+        strict: bool,
+    ) -> anyhow::Result<Self> {
         match std::fs::read(path) {
             Ok(bytes) => {
                 let text = crate::command::verified_text(
@@ -137,8 +154,7 @@ impl Policy {
                     ravn_crypto::POLICY_SIG_DOMAIN,
                     keys,
                 )?;
-                let policy: Policy = toml::from_str(&text)
-                    .map_err(|e| anyhow::anyhow!("parsing policy {}: {e}", path.display()))?;
+                let policy: Policy = crate::rules::parse_file("policy", path, &text)?;
                 for rule in &policy.rules {
                     if rule.decision == PolicyDecision::Auto && rule.tier != RiskTier::Safe {
                         tracing::warn!(
@@ -158,7 +174,7 @@ impl Policy {
                 );
                 Ok(policy)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if !strict && e.kind() == std::io::ErrorKind::NotFound => {
                 tracing::info!(
                     path = %path.display(),
                     "no policy file; all remediations require approval (default-deny)"
@@ -267,26 +283,24 @@ impl BlastLimits {
     }
 }
 
-/// The full policy engine: the declarative [`Policy`], the runtime controls,
+/// The runtime controls
 /// and the blast-radius limits the database checks. Shared via `Arc` in
 /// `AppState`; [`Self::evaluate`] is the single decision entry point.
 pub struct PolicyEngine {
-    policy: Policy,
     control: Mutex<ControlSnapshot>,
     limits: BlastLimits,
 }
 
 impl PolicyEngine {
-    /// Build the engine from a policy, the auto setting and the limits.
+    /// Build the engine from the auto setting and the limits.
     /// `auto_enabled` holds until the stored control state is applied.
-    pub fn new(policy: Policy, auto_enabled: bool, limits: BlastLimits) -> Self {
+    pub fn new(auto_enabled: bool, limits: BlastLimits) -> Self {
         let control = ControlSnapshot {
             auto_remediation: auto_enabled,
             freeze: false,
             version: 0,
         };
         Self {
-            policy,
             control: Mutex::new(control),
             limits,
         }
@@ -295,11 +309,6 @@ impl PolicyEngine {
     /// The blast-radius limits the database checks on every auto-approval.
     pub fn limits(&self) -> &BlastLimits {
         &self.limits
-    }
-
-    /// Whether any rule selects on labels; prepare reads labels only then.
-    pub fn uses_labels(&self) -> bool {
-        self.policy.rules.iter().any(|r| !r.labels.is_empty())
     }
 
     /// The controls currently in force.
@@ -319,17 +328,17 @@ impl PolicyEngine {
     /// Decide what to do with a matched remediation, applying the in-process
     /// guardrails: kill switch → safe-only auto → policy rule. The blast-radius
     /// limits are checked in Postgres when an `auto` command is queued (#229).
-    pub fn evaluate(&self, t: &Target<'_>, tier: RiskTier) -> PolicyDecision {
+    pub fn evaluate(&self, policy: &Policy, t: &Target<'_>, tier: RiskTier) -> PolicyDecision {
         // Kill switch and freeze force everything to manual approval.
         let control = self.control();
         if !control.auto_remediation || control.freeze {
-            return match self.policy.decide(t, tier) {
+            return match policy.decide(t, tier) {
                 PolicyDecision::Forbid => PolicyDecision::Forbid,
                 _ => PolicyDecision::Approve,
             };
         }
 
-        let mut decision = self.policy.decide(t, tier);
+        let mut decision = policy.decide(t, tier);
 
         // Only `safe` auto-executes (#169): `guarded` and `dangerous` always
         // wait for a human, regardless of the rule.
@@ -412,28 +421,36 @@ mod tests {
         assert!(missing.rules.is_empty());
     }
 
-    fn engine(toml_src: &str, auto_enabled: bool, max_auto: u32) -> PolicyEngine {
+    fn engine(toml_src: &str, auto_enabled: bool, max_auto: u32) -> (PolicyEngine, Policy) {
         let policy: Policy = toml::from_str(toml_src).expect("parse policy");
-        PolicyEngine::new(
+        (
+            PolicyEngine::new(
+                auto_enabled,
+                BlastLimits {
+                    max_auto,
+                    window: Duration::from_secs(60),
+                    ..Default::default()
+                },
+            ),
             policy,
-            auto_enabled,
-            BlastLimits {
-                max_auto,
-                window: Duration::from_secs(60),
-                ..Default::default()
-            },
         )
     }
 
     /// Shorthand for [`PolicyEngine::evaluate`].
-    fn decide(eng: &PolicyEngine, host: &str, tier: RiskTier, tmpl: &str) -> PolicyDecision {
+    fn decide(
+        eng: &PolicyEngine,
+        policy: &Policy,
+        host: &str,
+        tier: RiskTier,
+        tmpl: &str,
+    ) -> PolicyDecision {
         let target = Target {
             host,
             template_id: tmpl,
             namespace: None,
             labels: &BTreeMap::new(),
         };
-        eng.evaluate(&target, tier)
+        eng.evaluate(policy, &target, tier)
     }
 
     #[test]
@@ -492,7 +509,6 @@ mod tests {
         ));
         let policy = Policy::load_file(path, None).expect("load example policy");
         let eng = PolicyEngine::new(
-            policy,
             true,
             BlastLimits {
                 max_auto: 5,
@@ -502,20 +518,20 @@ mod tests {
         );
         // web-* safe → auto; db-* dangerous → forbid; guarded → approve.
         assert_eq!(
-            decide(&eng, "web-1", RiskTier::Safe, "t"),
+            decide(&eng, &policy, "web-1", RiskTier::Safe, "t"),
             PolicyDecision::Auto
         );
         assert_eq!(
-            decide(&eng, "db-1", RiskTier::Dangerous, "t"),
+            decide(&eng, &policy, "db-1", RiskTier::Dangerous, "t"),
             PolicyDecision::Forbid
         );
         assert_eq!(
-            decide(&eng, "any-host", RiskTier::Guarded, "t"),
+            decide(&eng, &policy, "any-host", RiskTier::Guarded, "t"),
             PolicyDecision::Approve
         );
         // #230: PostgreSQL asks even on the web fleet; shop pods on staging auto-run.
         assert_eq!(
-            decide(&eng, "web-1", RiskTier::Safe, "postgresql-restart"),
+            decide(&eng, &policy, "web-1", RiskTier::Safe, "postgresql-restart"),
             PolicyDecision::Approve
         );
         let staging = BTreeMap::from([("env".to_string(), "staging".to_string())]);
@@ -526,27 +542,18 @@ mod tests {
             labels,
         };
         assert_eq!(
-            eng.evaluate(&pod(&staging), RiskTier::Safe),
+            eng.evaluate(&policy, &pod(&staging), RiskTier::Safe),
             PolicyDecision::Auto
         );
         assert_eq!(
-            eng.evaluate(&pod(&BTreeMap::new()), RiskTier::Safe),
+            eng.evaluate(&policy, &pod(&BTreeMap::new()), RiskTier::Safe),
             PolicyDecision::Approve
         );
         // A missing file is the default-deny policy: everything approves.
         let missing =
             Policy::load_file(std::path::Path::new("/no/such/policy.toml"), None).unwrap();
-        let eng = PolicyEngine::new(
-            missing,
-            true,
-            BlastLimits {
-                max_auto: 5,
-                window: Duration::from_secs(60),
-                ..Default::default()
-            },
-        );
         assert_eq!(
-            decide(&eng, "web-1", RiskTier::Safe, "t"),
+            decide(&eng, &missing, "web-1", RiskTier::Safe, "t"),
             PolicyDecision::Approve
         );
     }
@@ -577,7 +584,7 @@ mod tests {
 
     #[test]
     fn scope_keys_narrow_a_rule() {
-        let eng = engine(
+        let (eng, policy) = engine(
             r#"[[rule]]
                template = "postgresql-*"
                tier = "safe"
@@ -600,7 +607,7 @@ mod tests {
                 namespace: ns,
                 labels: l,
             };
-            eng.evaluate(&t, RiskTier::Safe)
+            eng.evaluate(&policy, &t, RiskTier::Safe)
         };
         let web_prod = labels(&[("role", "web"), ("env", "prod")]);
         let none = BTreeMap::new();
@@ -662,8 +669,8 @@ decision = "forbid"
             window: Duration::from_secs(60),
             ..Default::default()
         };
-        let example = PolicyEngine::new(example, true, limits());
-        let dev = PolicyEngine::new(dev_policy(), true, limits());
+        let engine = PolicyEngine::new(true, limits());
+        let dev = dev_policy();
         for host in ["web-1", "db-1", "other"] {
             for tier in [RiskTier::Safe, RiskTier::Guarded, RiskTier::Dangerous] {
                 for tmpl in ["t", "postgresql-restart"] {
@@ -679,13 +686,21 @@ decision = "forbid"
                             ("db-1", RiskTier::Dangerous) => Forbid,
                             _ => Approve,
                         };
-                        assert_eq!(example.evaluate(&t, tier), want, "{host} {tier:?} {tmpl}");
+                        assert_eq!(
+                            engine.evaluate(&example, &t, tier),
+                            want,
+                            "{host} {tier:?} {tmpl}"
+                        );
                         let want = if tier == RiskTier::Safe {
                             Auto
                         } else {
                             Approve
                         };
-                        assert_eq!(dev.evaluate(&t, tier), want, "dev {host} {tier:?} {tmpl}");
+                        assert_eq!(
+                            engine.evaluate(&dev, &t, tier),
+                            want,
+                            "dev {host} {tier:?} {tmpl}"
+                        );
                     }
                 }
             }
@@ -695,7 +710,7 @@ decision = "forbid"
     #[test]
     fn uses_labels_only_with_label_rules() {
         // Pre-#230 files have no label rules; the current example has one.
-        let uses = |p: Policy| PolicyEngine::new(p, true, BlastLimits::default()).uses_labels();
+        let uses = |p: Policy| p.uses_labels();
         assert!(!uses(toml::from_str(PRE_230_EXAMPLE).unwrap()));
         assert!(!uses(dev_policy()));
         let example = Policy::load_file(
@@ -709,8 +724,8 @@ decision = "forbid"
         assert!(uses(example));
         let rule =
             |l: &str| format!("[[rule]]\nlabels = {l}\ntier = \"safe\"\ndecision = \"auto\"");
-        assert!(engine(&rule(r#"{ role = "web" }"#), true, 5).uses_labels());
-        assert!(!engine(&rule("{}"), true, 5).uses_labels());
+        assert!(uses(toml::from_str(&rule(r#"{ role = "web" }"#)).unwrap()));
+        assert!(!uses(toml::from_str(&rule("{}")).unwrap()));
     }
 
     #[test]
@@ -727,16 +742,16 @@ decision = "forbid"
 
     #[test]
     fn default_deny_with_no_rules_is_approve() {
-        let eng = engine("", true, 5);
+        let (eng, policy) = engine("", true, 5);
         assert_eq!(
-            decide(&eng, "host-1", RiskTier::Safe, "t"),
+            decide(&eng, &policy, "host-1", RiskTier::Safe, "t"),
             PolicyDecision::Approve
         );
     }
 
     #[test]
     fn auto_rule_auto_executes() {
-        let eng = engine(
+        let (eng, policy) = engine(
             r#"[[rule]]
                tier = "safe"
                decision = "auto""#,
@@ -744,14 +759,14 @@ decision = "forbid"
             5,
         );
         assert_eq!(
-            decide(&eng, "host-1", RiskTier::Safe, "t"),
+            decide(&eng, &policy, "host-1", RiskTier::Safe, "t"),
             PolicyDecision::Auto
         );
     }
 
     #[test]
     fn forbid_rule_produces_forbid() {
-        let eng = engine(
+        let (eng, policy) = engine(
             r#"[[rule]]
                tier = "guarded"
                decision = "forbid""#,
@@ -759,14 +774,14 @@ decision = "forbid"
             5,
         );
         assert_eq!(
-            decide(&eng, "host-1", RiskTier::Guarded, "t"),
+            decide(&eng, &policy, "host-1", RiskTier::Guarded, "t"),
             PolicyDecision::Forbid
         );
     }
 
     #[test]
     fn host_glob_scopes_a_rule() {
-        let eng = engine(
+        let (eng, policy) = engine(
             r#"[[rule]]
                host = "web-*"
                tier = "safe"
@@ -775,19 +790,19 @@ decision = "forbid"
             5,
         );
         assert_eq!(
-            decide(&eng, "web-1", RiskTier::Safe, "t"),
+            decide(&eng, &policy, "web-1", RiskTier::Safe, "t"),
             PolicyDecision::Auto
         );
         // Different host falls through to default-deny (approve).
         assert_eq!(
-            decide(&eng, "db-1", RiskTier::Safe, "t"),
+            decide(&eng, &policy, "db-1", RiskTier::Safe, "t"),
             PolicyDecision::Approve
         );
     }
 
     #[test]
     fn first_matching_rule_wins() {
-        let eng = engine(
+        let (eng, policy) = engine(
             r#"[[rule]]
                host = "web-1"
                tier = "safe"
@@ -799,18 +814,18 @@ decision = "forbid"
             5,
         );
         assert_eq!(
-            decide(&eng, "web-1", RiskTier::Safe, "t"),
+            decide(&eng, &policy, "web-1", RiskTier::Safe, "t"),
             PolicyDecision::Forbid
         );
         assert_eq!(
-            decide(&eng, "web-2", RiskTier::Safe, "t"),
+            decide(&eng, &policy, "web-2", RiskTier::Safe, "t"),
             PolicyDecision::Auto
         );
     }
 
     #[test]
     fn dangerous_never_auto_executes() {
-        let eng = engine(
+        let (eng, policy) = engine(
             r#"[[rule]]
                tier = "dangerous"
                decision = "auto""#,
@@ -819,14 +834,14 @@ decision = "forbid"
         );
         // Even an explicit `auto` rule is downgraded for the dangerous tier.
         assert_eq!(
-            decide(&eng, "host-1", RiskTier::Dangerous, "t"),
+            decide(&eng, &policy, "host-1", RiskTier::Dangerous, "t"),
             PolicyDecision::Approve
         );
     }
 
     #[test]
     fn guarded_never_auto_executes() {
-        let eng = engine(
+        let (eng, policy) = engine(
             r#"[[rule]]
                tier = "guarded"
                decision = "auto"
@@ -838,18 +853,18 @@ decision = "forbid"
         );
         // Only `safe` may auto-execute (#169 O6); guarded waits for a human.
         assert_eq!(
-            decide(&eng, "host-1", RiskTier::Guarded, "t"),
+            decide(&eng, &policy, "host-1", RiskTier::Guarded, "t"),
             PolicyDecision::Approve
         );
         assert_eq!(
-            decide(&eng, "host-1", RiskTier::Safe, "t"),
+            decide(&eng, &policy, "host-1", RiskTier::Safe, "t"),
             PolicyDecision::Auto
         );
     }
 
     #[test]
     fn kill_switch_forces_approve_but_keeps_forbid() {
-        let eng = engine(
+        let (eng, policy) = engine(
             r#"[[rule]]
                tier = "safe"
                decision = "auto"
@@ -861,19 +876,19 @@ decision = "forbid"
         );
         // `auto` is forced to `approve` …
         assert_eq!(
-            decide(&eng, "host-1", RiskTier::Safe, "t"),
+            decide(&eng, &policy, "host-1", RiskTier::Safe, "t"),
             PolicyDecision::Approve
         );
         // … but `forbid` still forbids (kill switch never widens execution).
         assert_eq!(
-            decide(&eng, "host-1", RiskTier::Guarded, "t"),
+            decide(&eng, &policy, "host-1", RiskTier::Guarded, "t"),
             PolicyDecision::Forbid
         );
     }
 
     #[test]
     fn control_snapshot_ignores_older_version() {
-        let eng = engine(
+        let (eng, policy) = engine(
             r#"[[rule]]
                tier = "safe"
                decision = "auto""#,
@@ -885,7 +900,7 @@ decision = "forbid"
             freeze,
             version,
         };
-        let safe = || decide(&eng, "host-1", RiskTier::Safe, "t");
+        let safe = || decide(&eng, &policy, "host-1", RiskTier::Safe, "t");
 
         eng.apply_if_newer(snap(true, false, 2));
         assert_eq!(safe(), PolicyDecision::Auto);

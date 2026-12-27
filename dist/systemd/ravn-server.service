@@ -29,6 +29,7 @@ Wants=network-online.target
 [Service]
 # ---- Binary ----
 ExecStart=/usr/local/bin/ravn-server
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 

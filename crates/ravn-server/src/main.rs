@@ -20,6 +20,7 @@ mod metrics;
 mod notify;
 mod policy;
 mod remediation;
+mod rules;
 mod silence;
 mod state;
 mod triage;
@@ -43,6 +44,9 @@ async fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("audit") {
         return audit::main(std::env::args().skip(2).collect()).await;
     }
+    #[cfg(unix)]
+    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .context("installing SIGHUP handler")?;
     let config = Config::from_env()?;
     init_tracing(&config);
 
@@ -232,14 +236,13 @@ async fn main() -> anyhow::Result<()> {
         ),
     }
 
-    // Curated remediation templates (#115): loaded once at startup.
-    let templates = std::sync::Arc::new(
-        remediation::TemplateRegistry::load_dir(
-            std::path::Path::new(&config.templates_dir),
-            template_keys.as_ref(),
-        )
-        .context("loading remediation templates")?,
-    );
+    let sources = std::sync::Arc::new(rules::RuleSources {
+        templates_dir: config.templates_dir.clone().into(),
+        policy_file: config.policy.file.clone().map(Into::into),
+        keys: template_keys,
+    });
+    let rules = std::sync::Arc::new(rules::LiveRules::default());
+    rules.replace(sources.load(false)?);
     // Durable remediation store (#143), backed by Postgres.
     let remediations = std::sync::Arc::new(
         remediation::RemediationStore::new(pool.clone())
@@ -255,19 +258,6 @@ async fn main() -> anyhow::Result<()> {
             .context("opening the remediation knowledge base")?,
     );
 
-    // Remediation policy engine (#116): the per-env default-deny policy plus the
-    // global auto kill switch and the circuit breaker. With no policy file and
-    // the kill switch off (the defaults), every match requires approval (P1).
-    let policy_doc = match &config.policy.file {
-        Some(path) => policy::Policy::load_file(std::path::Path::new(path), template_keys.as_ref())
-            .context("loading remediation policy")?,
-        None => {
-            tracing::info!(
-                "no RAVN_POLICY_FILE set — all remediations require approval (default-deny)"
-            );
-            policy::Policy::default()
-        }
-    };
     // Outbound notifications (#231): off unless RAVN_NOTIFY_FILE is set; a set
     // but bad file stops the start.
     let (notifier, delivery) = match &config.notify_file {
@@ -310,7 +300,6 @@ async fn main() -> anyhow::Result<()> {
         "remediation controls loaded"
     );
     let policy = std::sync::Arc::new(policy::PolicyEngine::new(
-        policy_doc,
         config.policy.auto_enabled,
         config.policy.limits.clone(),
     ));
@@ -348,7 +337,7 @@ async fn main() -> anyhow::Result<()> {
         oidc_public,
         command_signer,
         command_queue,
-        templates,
+        rules,
         remediations,
         knowledge,
         policy,
@@ -366,6 +355,16 @@ async fn main() -> anyhow::Result<()> {
         tasks: Default::default(),
         notifier,
     };
+
+    #[cfg(unix)]
+    {
+        let state = app_state.clone();
+        tokio::spawn(async move {
+            while hangup.recv().await.is_some() {
+                rules::reload(&state, &sources, "reload:sighup").await;
+            }
+        });
+    }
 
     // In force (and on the gauges) before anything is ingested; then follow
     // changes made through other replicas.

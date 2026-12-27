@@ -140,7 +140,7 @@ fn run(
     };
     let params = resolve_params(template, &event)?;
     // Blast-radius limits (#229) live in Postgres and are not simulated here.
-    let engine = PolicyEngine::new(policy, auto, BlastLimits::default());
+    let engine = PolicyEngine::new(auto, BlastLimits::default());
     // Host labels live in the control plane's database; the dry-run has none (#230).
     let labels = std::collections::BTreeMap::new();
     let target = Target {
@@ -149,7 +149,7 @@ fn run(
         namespace: event_field(&event, "payload.namespace"),
         labels: &labels,
     };
-    let decision = engine.evaluate(&target, template.risk_tier);
+    let decision = engine.evaluate(&policy, &target, template.risk_tier);
     let preview = preview_steps(template, &params)?;
     Ok(json!({
         "template": {
@@ -221,6 +221,29 @@ mod tests {
         assert_eq!(out["params"]["unit"], "nginx.service");
         assert_eq!(out["steps"][0]["capability"], "reset_failed");
         assert_eq!(out["steps"][1]["unit"], "nginx.service");
+    }
+
+    #[test]
+    fn dryrun_matcher_fixtures() {
+        for (name, id) in [
+            ("host-check-disk", Some("host-disk-full")),
+            ("host-check-disk-low", None),
+            ("host-check-disk-recovered", None),
+            ("failed-unit-nginx", Some("unit-one-of")),
+            ("failed-unit-sshd", None),
+            ("alert-disk", Some("alert-label-glob")),
+        ] {
+            let out = run(
+                &repo("templates/fixtures/matchers"),
+                &fixture(name),
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+            assert_eq!(out["template"]["id"].as_str(), id, "{name}");
+            assert_eq!(proposes(&out), id.is_some(), "{name}");
+        }
     }
 
     #[test]

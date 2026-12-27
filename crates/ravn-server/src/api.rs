@@ -641,12 +641,13 @@ async fn approve_remediation(
     Path(id): Path<Uuid>,
     Extension(principal): Extension<Principal>,
 ) -> Response {
+    let rules = state.rules.snapshot();
     let proposal = match state.remediations.proposal(id).await {
         Ok(Some(proposal)) => proposal,
         Ok(None) => return decision_error(Decided::NotFound),
         Err(error) => return ApiError(error).into_response(),
     };
-    let template = match loaded_template(&state, &proposal) {
+    let template = match loaded_template(&rules, &proposal) {
         Ok(template) => template,
         Err(refusal) => return template_refusal(&state, id, refusal).await,
     };
@@ -704,10 +705,10 @@ async fn reject_remediation(
 /// The template a proposal was made from, if it is still loaded at the same
 /// version; else why not.
 fn loaded_template<'a>(
-    state: &'a AppState,
+    rules: &'a crate::rules::Rules,
     proposal: &ravn_core::RemediationProposal,
 ) -> Result<&'a ravn_core::Template, String> {
-    let Some(template) = state.templates.get(&proposal.template_id) else {
+    let Some(template) = rules.templates.get(&proposal.template_id) else {
         return Err("template for this proposal is no longer loaded".into());
     };
     if template.version != proposal.template_version {
@@ -722,12 +723,13 @@ fn loaded_template<'a>(
 /// The exact steps approving a remediation would sign (#235). Read-only: it
 /// signs and writes nothing, so viewers may call it.
 async fn preview_remediation(State(state): State<AppState>, Path(id): Path<Uuid>) -> Response {
+    let rules = state.rules.snapshot();
     let proposal = match state.remediations.proposal(id).await {
         Ok(Some(proposal)) => proposal,
         Ok(None) => return decision_error(Decided::NotFound),
         Err(error) => return ApiError(error).into_response(),
     };
-    let template = match loaded_template(&state, &proposal) {
+    let template = match loaded_template(&rules, &proposal) {
         Ok(template) => template,
         Err(refusal) => return (StatusCode::CONFLICT, refusal).into_response(),
     };
@@ -1779,14 +1781,15 @@ async fn put_settings(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::rules::Rules;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
     use tower::ServiceExt; // for `oneshot`
 
-    async fn test_state(pool: sqlx::PgPool) -> AppState {
+    pub(crate) async fn test_state(pool: sqlx::PgPool) -> AppState {
         use std::sync::Arc;
         AppState {
             remediations: Arc::new(crate::remediation::RemediationStore::new(pool.clone())),
@@ -1818,13 +1821,9 @@ mod tests {
             command_signer: Arc::new(
                 crate::command::CommandSigner::load_or_generate(None).unwrap(),
             ),
-            templates: Default::default(),
+            rules: Default::default(),
             knowledge: Arc::new(crate::knowledge::KnowledgeBase::open(None).unwrap()),
-            policy: Arc::new(crate::policy::PolicyEngine::new(
-                Default::default(),
-                false,
-                Default::default(),
-            )),
+            policy: Arc::new(crate::policy::PolicyEngine::new(false, Default::default())),
             command_ttl_secs: 60,
             ingest_rate_limiter: Arc::new(std::sync::Mutex::new(crate::state::RateLimiter::new(
                 1., 1.,
@@ -2183,7 +2182,10 @@ mod tests {
         // A scratch database: freezing would break the other live tests.
         let (admin, pool, name) = rem::migrated_scratch_db().await;
         let mut state = test_state(pool.clone()).await;
-        state.templates = std::sync::Arc::new(rem::registry());
+        state.rules.replace(Rules {
+            templates: rem::registry(),
+            ..Default::default()
+        });
         state.legacy_agent_auth = true; // the admin token pulls commands below
         let app = router(state.clone());
 
@@ -3068,7 +3070,10 @@ mod tests {
 
         let (admin, pool, name) = rem::migrated_scratch_db().await;
         let mut state = test_state(pool.clone()).await;
-        state.templates = Arc::new(rem::registry());
+        state.rules.replace(Rules {
+            templates: rem::registry(),
+            ..Default::default()
+        });
         let mut delivery = test_notifier(&mut state);
 
         // The default policy: approve.
@@ -3081,11 +3086,11 @@ mod tests {
 
         // An `auto` rule for `safe` with auto on.
         let policy = toml::from_str("[[rule]]\ntier = \"safe\"\ndecision = \"auto\"").unwrap();
-        state.policy = Arc::new(crate::policy::PolicyEngine::new(
+        state.rules.replace(Rules {
+            templates: rem::registry(),
             policy,
-            true,
-            rem::no_limits(),
-        ));
+        });
+        state.policy = Arc::new(crate::policy::PolicyEngine::new(true, rem::no_limits()));
         crate::remediation::prepare(&state, &ing::message(Uuid::now_v7(), "web-02")).await;
         prepare_done(&state).await;
         let (_, n) = delivery.rx.try_recv().expect("an auto-execution notifies");
@@ -3102,11 +3107,13 @@ mod tests {
     async fn rationale_names_recent_changes() {
         use crate::ingest::persist_message;
         use crate::remediation::tests as rem;
-        use std::sync::Arc;
 
         let (admin, pool, name) = rem::migrated_scratch_db().await;
-        let mut state = test_state(pool.clone()).await;
-        state.templates = Arc::new(rem::registry());
+        let state = test_state(pool.clone()).await;
+        state.rules.replace(Rules {
+            templates: rem::registry(),
+            ..Default::default()
+        });
         let now = chrono::Utc::now();
         let drift = change_msg(
             "web-01",
@@ -3145,14 +3152,13 @@ mod tests {
 
         let (admin, pool, name) = rem::migrated_scratch_db().await;
         let mut state = test_state(pool.clone()).await;
-        state.templates = Arc::new(rem::registry());
         let mut delivery = test_notifier(&mut state);
         let policy = toml::from_str("[[rule]]\ntier = \"safe\"\ndecision = \"auto\"").unwrap();
-        state.policy = Arc::new(crate::policy::PolicyEngine::new(
+        state.rules.replace(Rules {
+            templates: rem::registry(),
             policy,
-            true,
-            rem::no_limits(),
-        ));
+        });
+        state.policy = Arc::new(crate::policy::PolicyEngine::new(true, rem::no_limits()));
         let spec = crate::silence::SilenceSpec {
             kind: crate::silence::Kind::Silence,
             matchers: serde_json::from_value(serde_json::json!({"host": "web-01"})).unwrap(),
@@ -3216,16 +3222,15 @@ mod tests {
 
         let (admin, pool, name) = rem::migrated_scratch_db().await;
         let mut state = test_state(pool.clone()).await;
-        state.templates = Arc::new(rem::registry());
         let policy = toml::from_str(
             "[[rule]]\nlabels = { role = \"web\" }\ntier = \"safe\"\ndecision = \"auto\"",
         )
         .unwrap();
-        state.policy = Arc::new(crate::policy::PolicyEngine::new(
+        state.rules.replace(Rules {
+            templates: rem::registry(),
             policy,
-            true,
-            rem::no_limits(),
-        ));
+        });
+        state.policy = Arc::new(crate::policy::PolicyEngine::new(true, rem::no_limits()));
         let (web, bare) = (Uuid::now_v7(), Uuid::now_v7());
         for (id, host) in [(web, "web-01"), (bare, "web-02")] {
             db::record_heartbeat(&pool, &ing::heartbeat(id, host))
@@ -4157,13 +4162,10 @@ mod tests {
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
     async fn retried_event_is_acted_on_once() {
         let mut state = test_state(live_pool().await).await;
-        state.templates = std::sync::Arc::new(
-            crate::remediation::TemplateRegistry::load_dir(
-                std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates")),
-                None,
-            )
-            .unwrap(),
-        );
+        state.rules.replace(Rules {
+            templates: crate::remediation::tests::registry(),
+            ..Default::default()
+        });
         state.events_tx = tokio::sync::broadcast::channel(16).0;
         let mut rx = state.events_tx.subscribe();
 
@@ -4497,14 +4499,11 @@ mod tests {
 
     /// A live server state with the shipped templates and one pending proposal.
     async fn pending_remediation() -> (AppState, ravn_core::RemediationProposal) {
-        let mut state = test_state(live_pool().await).await;
-        state.templates = std::sync::Arc::new(
-            crate::remediation::TemplateRegistry::load_dir(
-                std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates")),
-                None,
-            )
-            .unwrap(),
-        );
+        let state = test_state(live_pool().await).await;
+        state.rules.replace(Rules {
+            templates: crate::remediation::tests::registry(),
+            ..Default::default()
+        });
         let proposal = ravn_core::RemediationProposal {
             id: Uuid::now_v7(),
             event_id: Uuid::now_v7(),
@@ -4591,7 +4590,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
     async fn remediation_preview_shows_steps_and_writes_nothing() {
-        let (mut state, p) = pending_remediation().await;
+        let (state, p) = pending_remediation().await;
         let before = history(&state, p.id).await;
         let response = preview_remediation(State(state.clone()), Path(p.id)).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -4617,9 +4616,10 @@ mod tests {
         .unwrap()
         .replacen("version = 1", "version = 2", 1);
         std::fs::write(dir.path().join("failed-unit-restart.toml"), toml).unwrap();
-        state.templates = std::sync::Arc::new(
-            crate::remediation::TemplateRegistry::load_dir(dir.path(), None).unwrap(),
-        );
+        state.rules.replace(Rules {
+            templates: crate::remediation::TemplateRegistry::load_dir(dir.path(), None).unwrap(),
+            ..Default::default()
+        });
         let changed = preview_remediation(State(state.clone()), Path(p.id)).await;
         assert_eq!(changed.status(), StatusCode::CONFLICT);
     }
@@ -5314,10 +5314,12 @@ mod tests {
     async fn prepare_fails_closed_when_the_database_cannot_be_read() {
         use std::{sync::Arc, time::Duration};
         let mut state = test_state(unreachable_pool()).await;
-        state.templates = Arc::new(crate::remediation::tests::registry());
         let policy = toml::from_str("[[rule]]\ntier = \"safe\"\ndecision = \"auto\"").unwrap();
-        state.policy = Arc::new(crate::policy::PolicyEngine::new(
+        state.rules.replace(Rules {
+            templates: crate::remediation::tests::registry(),
             policy,
+        });
+        state.policy = Arc::new(crate::policy::PolicyEngine::new(
             true,
             crate::remediation::tests::no_limits(),
         ));
@@ -5366,9 +5368,11 @@ mod tests {
     async fn policy_state(policy: &str) -> AppState {
         use std::sync::Arc;
         let mut state = test_state(unreachable_pool()).await;
-        state.templates = Arc::new(crate::remediation::tests::registry());
+        state.rules.replace(Rules {
+            templates: crate::remediation::tests::registry(),
+            policy: toml::from_str(policy).unwrap(),
+        });
         state.policy = Arc::new(crate::policy::PolicyEngine::new(
-            toml::from_str(policy).unwrap(),
             true,
             crate::remediation::tests::no_limits(),
         ));
@@ -5734,8 +5738,11 @@ mod tests {
     async fn alert_ingest_prepares_only_opted_in() {
         use crate::remediation::tests as rem;
         let (admin, pool, name) = rem::migrated_scratch_db().await;
-        let mut state = test_state(pool.clone()).await;
-        state.templates = std::sync::Arc::new(rem::alert_registry());
+        let state = test_state(pool.clone()).await;
+        state.rules.replace(Rules {
+            templates: rem::alert_registry(),
+            ..Default::default()
+        });
         let agent = uuid::Uuid::now_v7();
         sqlx::query(
             "INSERT INTO agents (agent_id, host, agent_token_hash) VALUES ($1, 'web-01', sha256('t'::bytea))",

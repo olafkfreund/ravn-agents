@@ -6,6 +6,31 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Template matchers and rule reloads ([#260](https://github.com/olafkfreund/ravn-agents/issues/260))
+
+Upgrade every server replica before adding a `one_of` list, a `glob` pattern
+or a `gte` or `lte` bound to a template. Older servers refuse these
+templates. Existing plain-string conditions still match exactly.
+
+Templates now load in file-name order. If two templates match the same fault,
+the winner can change. Check representative events before upgrading with
+`ravn-server templates test <dir> <event.json>`.
+
+Give each content change a new template `version`, including when restoring
+a previously removed template. The reload compares versions against the
+currently loaded set. If signature checking is enabled, re-sign each changed
+file. Run `systemctl reload ravn-server` or
+send SIGHUP to each upgraded server. In Kubernetes, roll the pods as before.
+A reload reads templates and policy together. A missing configured file, an
+invalid signature or changed template content at the same version leaves the
+previous set in force. Changes to the trusted keys still require a restart.
+
+Check the server log for `templates and policy reloaded`. The counter
+`ravn_rules_reloads_total` records each result as `ok` or `error`.
+The server writes a `control_state_audit` row as `reload:sighup` before
+activating the new rules. Failed reloads record `rules_error` when the
+database is writable.
+
 ## Change-aware triage ([#253](https://github.com/olafkfreund/ravn-agents/issues/253))
 
 No configuration change.

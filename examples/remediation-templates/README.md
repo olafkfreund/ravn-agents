@@ -35,6 +35,15 @@ There is no arbitrary-shell capability by design.
 | `pod_state` | read | `namespace`, `pod_prefix` | K8s pod phase/reason — preconditions/verify |
 | `delete_pod` | mutate | `namespace`, `pod` | delete a controller-owned pod so it's recreated |
 | `restart_deployment` | mutate | `namespace`, `deployment` | `kubectl rollout restart` equivalent |
+| `deployment_state` | read | `namespace`, `deployment` | `Progressing` / `ProgressDeadlineExceeded` / `Available` (`kubectl rollout status`) |
+| `rollout_undo` | mutate | `namespace`, `deployment` | undo to the previous revision only; tier at least `guarded` |
+| `scale_deployment` | mutate | `namespace`, `deployment`, `replicas` (1–20) | scale up only; tier at least `guarded` |
+| `reload_unit` | mutate | `unit` | `systemctl reload`; tier at least `guarded` |
+| `vacuum_journal` | mutate | `max_size_mb` (≥ 256) | `journalctl --vacuum-size`; tier `dangerous` |
+
+A template whose `risk_tier` is below the floor of one of its steps fails to
+load (#247). `replicas` and `max_size_mb` are literal numbers, never
+`{{placeholders}}`.
 
 ## Match sources & the fields you can condition on (equality only)
 
@@ -46,6 +55,7 @@ There is no arbitrary-shell capability by design.
 | `auth` | `payload.action`, `payload.user`, `payload.remote_addr` |
 | `kube_workload` | `payload.reason`, `payload.namespace`, `payload.name`, `payload.object_kind` |
 | `kube_node` | `payload.condition`, `payload.node` |
+| `host_check` | `payload.check`, `payload.recovered` (`"true"`/`"false"`) |
 
 Conditions are **exact-equality** on a field's value (e.g. `payload.reason = "OOMKilled"`).
 
@@ -63,7 +73,8 @@ Conditions are **exact-equality** on a field's value (e.g. `payload.reason = "OO
   typed `payload.reason = "OOMKilled"`.)
 - **Auth remediation** — there's no "block IP" / "lock user" capability, so auth
   events are detect-only.
-- **Node drain / cordon / scale** — no node- or replica-level mutating capability.
+- **Node drain / cordon, or scaling down** — no node-level capability, and
+  `scale_deployment` only scales up.
 - **Arbitrary scripts/commands** — by design. Adding a new action means adding a
   *typed* capability (Rust change), so it stays signed and auditable.
 
@@ -110,5 +121,7 @@ the shipped templates are in `templates/fixtures/`.
 | `app-restart-dependency-gated.toml` | failed_unit (my-app) | guarded | restart only if a dependency is healthy, **manual** |
 | `k8s-oomkilled-pod-restart.toml` | kube_workload (OOMKilled) | safe | delete pod, verify Running |
 | `critical-config-drift-rollback.toml` | config_drift | dangerous | nix_rollback, **manual** |
+| `alert-deployment-scale-up.toml` | alert (DeploymentSaturated) | guarded | scale up to 4, verify Available, **manual** |
+| `alert-unit-reload.toml` | alert (UnitConfigChanged) | guarded | reload the named unit, verify active, **manual** |
 
 Each is a pattern — change the unit/namespace/path and tier to fit your services.

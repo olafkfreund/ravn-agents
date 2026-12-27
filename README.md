@@ -66,11 +66,15 @@ Full detail in [docs/architecture.md](docs/architecture.md).
 
 A remediation is a reviewed **TOML template** that binds a detected fault to a
 sequence of typed, whitelisted capabilities (`reset_failed`, `restart_unit`,
-`unit_state`, `nix_rollback` on hosts; `delete_pod`, `restart_deployment`,
-`pod_state` in Kubernetes — there is no arbitrary-shell capability by design).
+`reload_unit`, `unit_state`, `nix_rollback`, `vacuum_journal` on hosts;
+`delete_pod`, `restart_deployment`, `rollout_undo`, `scale_deployment` (up
+only), `pod_state`, `deployment_state` in Kubernetes — there is no
+arbitrary-shell capability by design).
 Each template carries a **risk tier** that controls automation: `safe` is
 eligible for policy auto-approval, `guarded` always requires a human, `dangerous`
-never auto-executes. Default is propose-and-wait; you opt specific low-risk
+never auto-executes. A template cannot declare a tier below its steps' floor:
+`rollout_undo`, `scale_deployment` and `reload_unit` need at least `guarded`,
+`vacuum_journal` needs `dangerous`. Default is propose-and-wait; you opt specific low-risk
 templates into auto.
 
 Adding a heal for *your* service is a config change, not a code change — copy a

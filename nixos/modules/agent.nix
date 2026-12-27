@@ -677,6 +677,8 @@ in
         # AF_UNIX) and its own local socket. Minimal trusted computing base.
         NoNewPrivileges = true;
         ProtectSystem = "strict";
+        # vacuum_journal (#247) deletes archived journal files.
+        ReadWritePaths = [ "-/var/log/journal" "-/run/log/journal" ];
         ProtectHome = true;
         PrivateTmp = true;
         ProtectClock = true;

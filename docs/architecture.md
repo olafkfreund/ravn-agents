@@ -176,10 +176,14 @@ LLM is never in the propose/act path (it explains, it never decides).
 **in-cluster Kubernetes executor** ([#146](https://github.com/olafkfreund/ravn-agents/issues/146),
 [#179](https://github.com/olafkfreund/ravn-agents/issues/179)): it enrolls and
 pulls signed commands over HTTP, re-verifies the envelope in-cluster, and runs
-the typed `delete_pod` / `restart_deployment` / `pod_state` capabilities under
-verb-limited RBAC (cluster-wide with the Helm chart; see `SECURITY.md`), driven
-by the same `k8s-pod-restart.toml` /
-`k8s-pod-log-restart.toml` templates and verified end-to-end on k3d in CI. The
+the typed `delete_pod` / `restart_deployment` / `pod_state` capabilities, and
+since [#247](https://github.com/olafkfreund/ravn-agents/issues/247)
+`rollout_undo` (previous revision only) / `scale_deployment` (up only, at most
+20) / `deployment_state`, under verb-limited RBAC (cluster-wide with the Helm
+chart; see `SECURITY.md`), driven by the same `k8s-pod-restart.toml` /
+`k8s-pod-log-restart.toml` / `k8s-deployment-rollout-undo.toml` templates and
+verified end-to-end on k3d. Each capability has a minimum risk tier, and a
+template that declares a lower tier than one of its steps fails to load. The
 audit trail is now **durable in Postgres** ([#143](https://github.com/olafkfreund/ravn-agents/issues/143)): every
 state transition is written to an append-only table that survives a restart.
 

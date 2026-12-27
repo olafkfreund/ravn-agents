@@ -1,0 +1,32 @@
+# Example: alert-unit-reload (#247) — opt-in alert template (#232).
+#
+# Reloads (`systemctl reload`) the unit an Alertmanager alert named
+# UnitConfigChanged names in its `name` label, when the alert carries
+# `ravn_remediate="true"`. Not loaded by default: copy it into your templates
+# dir. The unit must support reload (ExecReload=).
+#
+# Risk: Guarded (the floor of reload_unit): a reload applies new config to a
+#       running service.
+
+id = "alert-unit-reload"
+version = 1
+title = "Reload a unit whose configuration changed"
+risk_tier = "guarded"
+
+[match]
+source = "alert"
+conditions = { "payload.labels.alertname" = "UnitConfigChanged" }
+
+[parameters]
+unit = { type = "string", from = "payload.labels.name" }
+
+[[steps]]
+capability = "reload_unit"
+unit       = "{{unit}}"
+
+[verify]
+check     = { capability = "unit_state", unit = "{{unit}}" }
+equals    = "active"
+timeout_s = 30
+
+rollback = "none"

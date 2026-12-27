@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 254
 intent: intent/2026-12-27-254-chat-approvals.md
 ---

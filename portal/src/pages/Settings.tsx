@@ -425,11 +425,11 @@ export function Settings() {
             <span className="rounded bg-surface-2 border border-line px-1.5 py-0.5 font-mono text-[9px] font-bold text-fg-mute uppercase tracking-wider">Config file</span>
           </div>
           <p className="text-xs text-fg-mute">
-            Route webhook, ntfy and email notifications by severity, kind and host in
-            the server’s <code className="font-mono">RAVN_NOTIFY_FILE</code>. See{" "}
+            Use <code className="font-mono">RAVN_NOTIFY_FILE</code> on the server to route alerts to
+            webhook, ntfy, email and Slack sinks by severity, kind and host. For Slack, set{" "}
+            <code className="font-mono">url_file</code> and <code className="font-mono">portal_url</code>.
+            Follow the link in a Slack proposal to approve or reject it in the portal. See{" "}
             <a href="https://github.com/olafkfreund/ravn-agents/blob/main/examples/notify.toml" className="text-accent hover:underline">examples/notify.toml</a>.
-            Slack support is tracked in{" "}
-            <a href="https://github.com/olafkfreund/ravn-agents/issues/240" className="text-accent hover:underline">#240</a>.
           </p>
         </div>
 

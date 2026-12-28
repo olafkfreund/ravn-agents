@@ -43,7 +43,7 @@ Anyone with access to a mapped sink can decide as `chat:<approver>` using a
 single-use token for up to 15 minutes. Keep ntfy topics private and configure
 `token_file`. A webhook receiver posts the approve or reject token in the body.
 Chat cannot supply either approval required by `RAVN_SECOND_APPROVER_TIER`.
-Slack buttons follow the Slack sink (#240).
+Slack proposal notifications link to the portal, where operators approve or reject them.
 
 To disable callbacks immediately on restart, remove all `approver` entries.
 You may then remove `chat_callback_url`. If you remove just one mapping while
@@ -400,8 +400,8 @@ changes.
 ## Outbound notifications ([#231](https://github.com/olafkfreund/ravn-agents/issues/231))
 
 Nothing changes unless you set `RAVN_NOTIFY_FILE`. Set, it names a TOML file
-of `[[sink]]` and `[[route]]` tables that sends notifications to webhook, ntfy and
-email sinks. See [`examples/notify.toml`](https://github.com/olafkfreund/ravn-agents/blob/main/examples/notify.toml).
+of `[[sink]]` and `[[route]]` tables that routes notifications to webhook, ntfy, email
+and Slack sinks. See [`examples/notify.toml`](https://github.com/olafkfreund/ravn-agents/blob/main/examples/notify.toml).
 
 - Routes can select `event` (a new event that opens an incident or has no
   tracked incident), `proposal` (a remediation waiting for approval) and `auto` (a
@@ -435,7 +435,21 @@ email sinks. See [`examples/notify.toml`](https://github.com/olafkfreund/ravn-ag
   URL unless the host is `localhost` or a loopback address. URLs and tokens
   are never logged.
 - A missing, unreadable or invalid routing file stops startup. Configuration
-  errors identify the relevant sink, route or line. Slack support is tracked in #240.
+  errors identify the relevant sink, route or line.
+
+### Slack incoming webhooks (#240)
+
+Mount a file containing the incoming-webhook URL, for example as the systemd
+credential `/run/credentials/ravn-server.service/slack-webhook`. Set `kind = "slack"`
+and point `url_file` at that file. Set `portal_url` to the public portal origin,
+such as `https://ravn.example.com`, and add a route naming the sink. Both URLs
+require HTTPS except on loopback. The server reads the credential at startup,
+so replace the mounted secret and restart the server to rotate it.
+
+Slack receives a JSON POST with one `text` field. Its first line gives the kind,
+severity, redacted host and redacted title. The next line links to `/events` or
+the remediation record. Follow the proposal link to approve or reject in the
+portal. Only webhook and ntfy sinks support `approver` and chat callbacks.
 
 ## Event search and paging ([#236](https://github.com/olafkfreund/ravn-agents/issues/236))
 

@@ -1,4 +1,4 @@
-//! Outbound notifications (#231): webhook, ntfy and email sinks with routing rules.
+//! Outbound notifications (#231): webhook, ntfy, email and Slack sinks with routing rules.
 //!
 //! `RAVN_NOTIFY_FILE` names a TOML file of `[[sink]]` and `[[route]]` tables
 //! (see `examples/notify.toml`). Three kinds are sent: a newly stored event
@@ -71,6 +71,7 @@ enum SinkKind {
     Webhook,
     Ntfy,
     Email,
+    Slack,
 }
 
 /// What a notification is about.
@@ -103,6 +104,10 @@ enum Transport {
     Webhook(HttpSink),
     Ntfy(HttpSink),
     Email(Box<EmailSink>),
+    Slack {
+        url: reqwest::Url,
+        portal_url: reqwest::Url,
+    },
 }
 
 struct HttpSink {
@@ -148,12 +153,33 @@ impl SinkSpec {
                 + 1;
             anyhow!("line {line}: kind: invalid value")
         })?;
+        if self.approver.is_some() && matches!(kind, SinkKind::Slack | SinkKind::Email) {
+            bail!("approver is only supported for webhook and ntfy");
+        }
         let transport = match kind {
-            SinkKind::Email => {
-                if self.approver.is_some() {
-                    bail!("approver is only supported for webhook and ntfy");
-                }
-                Transport::Email(Box::new(EmailSink::load(&mut self)?))
+            SinkKind::Email => Transport::Email(Box::new(EmailSink::load(&mut self)?)),
+            SinkKind::Slack => {
+                let file: PathBuf = self.required("url_file")?;
+                let raw =
+                    std::fs::read_to_string(file).map_err(|e| anyhow!("reading url_file: {e}"))?;
+                let url = slack_url(raw.trim()).ok_or_else(|| {
+                    anyhow!("url_file needs an HTTPS URL (HTTP on loopback) without userinfo")
+                })?;
+                let portal: String = self.required("portal_url")?;
+                let portal_url = slack_url(&portal)
+                    .filter(|_| {
+                        // Check the supplied path before URL normalization can discard dot segments.
+                        portal.split_once("://").is_some_and(|(_, authority)| {
+                            !authority
+                                .strip_suffix('/')
+                                .unwrap_or(authority)
+                                .contains(['/', '?', '#'])
+                        })
+                    })
+                    .ok_or_else(|| {
+                        anyhow!("portal_url needs an HTTPS origin (HTTP on loopback)")
+                    })?;
+                Transport::Slack { url, portal_url }
             }
             SinkKind::Webhook | SinkKind::Ntfy => {
                 let raw: String = self.required("url")?;
@@ -372,6 +398,7 @@ pub fn load_file(path: &Path) -> anyhow::Result<NotifyConfig> {
         // The parser can quote rejected values even in message(), without its source snippet.
         let message = ["unknown field", "missing field"]
             .into_iter()
+            .filter(|_| !e.message().contains("://"))
             .find_map(|prefix| {
                 let rest = e.message().strip_prefix(prefix)?.strip_prefix(" `")?;
                 Some(field_diagnostic(prefix, rest.split_once('`')?.0))
@@ -449,6 +476,17 @@ fn is_loopback(url: &reqwest::Url) -> bool {
             .is_ok_and(|ip| ip.is_loopback()),
         None => false,
     }
+}
+
+fn slack_url(raw: &str) -> Option<reqwest::Url> {
+    // The default parser repairs malformed URLs and accepts embedded credentials.
+    let invalid = std::cell::Cell::new(false);
+    let url = reqwest::Url::options()
+        .syntax_violation_callback(Some(&|_| invalid.set(true)))
+        .parse(raw)
+        .ok()?;
+    (!invalid.get() && (url.scheme() == "https" || (url.scheme() == "http" && is_loopback(&url))))
+        .then_some(url)
 }
 
 /// One outbound message; host and title are already redacted.
@@ -564,6 +602,28 @@ async fn deliver(
 ) -> Result<(), String> {
     let req = match &sink.transport {
         Transport::Email(mail) => return mail.submit(&mail.smtp, n).await,
+        Transport::Slack { url, portal_url } => {
+            let origin = portal_url.as_str().trim_end_matches('/');
+            let link = match (n.kind, n.proposal_id) {
+                (Kind::Event, _) => format!("{origin}/events"),
+                (_, Some(id)) => format!("{origin}/remediations/{id}"),
+                (_, None) => format!("{origin}/remediations"),
+            };
+            let escape = |s: &str| {
+                s.replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+            };
+            let text = format!(
+                "Ravn {} {} — {}: {}\n{link}",
+                n.kind.as_str(),
+                severity_str(n.severity),
+                escape(&n.host),
+                escape(&n.title)
+            );
+            http.post(url.clone())
+                .json(&serde_json::json!({ "text": text }))
+        }
         Transport::Webhook(target) => {
             let mut body = serde_json::json!({
                 "source": "ravn",
@@ -651,6 +711,7 @@ pub async fn run(delivery: Arc<Mutex<Delivery>>, metrics: Arc<Metrics>) {
                     Transport::Webhook(_) => SinkKind::Webhook,
                     Transport::Ntfy(_) => SinkKind::Ntfy,
                     Transport::Email(_) => SinkKind::Email,
+                    Transport::Slack { .. } => SinkKind::Slack,
                 };
                 tracing::warn!(sink = %sink.name, ?kind, %error, "notification not delivered");
             }
@@ -668,16 +729,16 @@ pub(crate) mod tests {
         format!("ravn231-{}", "Tk9".repeat(4))
     }
 
-    /// Write `toml` (with `{dir}` replaced by the scratch directory) and load it.
+    /// Load a fixture, replacing `{dir}` with the directory containing its credentials.
+    fn load_fixture(dir: &Path, config: &str) -> anyhow::Result<NotifyConfig> {
+        let path = dir.join("notify.toml");
+        std::fs::write(&path, config.replace("{dir}", dir.to_str().unwrap())).unwrap();
+        load_file(&path)
+    }
+
     fn load(toml: &str) -> (anyhow::Result<NotifyConfig>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("notify.toml");
-        std::fs::write(
-            &path,
-            toml.replace("{dir}", &dir.path().display().to_string()),
-        )
-        .unwrap();
-        (load_file(&path), dir)
+        (load_fixture(dir.path(), toml), dir)
     }
 
     /// The load error's text; also asserts it leaks neither URL nor token (O5).
@@ -701,13 +762,7 @@ pub(crate) mod tests {
     fn load_with_token(url: &str, tok: &str) -> anyhow::Result<NotifyConfig> {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("token"), tok).unwrap();
-        let path = dir.path().join("notify.toml");
-        std::fs::write(
-            &path,
-            with_token(url).replace("{dir}", &dir.path().display().to_string()),
-        )
-        .unwrap();
-        load_file(&path)
+        load_fixture(dir.path(), &with_token(url))
     }
 
     const EMAIL: &str = "[[sink]]
@@ -716,7 +771,7 @@ kind='email'
 smtp_host='127.0.0.1'
 tls='starttls'
 username='ravn'
-password_file='{password_file}'
+password_file='{dir}/password'
 from='ravn@example.org'
 to=['ops@example.org','oncall@example.org']
 ";
@@ -727,13 +782,7 @@ to=['ops@example.org','oncall@example.org']
         if let Some(contents) = password {
             std::fs::write(&credential, contents).unwrap();
         }
-        let path = dir.path().join("notify.toml");
-        std::fs::write(
-            &path,
-            config.replace("{password_file}", credential.to_str().unwrap()),
-        )
-        .unwrap();
-        load_file(&path)
+        load_fixture(dir.path(), config)
     }
 
     #[test]
@@ -1063,7 +1112,7 @@ to=['ops@example.org','oncall@example.org']
                 match kind {
                     SinkKind::Webhook => Transport::Webhook(target),
                     SinkKind::Ntfy => Transport::Ntfy(target),
-                    SinkKind::Email => panic!("expected HTTP sink"),
+                    SinkKind::Email | SinkKind::Slack => panic!("expected webhook or ntfy"),
                 }
             },
         }
@@ -1091,6 +1140,176 @@ to=['ops@example.org','oncall@example.org']
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (format!("http://{addr}/hook"), rx)
+    }
+
+    const SLACK: &str = "[[sink]]\nname='ops'\nkind='slack'\nurl_file='{dir}/hook'\nportal_url='https://portal.example/'\n";
+    const SECRET_PATH: &str = "synthetic-hook-240";
+
+    fn load_slack(config: &str, credential: &str) -> anyhow::Result<NotifyConfig> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hook"), credential).unwrap();
+        load_fixture(dir.path(), config)
+    }
+
+    #[tokio::test]
+    async fn slack_posts_redacted_text() {
+        let (url, mut rx) = capture(StatusCode::OK).await;
+        let config = load_slack(&format!(
+            "chat_callback_url='https://chat.example/decision'\n{SLACK}\
+             [[sink]]\nname='chat'\nkind='ntfy'\nurl='https://ntfy.example/ops'\napprover='oncall'\n\
+             [[route]]\nsink='ops'\nmin_severity='error'\n\
+             [[route]]\nsink='ops'\nhost='web-*'\n"
+        ), &format!(" {url}/{SECRET_PATH}\n")).unwrap();
+        assert!(config.chat_enabled());
+        let (notifier, mut delivery) = channel(config, None);
+        let metrics = Arc::new(Metrics::new());
+        notifier.notify(Notification::event(&event(Severity::Info, "db")), &metrics);
+        assert!(delivery.rx.try_recv().is_err());
+        let mut e = event(Severity::Error, "web-<&> password=fixture host");
+        e.title = "failed <!channel> & token=fixture".into();
+        let id = Uuid::now_v7();
+        notifier.notify(Notification::event(&e), &metrics);
+        for kind in [Kind::Proposal, Kind::Auto] {
+            notifier.notify(Notification::remediation(kind, &e, id, "restart"), &metrics);
+        }
+        drop(notifier);
+        run(Arc::new(Mutex::new(delivery)), metrics.clone()).await;
+
+        let host = "web-&lt;&amp;&gt; password=[REDACTED] host";
+        let title = "failed &lt;!channel&gt; &amp; token=[REDACTED]";
+        for (kind, summary, path) in [
+            ("event", title.to_string(), "/events".to_string()),
+            (
+                "proposal",
+                format!("approval needed: restart on {host}: {title}"),
+                format!("/remediations/{id}"),
+            ),
+            (
+                "auto",
+                format!("auto-executed: restart on {host}: {title}"),
+                format!("/remediations/{id}"),
+            ),
+        ] {
+            let (method, headers, body) = rx.try_recv().unwrap();
+            assert_eq!(method, Method::POST);
+            assert_eq!(headers["content-type"], "application/json");
+            assert!(!headers.contains_key("authorization") && !headers.contains_key("actions"));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({
+                    "text": format!("Ravn {kind} error — {host}: {summary}\nhttps://portal.example{path}")
+                })
+            );
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(metrics.notifications.with_label_values(&["sent"]).get(), 3);
+    }
+
+    #[test]
+    fn slack_checks_credentials_and_sink_fields() {
+        let url = format!("https://hooks.example/{SECRET_PATH}");
+        let invalid = |config: &str, credential: &str, field: &str| {
+            let err = load_slack(config, credential).err().expect("invalid sink");
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("sink \"ops\"") && text.contains(field),
+                "{text}"
+            );
+            assert!(
+                !text.contains(&url) && !text.contains(SECRET_PATH),
+                "{text}"
+            );
+        };
+        for (key, value) in [
+            ("url", url.as_str()),
+            ("token_file", "token"),
+            ("approver", "oncall"),
+        ] {
+            invalid(&format!("{SLACK}{key}='{value}'\n"), &url, key);
+        }
+        invalid(
+            &SLACK.replace("url_file='{dir}/hook'\n", ""),
+            &url,
+            "url_file",
+        );
+        invalid(&SLACK.replace("{dir}/hook", &url), &url, "reading url_file");
+        invalid(
+            &SLACK.replace("portal_url='https://portal.example/'\n", ""),
+            &url,
+            "portal_url",
+        );
+        for bad in [
+            " \n",
+            "relative",
+            "https://",
+            "https:hooks.example/path",
+            "ftp://h/path",
+            "http://hooks.example/path",
+            "https://user:pass@hooks.example/path",
+        ] {
+            invalid(SLACK, &bad.replace("path", SECRET_PATH), "url_file");
+        }
+        for origin in [
+            "relative",
+            "https://",
+            "ftp://p",
+            "http://p",
+            "https://p/path",
+            "https://p/a/..",
+            "https://p/?query",
+            "https://p/#fragment",
+            "https://user@p",
+            "https://user:pass@p",
+            "https://@p",
+        ] {
+            invalid(
+                &SLACK.replace("https://portal.example/", origin),
+                &url,
+                "portal_url",
+            );
+        }
+        for origin in ["https://p:8443", "http://localhost:8080/", "http://[::1]"] {
+            assert!(load_slack(&SLACK.replace("https://portal.example/", origin), &url).is_ok());
+        }
+        for kind in ["webhook", "ntfy"] {
+            let config = format!("[[sink]]\nname='ops'\nkind='{kind}'\n");
+            invalid(&config, &url, "url");
+            let config = format!("{config}url='{url}'\n");
+            for field in ["url_file", "portal_url"] {
+                invalid(&format!("{config}{field}='{url}'\n"), &url, field);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn slack_delivery_error_hides_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for send_status in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/{SECRET_PATH}", listener.local_addr().unwrap());
+            let peer = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(socket.read(&mut request).await.unwrap() > 0);
+                if send_status {
+                    let response = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\n\r\n{SECRET_PATH}",
+                        SECRET_PATH.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            });
+            let config = load_slack(SLACK, &url).unwrap();
+            let n = Notification::event(&event(Severity::Error, "host"));
+            let err = deliver(&client(), &config.sinks[0], &n, None)
+                .await
+                .unwrap_err();
+            peer.await.unwrap();
+            assert!(!err.is_empty() && !err.contains(&url) && !err.contains(SECRET_PATH));
+            if send_status {
+                assert_eq!(err, "HTTP 429 Too Many Requests");
+            }
+        }
     }
 
     #[test]
@@ -1226,16 +1445,16 @@ to=['ops@example.org','oncall@example.org']
 
         let example = std::fs::read_to_string(path).unwrap();
         let (active, email) = example
-            .split_once("# [[sink]]")
+            .split_once("# Uncomment both tables to enable email.\n")
             .expect("commented email sink");
         let email = email
             .lines()
             .map(|line| line.strip_prefix("# ").unwrap_or(line))
             .collect::<Vec<_>>()
             .join("\n");
-        let enabled = format!("{active}[[sink]]{email}").replace(
+        let enabled = format!("{active}{email}").replace(
             "/run/credentials/ravn-server.service/smtp-password",
-            "{password_file}",
+            "{dir}/password",
         );
         let enabled =
             mail_config(&enabled, Some(token().as_bytes())).expect("enabled email example");

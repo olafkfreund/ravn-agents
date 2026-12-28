@@ -12,17 +12,17 @@
 # that fails or takes over 10 s drops the notification and counts it in
 # ravn_notifications_total{outcome="sent|failed|dropped"}.
 #
-# The host and one-line title are redacted. HTTP sink credentials come from
-# `token_file`, such as a systemd credential or an agenix or Kubernetes secret
+# The host and one-line title are redacted. Bearer tokens and Slack webhook
+# URLs come from files, such as a systemd credential or an agenix or Kubernetes secret
 # mount. Sending a token requires HTTPS unless the host is localhost or a
 # loopback address. URLs and tokens are never logged.
 
 # Chat actions are off unless both chat_callback_url and a sink approver are set.
-# A webhook or ntfy sink can map to one approver. Anyone who can read its proposal notification
+# Each webhook or ntfy sink can map to one approver. Anyone who can read its proposal notification
 # can decide as chat:<approver> for 15 minutes. Each token works once.
 # POST the token in the body to the callback URL. Use HTTPS for both the callback
 # and the sink (HTTP is accepted on loopback). Chat cannot supply either
-# approval required by RAVN_SECOND_APPROVER_TIER. Slack buttons wait for #240.
+# approval required by RAVN_SECOND_APPROVER_TIER.
 # chat_callback_url = "https://ravn.example.com/chat/callback"
 
 # A generic webhook: one JSON POST per notification with
@@ -45,6 +45,14 @@ url = "https://ntfy.sh/ravn-example-topic"
 # token_file = "/run/credentials/ravn-server.service/ntfy"
 # approver = "alice@example.com"
 
+# Slack posts redacted text with a portal link. Review proposals in the portal.
+# Mount the incoming-webhook URL as a credential and restart after rotation.
+# [[sink]]
+# name = "ops-slack"
+# kind = "slack"
+# url_file = "/run/credentials/ravn-server.service/slack-webhook"
+# portal_url = "https://ravn.example.com"
+
 # Routes: every matching route counts, one copy per sink. An absent field
 # matches everything; `host` is a glob as in the remediation policy.
 [[route]]
@@ -56,6 +64,10 @@ sink = "ops-webhook"
 kinds = ["event"]
 min_severity = "error"
 # host = "web-*"
+
+# [[route]]
+# sink = "ops-slack"
+# min_severity = "error"
 
 # Email submits one message with all recipients visible in To. The relay must
 # support verified STARTTLS (default port 587) or implicit TLS ("implicit",

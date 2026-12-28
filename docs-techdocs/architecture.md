@@ -226,14 +226,18 @@ the topology view.
 ## Output / alerting
 
 The control plane fans messages to the **in-app live feed** and the metrics
-endpoint, and, when `RAVN_NOTIFY_FILE` names a routing file, to outbound **webhook, ntfy
-and email sinks** (#231, #239). Routes select by minimum severity, kind (`event` for a newly
+endpoint, and, when `RAVN_NOTIFY_FILE` names a routing file, to outbound **webhook,
+ntfy, email and Slack sinks** (#231, #239, #240). Routes select by minimum severity, kind (`event` for a newly
 stored event that opens an [incident](incidents.md) or that no incident tracks, `proposal` for a remediation awaiting approval, `auto` for an
 auto-executed one) and host glob. The server redacts hosts and titles. Delivery is
 at most once from a bounded queue, counted in `ravn_notifications_total`. The format
 is in [`examples/notify.toml`](https://github.com/olafkfreund/ravn-agents/blob/main/examples/notify.toml) and the
 [upgrade notes](upgrading.md). Email uses authenticated SMTP over verified TLS.
-Operators edit routes on the server. Slack support is tracked in #240.
+Operators edit routes on the server.
+
+Slack reads its incoming-webhook URL from `url_file` at startup. Each post contains
+redacted text and a link built from the public `portal_url` origin. Operators follow
+the link to review proposals in the portal.
 
 To enable chat decisions (#254), set the routing file’s top-level `chat_callback_url`
 and add an `approver` to each webhook or ntfy sink allowed to decide. A proposal sent to a mapped sink carries single-use approve

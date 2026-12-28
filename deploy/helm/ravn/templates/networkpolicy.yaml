@@ -73,6 +73,11 @@ spec:
 {{- range $key, $component := dict "controller" "controller" "nodeAgent" "node-agent" "executor" "executor" "portal" "portal" "server" "server" }}
 {{- if (get $.Values $key).enabled }}
 {{- $incoming := list }}
+{{- $incomingPorts := $http }}
+{{- if and (has $component (list "controller" "node-agent" "executor")) $.Values.metrics.agents.enabled $cfg.prometheusPeers }}
+{{- $incoming = $cfg.prometheusPeers }}
+{{- $incomingPorts = list (dict "protocol" "TCP" "port" (int $.Values.metrics.agents.port)) }}
+{{- end }}
 {{- $outgoing := get $cfg (printf "%sExtraEgress" $key) }}
 {{- if or (has $component (list "controller" "node-agent" "executor")) (and (eq $component "server") (include "ravn.inClusterIngest" $)) }}
 {{- $outgoing = concat $outgoing $cfg.kubeApiEgress }}
@@ -108,7 +113,7 @@ spec:
   {{- with $incoming }}
   ingress:
     - from: {{- toYaml . | nindent 8 }}
-      ports: {{ $http | toJson }}
+      ports: {{ $incomingPorts | toJson }}
   {{- end }}
   {{- with $outgoing }}
   egress: {{- toYaml . | nindent 4 }}

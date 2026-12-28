@@ -344,13 +344,18 @@ portal:
   podAnnotations: {}
 
 # ---------------------------------------------------------------------------
-# Monitoring (each needs server.enabled)
+# Monitoring
 # ---------------------------------------------------------------------------
 # The dashboard and rules are also plain files in the chart:
-# dashboards/ravn-control-plane.json and rules/ravn-alerts.yaml. Both assume
-# the scrape job is named "ravn-server", which the ServiceMonitor gives (the
-# Service's name). With your own scrape config, name the job ravn-server.
+# dashboards/ravn-control-plane.json and rules/ravn-alerts.yaml. Their
+# queries use the default Service-based job names for the server and agents.
 metrics:
+  agents:
+    # Expose the enabled Kubernetes agents on individual ClusterIP Services.
+    enabled: false
+    port: 9090
+    serviceMonitor:
+      enabled: false
   serviceMonitor:
     # Prometheus Operator ServiceMonitor for /metrics (needs its CRD).
     enabled: false
@@ -361,7 +366,7 @@ metrics:
   grafanaDashboard:
     # ConfigMap labelled grafana_dashboard: "1" for the Grafana sidecar.
     enabled: false
-  # Extra labels on the three objects, for Prometheus or Grafana selectors.
+  # Extra labels on monitors, rules and dashboards, for Prometheus or Grafana selectors.
   labels: {}
 
 # ---------------------------------------------------------------------------

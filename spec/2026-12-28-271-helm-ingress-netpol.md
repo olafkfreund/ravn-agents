@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 271
 author: olafkfreund
 intent: intent/2026-12-28-271-helm-ingress-netpol.md

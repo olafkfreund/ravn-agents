@@ -58,6 +58,10 @@ const VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub type ExecFuture<'a> =
     Pin<Box<dyn std::future::Future<Output = Result<Option<String>, ExecError>> + Send + 'a>>;
 
+/// Status and operator detail from one deadline-bound node drain.
+pub type DrainFuture<'a> =
+    Pin<Box<dyn std::future::Future<Output = (ActionStatus, String)> + Send + 'a>>;
+
 /// Executes a single capability asynchronously. Read-only checks return their
 /// observation. Cleanup returns its totals. Other mutations return `Ok(None)`.
 ///
@@ -71,6 +75,20 @@ pub trait CapabilityExecutor: Send + Sync {
     }
 
     fn run<'a>(&'a self, cap: &'a Capability) -> ExecFuture<'a>;
+
+    fn drain<'a>(
+        &'a self,
+        _node: &'a str,
+        _allow_empty_dir: bool,
+        _deadline: tokio::time::Instant,
+    ) -> DrainFuture<'a> {
+        Box::pin(async {
+            (
+                ActionStatus::Rejected,
+                "evicted=0 skipped=0 blocked=0 reason=unsupported_executor".into(),
+            )
+        })
+    }
 }
 
 /// A capability execution failure (non-zero exit, spawn error, invalid input).
@@ -102,6 +120,7 @@ fn capability_unit(cap: &Capability) -> Option<&str> {
         | Capability::RestartDeployment { .. }
         | Capability::RolloutUndo { .. }
         | Capability::ScaleDeployment { .. }
+        | Capability::DrainNode { .. }
         | Capability::CordonNode { .. }
         | Capability::UncordonNode { .. }
         | Capability::NodeUnschedulable { .. }
@@ -148,7 +167,8 @@ fn capability_kube_ids(cap: &Capability) -> Vec<(&'static str, &str)> {
                 ("pod_prefix", pod_prefix.as_str()),
             ]
         }
-        Capability::CordonNode { node }
+        Capability::DrainNode { node, .. }
+        | Capability::CordonNode { node }
         | Capability::UncordonNode { node }
         | Capability::NodeUnschedulable { node } => vec![("node", node)],
         _ => Vec::new(),
@@ -168,6 +188,7 @@ fn envelope_contains_kube_capability(env: &CommandEnvelope) -> bool {
                 | Capability::PodState { .. }
                 | Capability::RolloutUndo { .. }
                 | Capability::ScaleDeployment { .. }
+                | Capability::DrainNode { .. }
                 | Capability::CordonNode { .. }
                 | Capability::UncordonNode { .. }
                 | Capability::NodeUnschedulable { .. }
@@ -248,6 +269,26 @@ pub async fn handle_command(
         if let Err(e) = cap.check_bounds() {
             return reject(e.to_string());
         }
+    }
+
+    match env.validated_drain() {
+        Err(e) => return reject(e.to_string()),
+        Ok(Some((node, allow_empty_dir))) => {
+            if !matches!(env.approval_ref, ravn_core::ApprovalRef::Human { .. }) {
+                return reject("drain requires human approval".into());
+            }
+            let now = tokio::time::Instant::now();
+            let budget = (env.expires_at - Utc::now() - chrono::Duration::seconds(1))
+                .to_std()
+                .unwrap_or_default();
+            let deadline = now + budget.min(Duration::from_secs(120));
+            if tokio::time::Instant::now() >= deadline {
+                return reject("evicted=0 skipped=0 blocked=0 reason=insufficient_ttl".into());
+            }
+            let (status, detail) = executor.drain(node, allow_empty_dir, deadline).await;
+            return make_result(status, Some(detail), None);
+        }
+        Ok(None) => {}
     }
 
     match ravn_core::cleanup_root(
@@ -519,6 +560,7 @@ fn run_systemctl_sync(cap: &Capability) -> Result<Option<String>, ExecError> {
         ))),
         Capability::RolloutUndo { .. }
         | Capability::ScaleDeployment { .. }
+        | Capability::DrainNode { .. }
         | Capability::CordonNode { .. }
         | Capability::UncordonNode { .. }
         | Capability::NodeUnschedulable { .. }
@@ -1237,6 +1279,140 @@ mod tests {
         });
         sign_envelope(key, &mut env);
         env
+    }
+
+    #[tokio::test]
+    async fn signed_drain_requires_human_shape_and_remaining_budget() {
+        struct RecordingDrain {
+            calls: Mutex<Vec<Duration>>,
+            refused: bool,
+        }
+        impl CapabilityExecutor for RecordingDrain {
+            fn run<'a>(&'a self, _: &'a Capability) -> ExecFuture<'a> {
+                panic!("unexpected ordinary dispatch");
+            }
+            fn drain<'a>(
+                &'a self,
+                node: &'a str,
+                local: bool,
+                end: tokio::time::Instant,
+            ) -> DrainFuture<'a> {
+                assert_eq!(node, "worker.test");
+                assert!(!local);
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(end - tokio::time::Instant::now());
+                Box::pin(async move {
+                    if self.refused {
+                        (
+                            ActionStatus::Rejected,
+                            "evicted=1 skipped=0 blocked=1 reason=eviction_429 retryable=true"
+                                .into(),
+                        )
+                    } else {
+                        (
+                            ActionStatus::Succeeded,
+                            "evicted=1 skipped=0 blocked=0 reason=complete".into(),
+                        )
+                    }
+                })
+            }
+        }
+        let key = generate_signing_key();
+        let ring = ring_of(&key);
+        let cap = Capability::DrainNode {
+            node: "worker.test".into(),
+            allow_empty_dir: false,
+        };
+        let mut env = signed_steps_envelope(&key, vec![cap.clone()]);
+        env.approval_ref = ApprovalRef::Human {
+            user: "operator".into(),
+            approved_at: Utc::now(),
+        };
+        env.risk_tier = RiskTier::Dangerous;
+        env.preconditions = vec![Condition {
+            check: Capability::NodeUnschedulable {
+                node: "worker.test".into(),
+            },
+            equals: "true".into(),
+        }];
+        let mut exec = RecordingDrain {
+            calls: Mutex::new(vec![]),
+            refused: false,
+        };
+        for change in 0..13 {
+            let mut e = env.clone();
+            match change {
+                0 => e.preconditions.clear(),
+                1 => e.steps.push(Capability::NixRollback),
+                2 => {
+                    e.preconditions[0].check = Capability::NodeUnschedulable {
+                        node: "other".into(),
+                    }
+                }
+                3 => e.approval_ref = ApprovalRef::PolicyAuto,
+                4 => e.risk_tier = RiskTier::Guarded,
+                5 => {
+                    e.steps[0] = Capability::DrainNode {
+                        node: "a..b".into(),
+                        allow_empty_dir: true,
+                    }
+                }
+                6 => e.expires_at = Utc::now() + chrono::Duration::milliseconds(700),
+                7 => e.expires_at = Utc::now() - chrono::Duration::seconds(1),
+                8 => e.rollback = Rollback::NixGeneration,
+                9 => e.preconditions[0].check = cap.clone(),
+                10 => {
+                    e.verify = Some(Verify {
+                        check: cap.clone(),
+                        equals: "true".into(),
+                        timeout_s: 2,
+                    })
+                }
+                11 => e.preconditions[0].equals = "false".into(),
+                _ => {}
+            }
+            sign_envelope(&key, &mut e);
+            if change == 12 {
+                e.steps[0] = Capability::DrainNode {
+                    node: "worker.test".into(),
+                    allow_empty_dir: true,
+                };
+            }
+            assert_eq!(
+                handle_command(&exec, &ring, &e).await.status,
+                ActionStatus::Rejected
+            );
+            assert!(exec.calls.lock().unwrap().is_empty());
+        }
+        // Isolate the drain variant from its Kubernetes precondition at the host guard.
+        let mut host = env.clone();
+        host.preconditions.clear();
+        assert!(envelope_contains_kube_capability(&host));
+        sign_envelope(&key, &mut env);
+        let result = handle_command(&exec, &ring, &env).await;
+        assert_eq!(result.status, ActionStatus::Succeeded);
+        assert_eq!(
+            result.detail.as_deref(),
+            Some("evicted=1 skipped=0 blocked=0 reason=complete")
+        );
+        assert!(exec.calls.lock().unwrap()[0] <= Duration::from_secs(120));
+        exec.refused = true;
+        env.expires_at = Utc::now() + chrono::Duration::seconds(3);
+        sign_envelope(&key, &mut env);
+        let result = handle_command(&exec, &ring, &env).await;
+        assert_eq!(result.status, ActionStatus::Rejected);
+        assert_eq!(
+            result.detail.as_deref(),
+            Some("evicted=1 skipped=0 blocked=1 reason=eviction_429 retryable=true")
+        );
+        assert!(exec.calls.lock().unwrap()[1] <= Duration::from_secs(2));
+        assert!(handle_command(&SystemctlExecutor::default(), &ring, &env)
+            .await
+            .detail
+            .unwrap()
+            .contains("unsupported_executor"));
     }
 
     #[tokio::test]

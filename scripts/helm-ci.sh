@@ -13,6 +13,7 @@ full_values=(
   --set portal.enabled=true
   --set executor.enabled=true
   --set executor.nodeCordon=true
+  --set executor.nodeDrain=true
   --set metrics.serviceMonitor.enabled=true
   --set metrics.prometheusRule.enabled=true
   --set metrics.grafanaDashboard.enabled=true

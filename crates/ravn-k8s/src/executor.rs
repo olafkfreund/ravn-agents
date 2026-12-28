@@ -27,17 +27,23 @@
 //! Node scheduling is a separate cluster-wide opt-in: `CordonNode` and
 //! `UncordonNode` need `nodes/get,patch`; `NodeUnschedulable` needs `nodes/get`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
 use k8s_openapi::api::autoscaling::v1::Scale;
 use k8s_openapi::api::core::v1::{Node, Pod, PodTemplateSpec};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::api::policy::v1::Eviction;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
+    DeleteOptions, ObjectMeta, Preconditions as EvictionPreconditions,
+};
 use kube::api::{DeleteParams, ListParams, Patch, PatchParams, Preconditions};
 use kube::{Api, Client};
 use ravn_actuator::{CapabilityExecutor, ExecError, ExecFuture};
-use ravn_core::Capability;
+use ravn_core::{ActionStatus, Capability};
+use tokio::time::{timeout_at, Instant};
 
 /// Validate a Kubernetes resource name — the subset allowed by RFC 1123 DNS
 /// label rules that `kubectl` enforces. Rejects empty strings, names longer
@@ -485,6 +491,9 @@ impl KubeExecutor {
             .get(node)
             .await
             .map_err(|e| ExecError(format!("reading node {node}: {e}")))?;
+        if current.metadata.name.as_deref() != Some(node) {
+            return Err(ExecError(format!("node identity mismatch for {node}")));
+        }
         let unschedulable = current.spec.and_then(|s| s.unschedulable).unwrap_or(false);
         let Some(desired) = desired else {
             return Ok(Some(unschedulable.to_string()));
@@ -540,7 +549,372 @@ impl KubeExecutor {
     }
 }
 
+const MAX_DRAIN_PODS: usize = 32;
+type DrainFailure = (ActionStatus, String);
+
+fn failed(reason: impl Into<String>) -> DrainFailure {
+    (ActionStatus::Failed, reason.into())
+}
+
+// API diagnostics are untrusted. Keep each field on one line and bound the audit detail.
+fn diagnostic(message: &str) -> String {
+    message
+        .chars()
+        .take(160)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+async fn bounded<T>(
+    deadline: Instant,
+    phase: &str,
+    request: impl Future<Output = T>,
+) -> Result<T, DrainFailure> {
+    let timeout = || failed(format!("timeout phase={phase}"));
+    if Instant::now() >= deadline {
+        return Err(timeout());
+    }
+    timeout_at(deadline, request).await.map_err(|_| timeout())
+}
+
+#[derive(Default)]
+struct DrainProgress {
+    evicted: usize,
+    skipped: BTreeMap<&'static str, usize>,
+    blocked: usize,
+    pod: Option<String>,
+    unconfirmed_uid: Option<String>,
+    admitted_present: Option<&'static str>,
+}
+
+impl DrainProgress {
+    fn skip(&mut self, reason: &'static str) {
+        *self.skipped.entry(reason).or_default() += 1;
+    }
+
+    fn detail(&self, reason: &str) -> String {
+        let mut detail = format!(
+            "evicted={} skipped={} blocked={} reason={reason}",
+            self.evicted,
+            self.skipped.values().sum::<usize>(),
+            self.blocked
+        );
+        for (reason, count) in &self.skipped {
+            detail.push_str(&format!(" skipped_{reason}={count}"));
+        }
+        if let Some(pod) = &self.pod {
+            detail.push_str(&format!(" pod={pod}"));
+        }
+        if let Some(uid) = &self.unconfirmed_uid {
+            detail.push_str(&format!(" unconfirmed_uid={uid}"));
+        }
+        if let Some(present) = self.admitted_present {
+            detail.push_str(&format!(" admitted_present={present}"));
+        }
+        detail
+    }
+}
+
+struct DrainPod {
+    namespace: String,
+    name: String,
+    uid: String,
+    version: String,
+    skip: Option<&'static str>,
+    terminating: bool,
+    grace: i64,
+}
+
+impl DrainPod {
+    fn from_pod(pod: Pod, node: &str, allow_empty_dir: bool) -> Result<Self, DrainFailure> {
+        let meta = pod.metadata;
+        let spec = pod.spec.ok_or_else(|| failed("missing_pod_spec"))?;
+        let namespace = meta.namespace.unwrap_or_default();
+        let name = meta.name.unwrap_or_default();
+        let selected = spec.node_name.unwrap_or_default();
+        let uid = meta.uid.unwrap_or_default();
+        let version = meta.resource_version.unwrap_or_default();
+        let valid_token =
+            |v: &str| !v.is_empty() && v.len() <= 256 && v.bytes().all(|b| b.is_ascii_graphic());
+        if !ravn_core::is_valid_k8s_label(&namespace)
+            || !ravn_core::is_valid_k8s_subdomain(&name)
+            || !ravn_core::is_valid_k8s_subdomain(&selected)
+            || selected != node
+            || !valid_token(&uid)
+            || !valid_token(&version)
+        {
+            return Err(failed("invalid_inventory_identity"));
+        }
+        let controller = meta
+            .owner_references
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|r| r.controller == Some(true) && !r.uid.is_empty());
+        let phase = pod.status.and_then(|s| s.phase);
+        let skip = if meta
+            .annotations
+            .is_some_and(|a| a.contains_key("kubernetes.io/config.mirror"))
+        {
+            Some("mirror")
+        } else if controller
+            .is_some_and(|r| r.kind == "DaemonSet" && r.api_version.starts_with("apps/"))
+        {
+            Some("daemonset")
+        } else if matches!(phase.as_deref(), Some("Succeeded" | "Failed")) {
+            Some("terminal")
+        } else if !allow_empty_dir
+            && spec
+                .volumes
+                .unwrap_or_default()
+                .iter()
+                .any(|v| v.empty_dir.is_some())
+        {
+            Some("empty_dir")
+        } else if controller.is_none() {
+            Some("unmanaged")
+        } else {
+            None
+        };
+        Ok(Self {
+            namespace,
+            name,
+            uid,
+            version,
+            skip,
+            terminating: meta.deletion_timestamp.is_some(),
+            grace: spec.termination_grace_period_seconds.unwrap_or(30),
+        })
+    }
+
+    fn eviction(&self) -> Eviction {
+        Eviction {
+            metadata: ObjectMeta {
+                name: Some(self.name.clone()),
+                namespace: Some(self.namespace.clone()),
+                ..Default::default()
+            },
+            delete_options: Some(DeleteOptions {
+                grace_period_seconds: Some(self.grace),
+                preconditions: Some(EvictionPreconditions {
+                    uid: Some(self.uid.clone()),
+                    resource_version: Some(self.version.clone()),
+                }),
+                ..Default::default()
+            }),
+        }
+    }
+}
+
+impl KubeExecutor {
+    async fn inventory(
+        &self,
+        node: &str,
+        allow_empty_dir: bool,
+        deadline: Instant,
+        phase: &str,
+    ) -> Result<Vec<DrainPod>, DrainFailure> {
+        let pods = Api::<Pod>::all(self.client.clone());
+        let mut params = ListParams::default().fields(&format!("spec.nodeName={node}"));
+        let mut snapshot = Vec::new();
+        loop {
+            params.limit = Some((MAX_DRAIN_PODS + 1 - snapshot.len()) as u32);
+            let page = bounded(deadline, phase, pods.list(&params))
+                .await?
+                .map_err(|e| {
+                    failed(format!(
+                        "list_error phase={phase} api={}",
+                        diagnostic(&e.to_string())
+                    ))
+                })?;
+            if snapshot.len() + page.items.len() > MAX_DRAIN_PODS {
+                let status = if phase == "inventory" {
+                    ActionStatus::Rejected
+                } else {
+                    ActionStatus::Failed
+                };
+                return Err((status, format!("inventory_overflow phase={phase}")));
+            }
+            for pod in page.items {
+                let entry = DrainPod::from_pod(pod, node, allow_empty_dir)?;
+                if snapshot.iter().any(|p: &DrainPod| {
+                    p.uid == entry.uid || (p.name == entry.name && p.namespace == entry.namespace)
+                }) {
+                    return Err(failed("duplicate_inventory_identity"));
+                }
+                snapshot.push(entry);
+            }
+            params.continue_token = page.metadata.continue_.filter(|t| !t.is_empty());
+            if params.continue_token.is_none() {
+                break;
+            }
+        }
+        snapshot.sort_by(|a, b| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name)));
+        Ok(snapshot)
+    }
+
+    async fn check_cordon(
+        &self,
+        node: &str,
+        deadline: Instant,
+        phase: &str,
+    ) -> Result<(), DrainFailure> {
+        let state = bounded(deadline, phase, self.node_unschedulable(node, None))
+            .await?
+            .map_err(|e| failed(format!("node_error phase={phase} api={}", diagnostic(&e.0))))?;
+        if state.as_deref() == Some("true") {
+            return Ok(());
+        }
+        let status = if phase == "precondition" {
+            ActionStatus::PreconditionFailed
+        } else {
+            ActionStatus::Failed
+        };
+        Err((status, format!("node_schedulable phase={phase}")))
+    }
+
+    async fn drain_node(
+        &self,
+        node: &str,
+        allow_empty_dir: bool,
+        deadline: Instant,
+        progress: &mut DrainProgress,
+    ) -> Result<(), DrainFailure> {
+        self.check_cordon(node, deadline, "precondition").await?;
+        let snapshot = self
+            .inventory(node, allow_empty_dir, deadline, "inventory")
+            .await?;
+        let mut candidates = Vec::new();
+        for pod in snapshot {
+            if let Some(reason) = pod.skip {
+                progress.skip(reason);
+            } else {
+                candidates.push(pod);
+            }
+        }
+        for pod in &candidates {
+            if !pod.terminating && !(1..=60).contains(&pod.grace) {
+                progress.blocked += 1;
+                progress.pod = Some(format!("{}/{}", pod.namespace, pod.name));
+                return Err((
+                    ActionStatus::Rejected,
+                    format!("unsupported_grace seconds={}", pod.grace),
+                ));
+            }
+        }
+        for pod in &candidates {
+            progress.pod = Some(format!("{}/{}", pod.namespace, pod.name));
+            if !pod.terminating {
+                self.check_cordon(node, deadline, "before_eviction").await?;
+                let api = Api::<Pod>::namespaced(self.client.clone(), &pod.namespace);
+                let body =
+                    serde_json::to_vec(&pod.eviction()).map_err(|e| failed(e.to_string()))?;
+                let params = Default::default();
+                let post = api
+                    .create_subresource::<serde_json::Value>("eviction", &pod.name, &params, body);
+                if Instant::now() >= deadline {
+                    return Err(failed("timeout phase=before_eviction"));
+                }
+                progress.unconfirmed_uid = Some(pod.uid.clone());
+                match timeout_at(deadline, post)
+                    .await
+                    .map_err(|_| failed("timeout phase=post"))?
+                {
+                    Ok(_) => {
+                        progress.evicted += 1;
+                        progress.unconfirmed_uid = None;
+                        progress.admitted_present = Some("unknown");
+                    }
+                    Err(kube::Error::Api(error)) => {
+                        progress.unconfirmed_uid = None;
+                        if error.code == 404 {
+                            let current = self
+                                .inventory(node, allow_empty_dir, deadline, "eviction_404")
+                                .await?;
+                            if !current.iter().any(|p| p.uid == pod.uid) {
+                                progress.skip("already_gone");
+                                continue;
+                            }
+                        }
+                        progress.blocked += 1;
+                        let api = diagnostic(&error.reason);
+                        if error.code == 429 {
+                            return Err((
+                                ActionStatus::Rejected,
+                                format!(
+                                    "eviction_429 retryable=true api_reason={api} api_message={}",
+                                    diagnostic(&error.message)
+                                ),
+                            ));
+                        }
+                        return Err(failed(format!("eviction_{} api_reason={api}", error.code)));
+                    }
+                    Err(e) => {
+                        return Err(failed(format!(
+                            "post_unconfirmed api={}",
+                            diagnostic(&e.to_string())
+                        )))
+                    }
+                }
+            }
+            loop {
+                let current = self
+                    .inventory(node, allow_empty_dir, deadline, "readback")
+                    .await?;
+                if !current.iter().any(|p| p.uid == pod.uid) {
+                    break;
+                }
+                if !pod.terminating {
+                    progress.admitted_present = Some("true");
+                }
+                bounded(
+                    deadline,
+                    "readback",
+                    tokio::time::sleep(Duration::from_secs(1)),
+                )
+                .await?;
+            }
+            if !pod.terminating {
+                progress.admitted_present = Some("false");
+            }
+        }
+        progress.pod = None;
+        self.check_cordon(node, deadline, "final_cordon").await?;
+        let current = self
+            .inventory(node, allow_empty_dir, deadline, "final_inventory")
+            .await?;
+        if let Some(p) = current
+            .iter()
+            .find(|p| p.skip.is_none() || candidates.iter().any(|c| c.uid == p.uid))
+        {
+            progress.pod = Some(format!("{}/{}", p.namespace, p.name));
+            return Err(failed("eligible_uid_present"));
+        }
+        if Instant::now() >= deadline {
+            return Err(failed("timeout phase=final_inventory"));
+        }
+        Ok(())
+    }
+}
+
 impl CapabilityExecutor for KubeExecutor {
+    fn drain<'a>(
+        &'a self,
+        node: &'a str,
+        allow_empty_dir: bool,
+        deadline: Instant,
+    ) -> ravn_actuator::DrainFuture<'a> {
+        Box::pin(async move {
+            let mut progress = DrainProgress::default();
+            let (status, reason) = self
+                .drain_node(node, allow_empty_dir, deadline, &mut progress)
+                .await
+                .err()
+                .unwrap_or((ActionStatus::Succeeded, "complete".into()));
+            (status, progress.detail(&reason))
+        })
+    }
+
     fn run<'a>(&'a self, cap: &'a Capability) -> ExecFuture<'a> {
         // The K8s API calls are natively async (#144 made the executor trait
         // async), so we await them directly — no `block_on` runtime re-entry.
@@ -576,6 +950,9 @@ impl CapabilityExecutor for KubeExecutor {
                     self.node_unschedulable(node, Some(false)).await
                 }
                 Capability::NodeUnschedulable { node } => self.node_unschedulable(node, None).await,
+                Capability::DrainNode { .. } => Err(ExecError(
+                    "drain requires a validated signed command".into(),
+                )),
                 // Host capabilities — not this executor's concern.
                 Capability::ResetFailed { .. }
                 | Capability::RestartUnit { .. }
@@ -675,6 +1052,517 @@ mod tests {
     use std::sync::Arc;
 
     const NODE: &str = "worker-1.eu.example";
+
+    type Json = serde_json::Value;
+
+    fn workload(name: &str) -> Json {
+        json!({"metadata":{"namespace":"work","name":name,"uid":format!("uid-{name}"),"resourceVersion":"17",
+            "ownerReferences":[{"apiVersion":"apps/v1","kind":"ReplicaSet","name":"rs","uid":"rs-id","controller":true}]},
+            "spec":{"nodeName":NODE,"containers":[]},"status":{"phase":"Running"}})
+    }
+
+    // Each exchange consumes exactly one request. Any extra write or early return fails the test.
+    struct Exchange {
+        method: Method,
+        path: String,
+        body: Option<Json>,
+        status: u16,
+        response: Json,
+        query: Vec<String>,
+        stall: bool,
+    }
+
+    impl Exchange {
+        fn node(cordoned: bool) -> Self {
+            Self {
+                method: Method::GET,
+                path: format!("/api/v1/nodes/{NODE}"),
+                body: None,
+                status: 200,
+                response: json!({"metadata":{"name":NODE},"spec":{"unschedulable":cordoned}}),
+                query: vec![],
+                stall: false,
+            }
+        }
+        fn page(items: &[Json], limit: u32, token: &str, next: &str) -> Self {
+            let mut query = vec![
+                format!("fieldSelector=spec.nodeName%3D{NODE}"),
+                format!("limit={limit}"),
+            ];
+            if !token.is_empty() {
+                query.push(format!("continue={token}"));
+            }
+            Self {
+                method: Method::GET,
+                path: "/api/v1/pods".into(),
+                body: None,
+                status: 200,
+                response: json!({"metadata":{"continue":next},"items":items}),
+                query,
+                stall: false,
+            }
+        }
+        fn list(items: &[Json]) -> Self {
+            Self::page(items, 33, "", "")
+        }
+        fn post(pod: &Json, code: u16) -> Self {
+            let meta = &pod["metadata"];
+            let name = meta["name"].as_str().unwrap();
+            let namespace = meta["namespace"].as_str().unwrap();
+            Self {
+                method: Method::POST,
+                path: format!("/api/v1/namespaces/{namespace}/pods/{name}/eviction"),
+                body: Some(
+                    json!({"apiVersion":"policy/v1","kind":"Eviction","metadata":{"namespace":namespace,"name":name},
+                    "deleteOptions":{"gracePeriodSeconds":pod["spec"]["terminationGracePeriodSeconds"].as_i64().unwrap_or(30),
+                    "preconditions":{"uid":meta["uid"],"resourceVersion":meta["resourceVersion"]}}}),
+                ),
+                status: code,
+                response: json!({"status":if code>=400 {"Failure"} else {"Success"},"code":code,
+                    "reason":"AdmissionReason","message":"from admission"}),
+                query: vec![],
+                stall: false,
+            }
+        }
+        fn stalled(mut self) -> Self {
+            self.stall = true;
+            self
+        }
+    }
+
+    async fn exercise(
+        exchanges: Vec<Exchange>,
+        local_data: bool,
+        budget: Duration,
+        status: ActionStatus,
+        details: &[&str],
+    ) {
+        let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(exchanges)));
+        let expected = queue.clone();
+        let svc = tower::service_fn(move |req: Request<Body>| {
+            let e = expected
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected API request");
+            async move {
+                assert_eq!(req.method(), e.method);
+                assert_eq!(req.uri().path(), e.path);
+                let mut query: Vec<_> = req
+                    .uri()
+                    .query()
+                    .unwrap_or_default()
+                    .split('&')
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let mut want = e.query;
+                query.sort();
+                want.sort();
+                assert_eq!(query, want);
+                let bytes = req.into_body().collect_bytes().await.unwrap();
+                let actual: Option<Json> = if bytes.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::from_slice(&bytes).unwrap())
+                };
+                assert_eq!(actual, e.body);
+                if e.stall {
+                    std::future::pending::<()>().await;
+                }
+                if e.status == 0 {
+                    return Err(std::io::Error::other("connection lost"));
+                }
+                Ok::<_, std::io::Error>(
+                    Response::builder()
+                        .status(e.status)
+                        .body(Body::from(e.response.to_string().into_bytes()))
+                        .unwrap(),
+                )
+            }
+        });
+        let executor = KubeExecutor::new(Client::new(svc, "default"));
+        assert!(executor
+            .run(&Capability::DrainNode {
+                node: NODE.into(),
+                allow_empty_dir: local_data
+            })
+            .await
+            .is_err());
+        let (actual, detail) = executor
+            .drain(NODE, local_data, Instant::now() + budget)
+            .await;
+        assert_eq!(actual, status, "{detail}");
+        for field in details {
+            assert!(detail.contains(field), "{field:?} missing in {detail}");
+        }
+        assert!(queue.lock().unwrap().is_empty(), "missing expected request");
+    }
+
+    #[tokio::test]
+    async fn drain_serial_admission_then_pdb_refusal() {
+        let mut first = workload("a.test");
+        first["spec"]["terminationGracePeriodSeconds"] = 1.into();
+        let second = workload("b");
+        let later = workload("z");
+        let original = [later.clone(), second.clone(), first.clone()];
+        let requests = vec![
+            Exchange::node(true),
+            Exchange::list(&original),
+            Exchange::node(true),
+            Exchange::post(&first, 201),
+            Exchange::list(&original),
+            Exchange::list(&[second.clone(), later]),
+            Exchange::node(true),
+            Exchange::post(&second, 429),
+        ];
+        let details = [
+            "evicted=1 skipped=0 blocked=1 reason=eviction_429 retryable=true",
+            "api_reason=AdmissionReason",
+            "api_message=from admission",
+            "pod=work/b",
+        ];
+        exercise(
+            requests,
+            false,
+            Duration::from_secs(5),
+            ActionStatus::Rejected,
+            &details,
+        )
+        .await;
+
+        let retry = vec![
+            Exchange::node(true),
+            Exchange::list(std::slice::from_ref(&second)),
+            Exchange::node(true),
+            Exchange::post(&second, 201),
+            Exchange::list(&[]),
+            Exchange::node(true),
+            Exchange::list(&[]),
+        ];
+        exercise(
+            retry,
+            false,
+            Duration::from_secs(2),
+            ActionStatus::Succeeded,
+            &["evicted=1 skipped=0 blocked=0 reason=complete"],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn drain_exclusions_and_terminating_wait() {
+        let mut mirror = workload("mirror");
+        mirror["metadata"]["annotations"] = json!({"kubernetes.io/config.mirror":""});
+        let mut ds = workload("ds");
+        ds["metadata"]["ownerReferences"][0]["kind"] = "DaemonSet".into();
+        let mut terminal = workload("terminal");
+        terminal["status"]["phase"] = "Succeeded".into();
+        let mut unmanaged = workload("unmanaged");
+        unmanaged["metadata"]["ownerReferences"] = json!([]);
+        let mut local = workload("local");
+        local["spec"]["volumes"] = json!([{"name":"ram","emptyDir":{"medium":"Memory"}}]);
+        local["spec"]["terminationGracePeriodSeconds"] = 60.into();
+        let mut terminating = workload("terminating");
+        terminating["metadata"]["deletionTimestamp"] = "2026-12-28T10:00:00Z".into();
+        terminating["spec"]["terminationGracePeriodSeconds"] = 100.into();
+        for allow in [false, true] {
+            let mut left = vec![
+                mirror.clone(),
+                ds.clone(),
+                terminal.clone(),
+                unmanaged.clone(),
+            ];
+            let mut initial = left.clone();
+            initial.extend([local.clone(), terminating.clone()]);
+            let mut requests = vec![Exchange::node(true), Exchange::list(&initial)];
+            if allow {
+                requests.extend([
+                    Exchange::node(true),
+                    Exchange::post(&local, 201),
+                    Exchange::list(std::slice::from_ref(&terminating)),
+                ]);
+            } else {
+                left.push(local.clone());
+            }
+            requests.extend([
+                Exchange::list(std::slice::from_ref(&terminating)),
+                Exchange::list(&left),
+                Exchange::node(true),
+                Exchange::list(&left),
+            ]);
+            let counts = if allow {
+                "evicted=1 skipped=4 blocked=0"
+            } else {
+                "evicted=0 skipped=5 blocked=0"
+            };
+            exercise(
+                requests,
+                allow,
+                Duration::from_secs(5),
+                ActionStatus::Succeeded,
+                &[
+                    counts,
+                    "skipped_mirror=1",
+                    "skipped_daemonset=1",
+                    "skipped_terminal=1",
+                    "skipped_unmanaged=1",
+                    if allow {
+                        "reason=complete"
+                    } else {
+                        "skipped_empty_dir=1"
+                    },
+                ],
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_validates_whole_inventory_before_writing() {
+        for (path, invalid) in [
+            ("/metadata/namespace", "invalid.ns".to_owned()),
+            ("/metadata/name", "a..b".into()),
+            ("/metadata/name", "x".repeat(64)),
+            ("/spec/nodeName", "another".into()),
+            ("/metadata/uid", "".into()),
+            ("/metadata/resourceVersion", "".into()),
+        ] {
+            let mut pod = workload("bad");
+            *pod.pointer_mut(path).unwrap() = invalid.into();
+            exercise(
+                vec![Exchange::node(true), Exchange::list(&[workload("a"), pod])],
+                false,
+                Duration::from_secs(2),
+                ActionStatus::Failed,
+                &["evicted=0 skipped=0 blocked=0 reason=invalid_inventory_identity"],
+            )
+            .await;
+        }
+        for grace in [0, 61] {
+            let mut pod = workload("z");
+            pod["spec"]["terminationGracePeriodSeconds"] = grace.into();
+            exercise(
+                vec![Exchange::node(true), Exchange::list(&[workload("a"), pod])],
+                false,
+                Duration::from_secs(2),
+                ActionStatus::Rejected,
+                &[
+                    "evicted=0 skipped=0 blocked=1 reason=unsupported_grace",
+                    "pod=work/z",
+                ],
+            )
+            .await;
+        }
+        let all: Vec<_> = (0..33)
+            .map(|i| {
+                let mut p = workload(&format!("p-{i}"));
+                p["status"]["phase"] = "Failed".into();
+                p
+            })
+            .collect();
+        for count in [32, 33] {
+            let mut requests = vec![
+                Exchange::node(true),
+                Exchange::page(&all[..30], 33, "", "page2"),
+                Exchange::page(&all[30..count], 3, "page2", ""),
+            ];
+            if count == 32 {
+                requests.extend([Exchange::node(true), Exchange::list(&all[..count])]);
+                exercise(
+                    requests,
+                    false,
+                    Duration::from_secs(2),
+                    ActionStatus::Succeeded,
+                    &["evicted=0 skipped=32 blocked=0"],
+                )
+                .await;
+            } else {
+                exercise(
+                    requests,
+                    false,
+                    Duration::from_secs(2),
+                    ActionStatus::Rejected,
+                    &["evicted=0 skipped=0 blocked=0 reason=inventory_overflow"],
+                )
+                .await;
+            }
+        }
+        exercise(
+            vec![
+                Exchange::node(true),
+                Exchange::list(&[]),
+                Exchange::node(true),
+                Exchange::list(&all),
+            ],
+            false,
+            Duration::from_secs(2),
+            ActionStatus::Failed,
+            &["reason=inventory_overflow phase=final_inventory"],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn drain_tracks_identity_and_stops_at_failures() {
+        let pod = workload("a");
+        let mut replacement = pod.clone();
+        replacement["metadata"]["uid"] = "replacement".into();
+        for code in [403, 409, 404] {
+            let mut requests = vec![
+                Exchange::node(true),
+                Exchange::list(std::slice::from_ref(&pod)),
+                Exchange::node(true),
+                Exchange::post(&pod, code),
+            ];
+            if code == 404 {
+                requests.push(Exchange::list(std::slice::from_ref(&pod)));
+            }
+            exercise(
+                requests,
+                false,
+                Duration::from_secs(2),
+                ActionStatus::Failed,
+                &[&format!(
+                    "evicted=0 skipped=0 blocked=1 reason=eviction_{code}"
+                )],
+            )
+            .await;
+        }
+        for (left, status, reason) in [
+            (vec![], ActionStatus::Succeeded, "complete"),
+            (
+                vec![replacement],
+                ActionStatus::Failed,
+                "eligible_uid_present",
+            ),
+        ] {
+            exercise(
+                vec![
+                    Exchange::node(true),
+                    Exchange::list(std::slice::from_ref(&pod)),
+                    Exchange::node(true),
+                    Exchange::post(&pod, 404),
+                    Exchange::list(&left),
+                    Exchange::node(true),
+                    Exchange::list(&left),
+                ],
+                false,
+                Duration::from_secs(2),
+                status,
+                &[
+                    &format!("evicted=0 skipped=1 blocked=0 reason={reason}"),
+                    "skipped_already_gone=1",
+                ],
+            )
+            .await;
+        }
+        exercise(
+            vec![Exchange::node(false)],
+            false,
+            Duration::from_secs(2),
+            ActionStatus::PreconditionFailed,
+            &["evicted=0 skipped=0 blocked=0"],
+        )
+        .await;
+        exercise(
+            vec![
+                Exchange::node(true),
+                Exchange::list(&[]),
+                Exchange::node(true),
+                Exchange::list(&[]),
+            ],
+            false,
+            Duration::from_secs(2),
+            ActionStatus::Succeeded,
+            &["evicted=0 skipped=0 blocked=0"],
+        )
+        .await;
+        let mut forbidden = Exchange::node(true);
+        forbidden.status = 403;
+        forbidden.response =
+            json!({"status":"Failure","code":403,"reason":"Forbidden","message":"no node access"});
+        exercise(
+            vec![forbidden],
+            false,
+            Duration::from_secs(2),
+            ActionStatus::Failed,
+            &["blocked=0 reason=node_error", "Forbidden"],
+        )
+        .await;
+        let next = workload("b");
+        exercise(
+            vec![
+                Exchange::node(true),
+                Exchange::list(&[pod.clone(), next.clone()]),
+                Exchange::node(true),
+                Exchange::post(&pod, 201),
+                Exchange::list(&[next]),
+                Exchange::node(false),
+            ],
+            false,
+            Duration::from_secs(2),
+            ActionStatus::Failed,
+            &["evicted=1 skipped=0 blocked=0 reason=node_schedulable"],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn drain_deadline_preserves_known_and_uncertain_progress() {
+        let budget = Duration::from_millis(150);
+        exercise(
+            vec![Exchange::node(true).stalled()],
+            false,
+            budget,
+            ActionStatus::Failed,
+            &["evicted=0 skipped=0 blocked=0 reason=timeout phase=precondition"],
+        )
+        .await;
+        let a = workload("a");
+        let b = workload("b");
+        for phase in ["post", "lost", "unknown", "true"] {
+            let mut requests = vec![
+                Exchange::node(true),
+                Exchange::list(&[a.clone(), b.clone()]),
+                Exchange::node(true),
+                Exchange::post(&a, 201),
+                Exchange::list(std::slice::from_ref(&b)),
+                Exchange::node(true),
+            ];
+            let post = Exchange::post(&b, 201);
+            let expected = if phase == "post" {
+                requests.push(post.stalled());
+                vec![
+                    "evicted=1 skipped=0 blocked=0 reason=timeout phase=post",
+                    "unconfirmed_uid=uid-b",
+                ]
+            } else if phase == "lost" {
+                requests.push(Exchange::post(&b, 0));
+                vec![
+                    "evicted=1 skipped=0 blocked=0 reason=post_unconfirmed",
+                    "unconfirmed_uid=uid-b",
+                    "admitted_present=false",
+                ]
+            } else {
+                requests.push(post);
+                let list = Exchange::list(std::slice::from_ref(&b));
+                requests.push(if phase == "unknown" {
+                    list.stalled()
+                } else {
+                    list
+                });
+                vec![
+                    "evicted=2 skipped=0 blocked=0 reason=timeout phase=readback",
+                    if phase == "unknown" {
+                        "admitted_present=unknown"
+                    } else {
+                        "admitted_present=true"
+                    },
+                ]
+            };
+            exercise(requests, false, budget, ActionStatus::Failed, &expected).await;
+        }
+    }
 
     #[tokio::test]
     async fn node_scheduling_transitions_and_no_ops() {

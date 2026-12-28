@@ -425,11 +425,10 @@ export function Settings() {
             <span className="rounded bg-surface-2 border border-line px-1.5 py-0.5 font-mono text-[9px] font-bold text-fg-mute uppercase tracking-wider">Config file</span>
           </div>
           <p className="text-xs text-fg-mute">
-            Webhook and ntfy sinks with routing by severity, kind and host are
-            configured on the server with <code className="font-mono">RAVN_NOTIFY_FILE</code>; see{" "}
+            Route webhook, ntfy and email notifications by severity, kind and host in
+            the server’s <code className="font-mono">RAVN_NOTIFY_FILE</code>. See{" "}
             <a href="https://github.com/olafkfreund/ravn-agents/blob/main/examples/notify.toml" className="text-accent hover:underline">examples/notify.toml</a>.
-            Email and Slack are tracked in{" "}
-            <a href="https://github.com/olafkfreund/ravn-agents/issues/239" className="text-accent hover:underline">#239</a> and{" "}
+            Slack support is tracked in{" "}
             <a href="https://github.com/olafkfreund/ravn-agents/issues/240" className="text-accent hover:underline">#240</a>.
           </p>
         </div>

@@ -12,13 +12,13 @@
 # that fails or takes over 10 s drops the notification and counts it in
 # ravn_notifications_total{outcome="sent|failed|dropped"}.
 #
-# The host and one-line title are redacted. Sink credentials come from
+# The host and one-line title are redacted. HTTP sink credentials come from
 # `token_file`, such as a systemd credential or an agenix or Kubernetes secret
 # mount. Sending a token requires HTTPS unless the host is localhost or a
 # loopback address. URLs and tokens are never logged.
 
 # Chat actions are off unless both chat_callback_url and a sink approver are set.
-# Each sink maps to one approver. Anyone who can read its proposal notification
+# A webhook or ntfy sink can map to one approver. Anyone who can read its proposal notification
 # can decide as chat:<approver> for 15 minutes. Each token works once.
 # POST the token in the body to the callback URL. Use HTTPS for both the callback
 # and the sink (HTTP is accepted on loopback). Chat cannot supply either
@@ -56,3 +56,22 @@ sink = "ops-webhook"
 kinds = ["event"]
 min_severity = "error"
 # host = "web-*"
+
+# Email submits one message with all recipients visible in To. The relay must
+# support verified STARTTLS (default port 587) or implicit TLS ("implicit",
+# default port 465). Set port to override. The whole send has a 10 s deadline.
+# Mount the password file and restart ravn-server after rotating its contents.
+# Uncomment both tables to enable email.
+# [[sink]]
+# name = "on-call"
+# kind = "email"
+# smtp_host = "smtp.example.org"
+# tls = "starttls"
+# username = "ravn"
+# password_file = "/run/credentials/ravn-server.service/smtp-password"
+# from = "ravn@example.org"
+# to = ["oncall@example.org", "ops@example.org"]
+
+# [[route]]
+# sink = "on-call"
+# min_severity = "error"

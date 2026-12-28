@@ -19,6 +19,7 @@ tracing-subscriber.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+lettre.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 tower-http = { version = "0.6", features = ["trace", "cors"] }
 utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid"] }

@@ -19,6 +19,38 @@ let
   # A valid key nobody signs with, and the keyring that really holds testPubKey.
   otherPubKey = "MnBLsIYcCBZ0C5L0sYpbupAf5A5vOjsTkjgIeJ+t8Zw=";
   testKid = builtins.substring 0 16 testPubKey;
+  root = "/var/tmp/ravn-cleanup";
+  cleanupTemplate = mode: {
+    name = "cleanup-${mode}.toml";
+    path = (pkgs.formats.toml { }).generate "cleanup-${mode}.toml" {
+      id = "cleanup-${mode}";
+      version = 1;
+      title = "VM cleanup ${mode}";
+      risk_tier = "guarded";
+      match = {
+        source = "host_check";
+        conditions."payload.detail" = "VM cleanup ${mode}";
+      };
+      steps = [
+        {
+          capability = "cleanup_tmp";
+          inherit root;
+          min_age_secs = 604800;
+          max_files = 128;
+          max_bytes = 67108864;
+          dry_run = mode == "dry_run";
+        }
+      ];
+    };
+  };
+  vmTemplates = pkgs.linkFarm "remediation-vm-templates" [
+    {
+      name = "failed-unit-restart.toml";
+      path = ../../templates/failed-unit-restart.toml;
+    }
+    (cleanupTemplate "dry_run")
+    (cleanupTemplate "apply")
+  ];
   keyringFile = pkgs.writeText "command-keyring.json" (builtins.toJSON {
     active_kid = testKid;
     keys.${testKid} = testPubKey;
@@ -67,6 +99,12 @@ pkgs.testers.runNixOSTest {
       };
     };
 
+    specialisation.cleanup.configuration.services.ravn.agent.remediation.cleanupRoots = [ root ];
+    specialisation.denied.configuration = {
+      services.ravn.agent.remediation.cleanupRoots = [ root ];
+      systemd.services.ravn-actuator.serviceConfig.SystemCallFilter = lib.mkAfter [ "~openat2:EPERM" ];
+    };
+
     # The actuator starts on the wrong key, so the heal below only succeeds if it
     # accepts the root-owned keyring (a symlink into the store) and swaps it in.
     systemd.services.ravn-actuator.environment = {
@@ -76,7 +114,7 @@ pkgs.testers.runNixOSTest {
 
     # The server loads its templates and a fixed signing key from known paths.
     systemd.services.ravn-server.environment = {
-      RAVN_TEMPLATES_DIR = "${self}/templates";
+      RAVN_TEMPLATES_DIR = toString vmTemplates;
       RAVN_COMMAND_KEY = "/etc/ravn/command.key";
     };
     environment.etc."ravn/command.key".text = testPrivKey;
@@ -112,6 +150,9 @@ pkgs.testers.runNixOSTest {
 
   testScript = ''
     import json
+    import shlex
+    import uuid
+    from datetime import datetime, timezone
 
     machine.start()
     machine.wait_for_unit("postgresql.service")
@@ -182,5 +223,97 @@ pkgs.testers.runNixOSTest {
     after = int(machine.succeed(count))
     print(f"rw={rw!r} before={before} after={after} {out}")
     assert "/var/log/journal" in rw and after < before, out
+
+    base = machine.succeed("readlink -f /run/current-system").strip()
+    root = "${root}"
+    scratch = machine.succeed("mktemp -d /var/tmp/ravn-vm.XXXXXXXX").strip()
+    agent = "018f0000-0000-7000-8000-000000000001"
+    api = "http://127.0.0.1:8080/api/remediations"
+    jq = "${pkgs.jq}/bin/jq"
+
+    def sandbox(enabled):
+        machine.wait_for_unit("ravn-actuator.service")
+        machine.wait_until_succeeds("test -S /run/ravn/actuator.sock")
+        def prop(key):
+            return machine.succeed(f"systemctl show -p {key} --value ravn-actuator").strip()
+        assert prop("PrivateTmp") == ("no" if enabled else "yes")
+        assert prop("ProtectSystem") == "strict"
+        paths = {p.lstrip("-") for p in prop("ReadWritePaths").split()}
+        assert paths == {"/var/log/journal", "/run/log/journal"} | ({root} if enabled else set()), paths
+
+    def use_guest_system(system):
+        machine.succeed(f"{system}/bin/switch-to-configuration test")
+
+    def command(mode, status):
+        eid = str(uuid.uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        event = dict(id=eid, occurred_at=now, observed_at=now, agent_id=agent,
+                     host="machine", title="VM cleanup", severity="warning", category_hints=[],
+                     payload=dict(kind="host_check", check="disk", target="/var/tmp",
+                                  recovered=False, detail=f"VM cleanup {mode}"))
+        body = shlex.quote(json.dumps({"event": event}))
+        machine.succeed(f"${pkgs.natscli}/bin/nats pub ravn.messages.{agent} {body}")
+        query = shlex.quote(f'.[] | select(.proposal.event_id == "{eid}") | .proposal.id')
+        rid = machine.wait_until_succeeds(f"curl -fsS {api} | {jq} -er {query}", timeout=60).strip()
+        machine.succeed(f"curl -fsS -X POST {api}/{rid}/approve")
+        machine.wait_until_succeeds(f"curl -fsS {api}/{rid} | {jq} -e '.result_status != null'", timeout=60)
+        record = json.loads(machine.succeed(f"curl -fsS {api}/{rid}"))
+        assert record["result_status"] == status, record
+        assert record["issued_steps"][0]["dry_run"] == (mode == "dry_run"), record
+        return record["detail"]
+
+    # mkdir must fail if the host root already exists.
+    machine.succeed(f"mkdir -m 0700 {root}")
+    marker = f"{root}/eligible"
+    def place_marker():
+        machine.succeed(f"printf disposable > {marker} && touch -d '8 days ago' {marker}")
+    def intact():
+        machine.succeed(f"test $(cat {marker}) = disposable")
+    place_marker()
+    sandbox(False)
+    assert "cleanup disabled" in command("apply", "rejected")
+    intact()
+
+    machine.succeed(f"mkdir {scratch}/other && mount -t tmpfs tmpfs {scratch}/other")
+    for source, target in [(f"{scratch}/same", "same"), (f"{scratch}/other/file", "different")]:
+        machine.succeed(f"printf sentinel > {source} && touch -d '8 days ago' {source} && "
+                        f"touch {root}/{target} && mount --bind {source} {root}/{target}")
+    machine.succeed(f"test $(stat -c %d {root}) = $(stat -c %d {root}/same)")
+    machine.succeed(f"test $(stat -c %d {root}) != $(stat -c %d {root}/different)")
+    machine.succeed(f"ln -s {scratch}/same {root}/link && printf keep > {root}/wrong-owner && "
+                    f"chown 65534 {root}/wrong-owner && touch -d '8 days ago' {root}/wrong-owner")
+
+    use_guest_system(f"{base}/specialisation/denied")
+    sandbox(True)
+    detail = command("apply", "failed")
+    assert "mode=apply files=0 bytes=0" in detail and "Operation not permitted" in detail, detail
+    intact()
+
+    use_guest_system(f"{base}/specialisation/cleanup")
+    sandbox(True)
+    assert command("dry_run", "succeeded") == "mode=dry_run files=1 bytes=10"
+    intact()
+    assert command("apply", "succeeded") == "mode=apply files=1 bytes=10"
+    machine.fail(f"test -e {marker}")
+    machine.succeed(f"test -L {root}/link && test $(cat {root}/wrong-owner) = keep")
+    for path in [f"{scratch}/same", f"{scratch}/other/file", f"{root}/same", f"{root}/different", f"{root}/link"]:
+        machine.succeed(f"test $(cat {path}) = sentinel")
+
+    place_marker()
+    use_guest_system(base)
+    sandbox(False)
+    assert "cleanup disabled" in command("apply", "rejected")
+    intact()
+
+    # Verify the distribution unit and the actual documented drop-in together.
+    unit = f"{scratch}/ravn-actuator.service"
+    dropin = f"{unit}.d/cleanup.conf"
+    machine.succeed(f"cp ${../../dist/systemd/ravn-actuator.service} {unit} && mkdir {unit}.d")
+    machine.succeed(rf"sed -n '/^# \[Service\]$/,/^# ReadWritePaths=/s/^# //p' {unit} > {dropin}")
+    machine.succeed(f"grep -Fx 'ReadWritePaths={root}' {dropin}")
+    machine.succeed("install -D -m755 ${
+      self.packages.${pkgs.stdenv.hostPlatform.system}.ravn-actuator
+    }/bin/ravn-actuator /usr/local/bin/ravn-actuator")
+    machine.succeed(f"SYSTEMD_UNIT_PATH={scratch}: systemd-analyze verify {unit}")
   '';
 }

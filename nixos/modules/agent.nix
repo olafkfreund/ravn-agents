@@ -332,6 +332,16 @@ in
         `ravn-actuator` over a local socket. ravnd itself stays unprivileged;
         the actuator is the only privileged component. Opt-in by design'';
 
+      cleanupRoots = mkOption {
+        type = types.listOf (types.enum [ "/tmp/ravn-cleanup" "/var/tmp/ravn-cleanup" ]);
+        default = [ ];
+        description = ''
+          Host directories enabled for signed cleanup commands. Provision each
+          as root with mode 0700 from creation. Enabling a root gives the
+          actuator the host tmp namespace and write access to that root.
+        '';
+      };
+
       actuatorPackage = mkPackageOption pkgs "ravn-actuator" { };
 
       commandSigningPublicKey = mkOption {
@@ -655,6 +665,8 @@ in
         RAVN_ACTUATOR_SOCKET = cfg.remediation.socketPath;
         RAVN_COMMAND_PUBKEY = cfg.remediation.commandSigningPublicKey;
         RAVN_AGENT_ID = cfg.agentId;
+      } // optionalAttrs (cfg.remediation.cleanupRoots != [ ]) {
+        RAVN_CLEANUP_ROOTS = lib.concatStringsSep ":" cfg.remediation.cleanupRoots;
       };
 
       serviceConfig = {
@@ -679,9 +691,9 @@ in
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         # vacuum_journal (#247) deletes archived journal files.
-        ReadWritePaths = [ "-/var/log/journal" "-/run/log/journal" ];
+        ReadWritePaths = [ "-/var/log/journal" "-/run/log/journal" ] ++ cfg.remediation.cleanupRoots;
         ProtectHome = true;
-        PrivateTmp = true;
+        PrivateTmp = cfg.remediation.cleanupRoots == [ ];
         ProtectClock = true;
         ProtectHostname = true;
         ProtectKernelLogs = true;

@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 319
 spec: spec/2026-12-28-319-autonomy-promotion.md
 tiers:

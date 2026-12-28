@@ -69,9 +69,12 @@ helm install ravn deploy/helm/ravn --namespace ravn-system \
 ```
 
 Rendering fails without `server.auth.existingSecret` (or `server.oidc.issuer`)
-or without `server.database.existingSecret`. Reach the UI with
-`kubectl -n ravn-system port-forward svc/ravn-portal 8080` or your own
-Ingress; the chart ships none.
+or without `server.database.existingSecret`. For local access, run
+`kubectl -n ravn-system port-forward svc/ravn-portal 8080`. For browser access
+over HTTPS, set `ingress.enabled`, the Ingress class, hosts and an existing TLS
+Secret. Independently enable `networkPolicy.enabled` to isolate release pods
+after mapping their DNS, API, database and integration peers.
+[Networking values and rollback](../docs/kubernetes-install.md#tls-ingress-and-networkpolicy).
 
 For an external NATS, set `nats.enabled=false` and `nats.url` (and optionally
 `nats.auth.existingSecret` with keys `user` and `password`).

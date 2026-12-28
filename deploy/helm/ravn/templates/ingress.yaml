@@ -1,0 +1,46 @@
+{{- if .Values.ingress.enabled }}
+{{- $ing := .Values.ingress }}
+{{- if not .Values.portal.enabled }}{{ fail "ingress requires portal.enabled" }}{{ end }}
+{{- $label := "[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?" }}
+{{- $dnsName := printf "^%s(\\.%s)*$" $label $label }}
+{{- range $field, $value := dict "ingressClassName" $ing.ingressClassName "tls.secretName" $ing.tls.secretName }}
+{{- if not (and (kindIs "string" $value) (le (len $value) 253) (regexMatch $dnsName $value)) }}
+{{- fail (printf "ingress.%s must be an explicit DNS name" $field) }}
+{{- end }}
+{{- end }}
+{{- if not (and (kindIs "slice" $ing.hosts) $ing.hosts) }}{{ fail "ingress.hosts requires a list of concrete DNS names" }}{{ end }}
+{{- range $ing.hosts }}
+{{- if not (and (kindIs "string" .) (le (len .) 253) (regexMatch $dnsName .) (not (regexMatch "^[0-9]+(\\.[0-9]+){3}$" .))) }}
+{{- fail "ingress.hosts requires concrete DNS names" }}
+{{- end }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "ravn.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "ravn.labels" . | nindent 4 }}
+spec:
+  ingressClassName: {{ $ing.ingressClassName | quote }}
+  tls:
+    - hosts: {{ $ing.hosts | toJson }}
+      secretName: {{ $ing.tls.secretName | quote }}
+  rules:
+    {{- range $ing.hosts }}
+    - host: {{ . | quote }}
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ ternary "ravn-server" "ravn-portal" (not (empty (include "ravn.localPortalUpstream" $))) }}
+                port: {name: http}
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ravn-portal
+                port: {name: http}
+    {{- end }}
+{{- end }}

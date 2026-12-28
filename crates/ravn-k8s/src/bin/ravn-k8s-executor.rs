@@ -28,6 +28,8 @@
 //! - `replicasets/get,list` in the namespaces it acts on (`rollout_undo`, #247).
 //! - `deployments/scale` `get,patch` in the namespaces it acts on
 //!   (`scale_deployment`, #247).
+//! - Optional cluster-wide `nodes/get,patch` for cordon and uncordon, including
+//!   read-back. Raw installs opt in with `k8s/rbac/optional/executor-node-cordon.yaml`.
 
 use std::path::PathBuf;
 use std::sync::Arc;

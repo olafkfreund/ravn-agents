@@ -63,11 +63,21 @@ Revert the server change and redeploy the preceding server image. It reads the f
 
 ## Deviations
 
-None yet.
+None.
 
 ## Evidence
 
-Pending implementation. Record the baseline failure, passing step check and evidence for O1–O3 when run.
+- 1 red: `cargo test -p ravn-server token_review_rotated_file` → 1 test ran and failed at the second validation: `rotated reviewer should authenticate` (0 passed, 1 failed).
+- 1: `cargo test -p ravn-server token_review` → 10 passed, including projected-file rotation, concurrent refresh, failure boundaries and ingest log redaction.
+- 1: `cargo test -p ravn-server ingest_rate_limit_is_per_sender_and_after_auth` → 1 passed.
+- 1: `cargo fmt --all -- --check` → passed.
+- 1: `cargo clippy --workspace --all-targets -- -D warnings` → passed.
+- 1: `cargo test --workspace` → 716 passed, 0 failed, 112 ignored.
+- O1: `cargo test -p ravn-server token_review_rotated_file` → 1 passed. The same validator sent reviewer generations A, A, B, B across three successful validations with the same agent identity, token and audience.
+- O1: `cargo test -p ravn-server token_review` → the synchronized requests each retried once with B. The delayed 401 reused B after the file was removed, and the next request started with B.
+- O2: `cargo test -p ravn-server token_review` → inline precedence, startup failures, unusable replacements, recovery, second 401, 403, redirect, transport failure, malformed response and agent denial passed the identity and request-count checks.
+- O2: `cargo test -p ravn-server ingest_rate_limit_is_per_sender_and_after_auth` → 1 passed, covering the pre-review limit and JWKS bypass.
+- O3: `cargo test -p ravn-server token_review` → both echoed markers were absent from the validator error chains and captured DEBUG rejection logs for both ingest 401s. Inline and file configuration Debug output passed the marker checks.
 
 ## Review triage
 
@@ -76,3 +86,4 @@ Pending implementation. Record the baseline failure, passing step check and evid
 - agy-plan r1 F2 Capture the rejection log through the ingest handler => fixed (plan step 1)
 - agy-plan r1 F3 Discard the response decoder error source => fixed (plan step 1)
 - agy-plan r1 F4 Exercise an atomic projected-volume `..data` symlink swap => fixed (plan step 1)
+- agy-diff r1: 0 findings

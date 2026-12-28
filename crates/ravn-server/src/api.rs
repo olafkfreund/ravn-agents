@@ -4405,6 +4405,66 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn token_review_ingest_redacts_denials_and_malformed_responses() {
+        use crate::auth::{
+            tests::{review_stub, Log},
+            TokenReviewValidator,
+        };
+        use crate::config::ReviewerCredential;
+        use std::sync::Arc;
+
+        const REVIEWER: &str = "test-reviewer-secret";
+        const AGENT: &str = "test-agent-secret";
+        for (malformed, reason) in [
+            (false, "token not authenticated"),
+            (true, "parsing TokenReview response"),
+        ] {
+            let respond = move |headers: axum::http::HeaderMap,
+                                Json(body): Json<serde_json::Value>| async move {
+                let reviewer = headers[AUTHORIZATION].to_str().unwrap();
+                let token = body["spec"]["token"].as_str().unwrap();
+                let echo = format!("{reviewer} {token}");
+                let status = if malformed {
+                    serde_json::json!({"authenticated": echo})
+                } else {
+                    serde_json::json!({"authenticated": false, "error": echo})
+                };
+                Json(serde_json::json!({"status": status}))
+            };
+            let url = review_stub(axum::routing::post(respond)).await;
+            let validator = TokenReviewValidator::new(
+                &url,
+                ReviewerCredential::Inline(REVIEWER.into()),
+                None,
+                "ravn".into(),
+            )
+            .unwrap();
+            let error = validator.validate(AGENT).await.unwrap_err();
+            let chain = format!("{error:#}");
+            assert!(!chain.contains(REVIEWER) && !chain.contains(AGENT));
+            assert!(chain == reason);
+            let mut state = test_state(dead_pool()).await;
+            state.ingest_token_review = Some(Arc::new(validator));
+            let app = router(state);
+            let log = Log::default();
+            let sink = log.clone();
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_writer(move || sink.clone())
+                    .finish(),
+            );
+            tracing::callsite::rebuild_interest_cache();
+            let status = call(&app, "/ingest", AGENT, ingest_body(Uuid::now_v7(), "prod")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let bytes = log.0.lock().unwrap();
+            let output = String::from_utf8_lossy(&bytes);
+            assert!(output.contains("TokenReview rejected token"));
+            assert!(!output.contains(REVIEWER) && !output.contains(AGENT));
+        }
+    }
+
+    #[tokio::test]
     async fn ingest_rate_limit_is_per_sender_and_after_auth() {
         let mut state = test_state(dead_pool()).await;
         state.ingest_auth = Some(std::sync::Arc::new(crate::auth::tests::auth()));
@@ -4437,7 +4497,7 @@ pub(crate) mod tests {
         state.ingest_token_review = Some(std::sync::Arc::new(
             crate::auth::TokenReviewValidator::new(
                 "http://127.0.0.1:1",
-                "reviewer".into(),
+                crate::config::ReviewerCredential::Inline("reviewer".into()),
                 None,
                 "ravn".into(),
             )

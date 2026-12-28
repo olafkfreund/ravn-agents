@@ -192,7 +192,7 @@ async fn main() -> anyhow::Result<()> {
         Some(cfg) => {
             let v = TokenReviewValidator::new(
                 &cfg.api_url,
-                cfg.bearer.clone(),
+                cfg.credential.clone(),
                 cfg.ca_pem.as_deref(),
                 cfg.audience.clone(),
             )

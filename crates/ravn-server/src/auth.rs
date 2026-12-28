@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::config::JwksSource;
+use crate::config::{reviewer_file_bearer, JwksSource, ReviewerCredential};
 
 /// API access role (#26), ordered least to most. Viewers read; operators also
 /// approve and reject remediations; admins also change settings, control and
@@ -214,7 +214,7 @@ impl IngestAuth {
 pub struct TokenReviewValidator {
     http: reqwest::Client,
     url: String,
-    bearer: String,
+    credential: ReviewerCredential,
     audience: String,
 }
 
@@ -230,8 +230,6 @@ struct TokenReviewStatus {
     authenticated: bool,
     #[serde(default)]
     user: ReviewUser,
-    #[serde(default)]
-    error: Option<String>,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -245,11 +243,14 @@ impl TokenReviewValidator {
     /// path is appended. `ca_pem` (optional) is the API server's CA bundle.
     pub fn new(
         api_url: &str,
-        bearer: String,
+        credential: ReviewerCredential,
         ca_pem: Option<&str>,
         audience: String,
     ) -> anyhow::Result<Self> {
-        let mut builder = reqwest::Client::builder();
+        // Only a changed reviewer credential may cause another POST.
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
         if let Some(pem) = ca_pem {
             builder = builder.add_root_certificate(
                 reqwest::Certificate::from_pem(pem.as_bytes()).context("parsing TokenReview CA")?,
@@ -265,9 +266,29 @@ impl TokenReviewValidator {
         Ok(Self {
             http,
             url,
-            bearer,
+            credential,
             audience,
         })
+    }
+
+    async fn replacement(&self, rejected: &str) -> anyhow::Result<Option<String>> {
+        let ReviewerCredential::File { path, bearer } = &self.credential else {
+            return Ok(None);
+        };
+        let mut cached = bearer.lock().await;
+        if *cached == rejected {
+            let path = path.clone();
+            let contents = tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
+                .await
+                .context("joining TokenReview credential read")?
+                .context("reading RAVN_INGEST_TOKENREVIEW_TOKEN_FILE")?;
+            let replacement = reviewer_file_bearer(&contents)?;
+            if replacement == rejected {
+                return Ok(None);
+            }
+            *cached = replacement.to_owned();
+        }
+        Ok(Some(cached.clone()))
     }
 
     /// Submit a TokenReview for `token` and return its identity if the cluster
@@ -278,30 +299,34 @@ impl TokenReviewValidator {
             "kind": "TokenReview",
             "spec": { "token": token, "audiences": [self.audience] },
         });
-        let resp = self
-            .http
-            .post(&self.url)
-            .bearer_auth(&self.bearer)
-            .json(&body)
-            .send()
-            .await
-            .context("calling TokenReview API")?;
+        let post = async |bearer: &str| {
+            self.http
+                .post(&self.url)
+                .bearer_auth(bearer)
+                .json(&body)
+                .send()
+                .await
+                .context("calling TokenReview API")
+        };
+        let bearer = match &self.credential {
+            ReviewerCredential::Inline(token) => token.clone(),
+            ReviewerCredential::File { bearer, .. } => bearer.lock().await.clone(),
+        };
+        let mut resp = post(&bearer).await?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if let Some(replacement) = self.replacement(&bearer).await? {
+                resp = post(&replacement).await?;
+            }
+        }
         let status = resp.status();
         if !status.is_success() {
             anyhow::bail!("TokenReview API returned {status}");
         }
-        let review: TokenReviewResponse =
-            resp.json().await.context("parsing TokenReview response")?;
-        if !review.status.authenticated {
-            anyhow::bail!(
-                "token not authenticated{}",
-                review
-                    .status
-                    .error
-                    .map(|e| format!(": {e}"))
-                    .unwrap_or_default()
-            );
-        }
+        let review: TokenReviewResponse = resp
+            .json()
+            .await
+            .map_err(|_| anyhow::anyhow!("parsing TokenReview response"))?;
+        anyhow::ensure!(review.status.authenticated, "token not authenticated");
         Ok(SaClaims {
             sub: review.status.user.username,
         })
@@ -781,6 +806,14 @@ Vt9vQvX6zgYn5uuF1opRQi0=
         assert_eq!(role, Some((Role::Admin, "alice".into())));
     }
 
+    pub(crate) async fn review_stub(handler: axum::routing::MethodRouter) -> String {
+        let app = axum::Router::new().route("/apis/authentication.k8s.io/v1/tokenreviews", handler);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
     #[test]
     fn token_review_response_parses_authenticated() {
         let json = r#"{"status":{"authenticated":true,"user":{"username":"system:serviceaccount:ravn:ravn-controller","groups":["g"]}}}"#;
@@ -797,7 +830,6 @@ Vt9vQvX6zgYn5uuF1opRQi0=
         let json = r#"{"status":{"authenticated":false,"error":"invalid bearer token"}}"#;
         let r: TokenReviewResponse = serde_json::from_str(json).unwrap();
         assert!(!r.status.authenticated);
-        assert_eq!(r.status.error.as_deref(), Some("invalid bearer token"));
     }
 
     #[tokio::test]
@@ -860,7 +892,7 @@ Vt9vQvX6zgYn5uuF1opRQi0=
 
     /// What the test's thread logs.
     #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
+    pub(crate) struct Log(pub(crate) Arc<Mutex<Vec<u8>>>);
 
     impl std::io::Write for Log {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {

@@ -47,6 +47,7 @@ Migration 0015 already records create, update and delete snapshots for silences 
 ## Steps
 
 1. Add `crates/ravn-server/migrations/0020_silence_audit_chain.sql` and its live regression beside `before_chain_db` and `broken` in `crates/ravn-server/src/audit.rs`. First adapt the scratch helper to stop before a supplied migration version (16 for its existing tests, 20 here). Seed create/edit/delete-shaped rows with timestamps out of ID order and capture the original six fields. Run the full migrator and append a row on another connection. Compare the old fields, explicitly check the canonical keys and values including null snapshots, and use `broken` for the zero genesis, links and digests. Exercise independent concurrent inserts and assert the final count, distinct predecessors and zero broken rows.
+   - Extend `stale_snapshot_cannot_fork` to cover silence history. Read the seeded silence head in a `REPEATABLE READ` transaction, commit a second connection's append, then require the stale writer's insert to fail on `silence_audit_prev_hash_key`. Roll it back and assert zero broken links. In `guards_still_refuse_changes`, seed a silence audit row and include its table in the UPDATE, DELETE and TRUNCATE loop. Each operation must return the append-only error.
    - Follow 0016 in one SQLx transaction. Define the UTC, stable `ravn_audit_canonical(r silence_audit)` SQL overload with fixed JSONB keys `table` (literal `silence_audit`), `id`, `changed_at`, `actor`, `silence_id`, `old`, `new`, returned as text. Add two nullable `bytea` columns. Disable `silence_audit_no_change`, backfill only the new columns ordered by `id` from 32 zero bytes using `sha256(prev_hash || convert_to(ravn_audit_canonical(r), 'UTF8'))`, then re-enable the row guard. Set both columns `NOT NULL`, add unique `silence_audit_prev_hash_key(prev_hash)` and install `silence_audit_chain BEFORE INSERT FOR EACH ROW` using 0016's `ravn_audit_chain()`.
    - → verify by `cargo test -p ravn-server silence_chain_backfill -- --ignored` on the disposable database below. Add the test first and capture its missing-column/overload failure on 0019. Require the same test to pass after 0020. Also run `cargo test -p ravn-server silence_writes_are_audited_and_append_only -- --ignored` for the real #233 writers.
    - Deps: none.
@@ -54,6 +55,7 @@ Migration 0015 already records create, update and delete snapshots for silences 
    - Skills: none.
 
 2. In `crates/ravn-server/src/audit.rs` extend the size and contents of `TABLES` by one entry, `("silence_audit", "changed_at")`. The route and CLI both call `export` and offline `verify` already reads the table from each row. Extend the live HTTP tests near `audit_export_admin_gets_verifiable_jsonl_and_csv` in `crates/ravn-server/src/api.rs` to seed silence history and verify both responses, with viewer and agent refused for this table. In an isolated scratch DB, place a timestamp outside the requested time range between two matching rows in ID order. Verify the entire intervening span is exported. Check a saved head in the span and an absent head.
+   - Extend `hash_ignores_the_writers_timezone` to insert a silence audit row under `SET LOCAL timezone = 'Asia/Kolkata'`. After commit, export the row in the default UTC session and require offline verification to pass.
    - Add `silence_export_detects_rewrite` beside `rewrite_with_guard_off_is_detected`. Seed three distinct audit rows and verify a clean JSONL export. In the scratch fixture only, change the middle row's actor with its stored hashes intact, using the same scoped guard handling as the #255 regression. Re-enable the guard before taking a **fresh database export**. Require the verifier to report the middle ID, line 2, and a hash mismatch.
    - → verify by `cargo test -p ravn-server silence_export -- --ignored` and `cargo test -p ravn-server audit_export -- --ignored`, then run the CLI checks below. Capture red before extending the allowlist (unknown table on export or HTTP 400). Green requires a successful clean export followed by the specific verification failure on the altered fixture.
    - Deps: 1.
@@ -130,4 +132,7 @@ Pending implementation and live red/green checks.
 
 ## Review triage
 
-Pending agy plan and diff reviews.
+- agy-plan r1: 3 findings
+- agy-plan r1 F1 Silence hash lacks a non-UTC writer regression => fixed (plan step 2)
+- agy-plan r1 F2 Stale silence writer lacks a constraint-specific fork check => fixed (plan step 1)
+- agy-plan r1 F3 Rust guard test omits silence audit rows => fixed (plan step 1)

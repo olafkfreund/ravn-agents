@@ -6,6 +6,7 @@ import { Topology } from "./pages/Topology";
 import { Remediations } from "./pages/Remediations";
 import { RemediationRecord } from "./pages/RemediationRecord";
 import { Knowledge } from "./pages/Knowledge";
+import { PromotionSuggestions } from "./pages/PromotionSuggestions";
 import { Outcomes } from "./pages/Outcomes";
 import { HostTimeline } from "./pages/HostTimeline";
 import { Incidents } from "./pages/Incidents";
@@ -25,6 +26,7 @@ export function App() {
         <Route path="/remediations/:id" element={<RemediationRecord />} />
         <Route path="/knowledge" element={<Knowledge />} />
         <Route path="/knowledge/:id" element={<Knowledge />} />
+        <Route path="/remediations/promotion-suggestions" element={<PromotionSuggestions />} />
         <Route path="/remediations/outcomes" element={<Outcomes />} />
         <Route path="/hosts/timeline" element={<HostTimeline />} />
         <Route path="/settings" element={<Settings />} />

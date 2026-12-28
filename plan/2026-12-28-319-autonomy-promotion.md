@@ -104,7 +104,28 @@ None.
 
 ## Evidence
 
-Pending implementation.
+- 1 red: `nice -n 19 cargo test -p ravn-server promotion_evidence_requires_issued_verify -- --ignored` → assertion failed: one of ten commands lacked verify, left 10, right 0 (PostgreSQL 17.12).
+- 1: `nice -n 19 cargo test -p ravn-server promotion_config` → startup defaults, bounds and invalid settings passed.
+- 1: `nice -n 19 cargo test -p ravn-server promotion_evidence -- --ignored` → four PostgreSQL tests passed, including exact ID sets, verified-count boundaries, isolated vetoes and late recurrence.
+- 2 red: `nice -n 19 cargo test -p ravn-server promotion_ -- --include-ignored` → promotion_rule_rejects_nonliteral_scope failed: unsafe scope web-*/t/None.
+- 2: `nice -n 19 cargo test -p ravn-server promotion_rule` → 3 passed.
+- 3 red: `nice -n 19 cargo test -p ravn-server promotion_api -- --ignored` → viewer GET on populated fixture returned 400, expected 200.
+- 3: `nice -n 19 cargo test -p ravn-server promotion_api -- --ignored` → viewer, operator and admin reads passed on PostgreSQL 17.12, including read-only repeats, freeze, policy reload, audit comparisons, and read failure.
+- 3: `nice -n 19 cargo test -p ravn-server portal_routes -- --include-ignored` → 2 passed, including the unseeded control table and checked-in OpenAPI comparison.
+- 3: `nice -n 19 cargo test -p ravn-server rbac_by_route` → role matrix passed.
+- 3: `cd portal && corepack pnpm fetch:openapi && corepack pnpm gen:api` → regenerated both contracts from the local fixture server.
+- 4: `cd portal && corepack pnpm exec tsc --noEmit && corepack pnpm test && corepack pnpm build` → typecheck passed, 18 tests passed, production bundle built.
+- 4: `scripts/techdocs-sync.sh && cmp docs/upgrading.md docs-techdocs/upgrading.md` → synchronized copies match.
+- 4: `nice -n 19 cargo fmt --all -- --check && nice -n 19 cargo clippy --workspace --all-targets -- -D warnings` → formatting and strict workspace Clippy passed.
+- 4: `nice -n 19 cargo test --workspace` → 766 passed, 120 ignored by default.
+- 4: `nice -n 19 cargo test -p ravn-server -- --include-ignored` → all 380 server tests passed against isolated native PostgreSQL 17.12.
+- O1: `nice -n 19 cargo test -p ravn-server promotion_evidence -- --ignored` → four passed on PostgreSQL 17.12 with fixed boundaries, first/final approvals, duplicate delivery, namespaces, hosts and versions.
+- O2: `nice -n 19 cargo test -p ravn-server promotion_rule` → three passed, covering the loaded template and literal rule placement. The live evidence and router tests also passed for historical vetoes, fleet freeze and reload to forbid.
+- O3: `node target/promotion-check/drill.cjs` → disposable Chromium viewer drill matched the GET fragment and all ten command/proposal links, opened the first record's command_issued transition, and distinguished empty and failed reads.
+- O4: `ravn-server templates test templates matching.json --policy policy.toml --auto --keys keys` → offline-signed template and policy selected auto on web-01. The same check with neighbor.json selected approve on web-02.
+- O4: `nice -n 19 cargo test -p ravn-server reload_signed_rules_fail_closed_and_audit_before_swap -- --ignored` → signed reload regression passed.
+- O4: `nice -n 19 cargo test -p ravn-server promotion_api -- --ignored` → read-only pool served the candidate twice with identical records, queue, controls, audit counts and chain heads, and the same active rules snapshot.
+- 3: `DATABASE_URL=<disposable Postgres 17> cargo test -p ravn-server -- --ignored --test-threads=1` → 118 passed, 0 failed (manager)
 
 ## Review triage
 
@@ -112,3 +133,4 @@ Pending implementation.
 - agy-plan r1 F1 [blocker] Portal GET helper test missing from planned files and coverage => fixed (plan step 4)
 - agy-plan r1 F2 Empty labels table in the suggested TOML => fixed (plan step 2)
 - agy-plan r1 F3 Missing control row and independent live route list (freeze query in step 1) => fixed (plan step 3)
+- agy-diff r1: 0 findings

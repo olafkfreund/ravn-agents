@@ -328,6 +328,12 @@ export async function getKnowledge(id: string) {
   return data;
 }
 
+export async function getPromotionSuggestions() {
+  const { data } = await api.GET("/api/remediations/promotion-suggestions");
+  if (!data) throw new Error("Could not load promotion suggestions.");
+  return data;
+}
+
 export async function getOutcomes(days: number) {
   const { data } = await api.GET("/api/remediations/outcomes", { params: { query: { days } } });
   if (!data) throw new Error("Could not load remediation outcomes.");

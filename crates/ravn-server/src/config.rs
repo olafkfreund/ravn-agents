@@ -86,6 +86,7 @@ pub struct Config {
     /// same host counts as a recurrence (#234). `RAVN_REMEDIATION_SOAK_SECS`,
     /// default 900, 60 to 86 400.
     pub soak_secs: i64,
+    pub promotion: PromotionConfig,
     /// How long (seconds) a heartbeating agent may report nothing before the
     /// control plane stores an "agent went silent" event (#212).
     /// `RAVN_AGENT_SILENT_SECS`, default 300. `0` turns it off; any other
@@ -461,6 +462,30 @@ fn soak_secs(raw: Option<String>) -> i64 {
         .clamp(60, 86_400)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PromotionConfig {
+    pub min_successes: i64,
+    pub window_days: i64,
+}
+
+impl PromotionConfig {
+    pub fn parse(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<Self> {
+        let setting = |name, default, max| {
+            let Some(raw) = get(name) else {
+                return Ok(default);
+            };
+            raw.to_str()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .filter(|n| (1..=max).contains(n))
+                .with_context(|| format!("{name} must be an integer from 1 to {max}"))
+        };
+        Ok(Self {
+            min_successes: setting("RAVN_PROMOTION_MIN_SUCCESSES", 10, 1000)?,
+            window_days: setting("RAVN_PROMOTION_WINDOW_DAYS", 30, 90)?,
+        })
+    }
+}
+
 fn validate_auth(
     bind: SocketAddr,
     has_admin: bool,
@@ -616,6 +641,7 @@ impl Config {
             proposal_ttl_secs,
             second_approver_tier,
             soak_secs,
+            promotion: PromotionConfig::parse(|name| std::env::var_os(name))?,
             agent_silent_secs,
             kb_dir,
             policy,
@@ -1161,6 +1187,24 @@ mod tests {
         assert_eq!(ttl(Some("5")), 60);
         assert_eq!(ttl(Some("-1")), 60);
         assert_eq!(ttl(Some("9223372036854775807")), 315_360_000);
+    }
+
+    #[test]
+    fn promotion_config_defaults_bounds_and_invalid_settings() {
+        let defaults = PromotionConfig::parse(|_| None).unwrap();
+        assert_eq!((defaults.min_successes, defaults.window_days), (10, 30));
+        for (key, max) in [
+            ("RAVN_PROMOTION_MIN_SUCCESSES", 1000),
+            ("RAVN_PROMOTION_WINDOW_DAYS", 90),
+        ] {
+            let parse = |raw: &str| PromotionConfig::parse(|k| (k == key).then(|| raw.into()));
+            for good in ["1".into(), max.to_string()] {
+                assert!(parse(&good).is_ok());
+            }
+            for bad in ["", "-1", "0", "1.2", "many", &(max + 1).to_string()] {
+                assert!(parse(bad).unwrap_err().to_string().contains(key));
+            }
+        }
     }
 
     #[test]

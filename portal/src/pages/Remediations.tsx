@@ -248,7 +248,10 @@ export function Remediations() {
     <div className="space-y-5">
       <div>
         <h2 className="font-display text-2xl font-bold tracking-tight">Remediations</h2>
-        <Link to="/remediations/outcomes" className="text-accent-2 underline">Execution outcomes</Link>
+        <div className="flex flex-wrap gap-x-4">
+          <Link to="/remediations/outcomes" className="text-accent-2 underline">Execution outcomes</Link>
+          <Link to="/remediations/promotion-suggestions" className="text-accent-2 underline">Promotion suggestions</Link>
+        </div>
         <p className="text-sm text-fg-mute">
           Proposed self-healing actions. Approve to sign and dispatch a command to the agent.
         </p>

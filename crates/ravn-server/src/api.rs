@@ -334,7 +334,7 @@ async fn stream_events(mut socket: WebSocket, state: AppState) {
 #[derive(OpenApi)]
 #[openapi(
     paths(health, ready, list_events, get_event, list_agents, get_agent, put_labels, delete_agent, list_categories, topology,
-        get_remediation, list_knowledge, get_knowledge, get_outcomes, get_host_timeline),
+        get_remediation, list_knowledge, get_knowledge, get_outcomes, get_promotion_suggestions, get_host_timeline),
     components(schemas(Health, Readiness, StoredEvent, Agent, CategoryDimension, crate::db::CategoryValue,
         Topology, crate::db::TopologyGroup, crate::db::TopologyNode)),
     info(
@@ -680,6 +680,97 @@ async fn get_host_timeline(
             .into_response());
     }
     Ok(Json(db::host_timeline(&state.pool, &q.host, limit, cursor).await?).into_response())
+}
+
+#[derive(Serialize, ToSchema)]
+struct PromotionCommand {
+    command_id: Uuid,
+    proposal_id: Uuid,
+}
+
+#[derive(Serialize, ToSchema)]
+struct PromotionSuggestion {
+    template_id: String,
+    template_version: u32,
+    tier: String,
+    host: String,
+    #[schema(required = true)]
+    namespace: Option<String>,
+    successes: usize,
+    evidence: Vec<PromotionCommand>,
+    rule_toml: String,
+    /// One-based position in the loaded policy. A null position means append.
+    #[schema(required = true)]
+    before_rule: Option<usize>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct PromotionSuggestions {
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    min_successes: i64,
+    window_days: i64,
+    suggestions: Vec<PromotionSuggestion>,
+}
+
+#[utoipa::path(get, path = "/api/remediations/promotion-suggestions", tag = "remediations",
+    responses((status = 200, body = PromotionSuggestions),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Human role required"),
+        (status = 500, description = "Read failed")))]
+async fn get_promotion_suggestions(
+    State(state): State<AppState>,
+) -> Result<Json<PromotionSuggestions>, ApiError> {
+    let crate::config::PromotionConfig {
+        min_successes,
+        window_days,
+    } = state.promotion;
+    let (start, end, rows) = db::promotion_history(&state.pool, min_successes, window_days).await?;
+    let rules = state.rules.snapshot();
+    let mut suggestions = Vec::new();
+    for group in rows.chunk_by(|a, b| a.group_key() == b.group_key()) {
+        let row = &group[0];
+        let Some(template) = rules.templates.get(&row.template_id) else {
+            continue;
+        };
+        if !group
+            .iter()
+            .all(|r| crate::remediation::promotion_template_matches(template, r))
+        {
+            continue;
+        }
+        let Some((rule_toml, before_rule)) =
+            rules
+                .policy
+                .promotion_rule(&row.host, &row.template_id, row.namespace.as_deref())
+        else {
+            continue;
+        };
+        suggestions.push(PromotionSuggestion {
+            template_id: row.template_id.clone(),
+            template_version: template.version,
+            tier: row.tier.clone(),
+            host: row.host.clone(),
+            namespace: row.namespace.clone(),
+            successes: group.len(),
+            evidence: group
+                .iter()
+                .map(|r| PromotionCommand {
+                    command_id: r.command_id,
+                    proposal_id: r.proposal_id,
+                })
+                .collect(),
+            rule_toml,
+            before_rule,
+        });
+    }
+    Ok(Json(PromotionSuggestions {
+        start,
+        end,
+        min_successes,
+        window_days,
+        suggestions,
+    }))
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -1786,6 +1877,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/remediations/{id}", get(get_remediation))
         .route("/api/knowledge", get(list_knowledge))
         .route("/api/knowledge/{id}", get(get_knowledge))
+        .route(
+            "/api/remediations/promotion-suggestions",
+            get(get_promotion_suggestions),
+        )
         .route("/api/remediations/outcomes", get(get_outcomes))
         .route("/api/hosts/timeline", get(get_host_timeline))
         .route(
@@ -2069,6 +2164,7 @@ pub(crate) mod tests {
     pub(crate) async fn test_state(pool: sqlx::PgPool) -> AppState {
         use std::sync::Arc;
         AppState {
+            promotion: crate::config::PromotionConfig::parse(|_| None).unwrap(),
             remediations: Arc::new(crate::remediation::RemediationStore::new(pool.clone())),
             agent_lookup: crate::state::lookup_agent,
             legacy_agent_auth: false,
@@ -6015,11 +6111,174 @@ pub(crate) mod tests {
         assert_eq!(role_for("a", None, Some("v")), None);
     }
 
-    const PORTAL_PATHS: [&str; 5] = [
+    #[tokio::test]
+    #[ignore = "requires live Postgres"]
+    async fn promotion_api_reads_without_mutation_and_rechecks_policy() {
+        use crate::remediation::tests as rem;
+        use std::sync::Arc;
+        const PATH: &str = "/api/remediations/promotion-suggestions";
+        async fn snapshot(pool: &sqlx::PgPool) -> Vec<serde_json::Value> {
+            let mut rows = Vec::new();
+            for table in [
+                "remediation_records",
+                "remediation_commands",
+                "control_state",
+            ] {
+                rows.push(sqlx::query_scalar(&format!("SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)), '[]') FROM {table} t"))
+                    .fetch_one(pool).await.unwrap());
+            }
+            for (table, _) in crate::audit::TABLES {
+                rows.push(sqlx::query_scalar(&format!("SELECT jsonb_build_array(count(*), (SELECT encode(row_hash,'hex') FROM {table} ORDER BY id DESC LIMIT 1)) FROM {table}"))
+                    .fetch_one(pool).await.unwrap());
+            }
+            rows
+        }
+        let (admin, pool, name) = rem::migrated_scratch_db().await;
+        db::seed_control_state(&pool, false).await.unwrap();
+        let mut evidence = Vec::new();
+        for _ in 0..10 {
+            let (command_id, proposal_id) =
+                rem::promotion_success(&pool, "web-01", true, chrono::Utc::now()).await;
+            evidence
+                .push(serde_json::json!({ "command_id": command_id, "proposal_id": proposal_id }));
+        }
+        let readonly = sqlx::PgPool::connect_with(
+            pool.connect_options()
+                .as_ref()
+                .clone()
+                .options([("default_transaction_read_only", "on")]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SHOW transaction_read_only")
+                .fetch_one(&readonly)
+                .await
+                .unwrap(),
+            "on"
+        );
+        let mut state = test_state(readonly.clone()).await;
+        state.agent_lookup = |_, _| Box::pin(async { Ok(Some((Uuid::nil(), "host".into()))) });
+        state.user_auth = Some(Arc::new(crate::auth::tests::user_auth(
+            Some("ravn-admins"),
+            Some("ravn-ops"),
+            None,
+        )));
+        let broad = "[[rule]]\ntier='safe'\ndecision='approve'\n";
+        state.rules.replace(Rules {
+            templates: rem::registry(),
+            policy: toml::from_str(broad).unwrap(),
+        });
+        let active = state.rules.snapshot();
+        let before = snapshot(&pool).await;
+        let app = router(state.clone());
+        let get = || {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::get(PATH)
+                            .header(AUTHORIZATION, "Bearer test-viewer")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "viewer GET on populated fixture"
+                );
+                serde_json::from_slice::<serde_json::Value>(
+                    &response.into_body().collect().await.unwrap().to_bytes(),
+                )
+                .unwrap()
+            }
+        };
+        for _ in 0..2 {
+            let body = get().await;
+            assert_eq!(body["min_successes"], 10);
+            assert_eq!(body["window_days"], 30);
+            assert_eq!(body["suggestions"].as_array().unwrap().len(), 1);
+            let item = &body["suggestions"][0];
+            assert_eq!(item["evidence"], serde_json::Value::Array(evidence.clone()));
+            assert_eq!(item["successes"], 10);
+            assert_eq!(item["before_rule"], 1);
+            let rule: crate::policy::Policy =
+                toml::from_str(item["rule_toml"].as_str().unwrap()).unwrap();
+            assert_eq!(rule.rule_count(), 1);
+            let fragment: toml::Table =
+                toml::from_str(item["rule_toml"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                serde_json::to_value(fragment).unwrap(),
+                serde_json::json!({
+                    "rule": [{"host": "web-01", "template": "failed-unit-restart", "tier": "safe", "decision": "auto"}]
+                })
+            );
+            assert_eq!(item["template_id"], "failed-unit-restart");
+            assert_eq!(item["template_version"], 1);
+            assert_eq!(item["host"], "web-01");
+            assert!(item["namespace"].is_null());
+            assert!(!body.to_string().contains("user:operator"));
+        }
+        let operator = crate::auth::tests::user_token_as("olive", serde_json::json!(["ravn-ops"]));
+        for bearer in [operator.as_str(), "test-admin"] {
+            assert_eq!(call(&app, PATH, bearer, None).await, StatusCode::OK);
+        }
+        assert_eq!(call(&app, PATH, "agent", None).await, StatusCode::FORBIDDEN);
+        assert_eq!(
+            call(&app, PATH, "test-admin", Some(serde_json::json!({}))).await,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(Request::get(PATH).body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(before, snapshot(&pool).await);
+        assert!(Arc::ptr_eq(&active, &state.rules.snapshot()));
+
+        for freeze in [true, false] {
+            sqlx::query(r#"UPDATE control_state SET "freeze" = $1"#)
+                .bind(freeze)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                get().await["suggestions"].as_array().unwrap().is_empty(),
+                freeze
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let policy_file = dir.path().join("policy.toml");
+        std::fs::write(&policy_file, broad.replace("approve", "forbid")).unwrap();
+        let sources = crate::rules::RuleSources {
+            templates_dir: std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates"),
+            policy_file: Some(policy_file),
+            keys: None,
+        };
+        let mut writer = state.clone();
+        writer.pool = pool.clone();
+        crate::rules::reload(&writer, &Arc::new(sources), "test-owner").await;
+        assert!(!Arc::ptr_eq(&active, &state.rules.snapshot()));
+        assert!(get().await["suggestions"].as_array().unwrap().is_empty());
+        readonly.close().await;
+        assert_eq!(
+            call(&app, PATH, "test-viewer", None).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        rem::drop_scratch_db(admin, pool, name).await;
+    }
+
+    const PORTAL_PATHS: [&str; 6] = [
         "/api/remediations/{id}",
         "/api/knowledge",
         "/api/knowledge/{id}",
         "/api/remediations/outcomes",
+        "/api/remediations/promotion-suggestions",
         "/api/hosts/timeline",
     ];
 
@@ -6049,6 +6308,7 @@ pub(crate) mod tests {
             "/api/knowledge".into(),
             format!("/api/knowledge/{knowledge_id}"),
             "/api/remediations/outcomes".into(),
+            "/api/remediations/promotion-suggestions".into(),
             "/api/hosts/timeline?host=host-1".into(),
         ] {
             let no_auth = Request::get(&path).body(Body::empty()).unwrap();

@@ -317,6 +317,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     let app_state = AppState {
+        promotion: config.promotion,
         prepare_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(state::PREPARE_CONCURRENCY)),
         explain_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(state::EXPLAIN_CONCURRENCY)),
         pool,

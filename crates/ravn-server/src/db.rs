@@ -2570,6 +2570,148 @@ pub struct PortalOutcomes {
     pub templates: Vec<OutcomeCounts>,
 }
 
+/// A counted command. Only the API's ID pair leaves the server.
+#[derive(sqlx::FromRow)]
+pub struct PromotionEvidence {
+    pub template_id: String,
+    pub template_version: i64,
+    pub tier: String,
+    pub host: String,
+    pub namespace: Option<String>,
+    pub source: String,
+    pub command_id: Uuid,
+    pub proposal_id: Uuid,
+    pub params: serde_json::Value,
+    pub envelope: serde_json::Value,
+}
+
+impl PromotionEvidence {
+    pub fn group_key(&self) -> (&str, i64, &str, &str, Option<&str>) {
+        (
+            &self.template_id,
+            self.template_version,
+            &self.tier,
+            &self.host,
+            self.namespace.as_deref(),
+        )
+    }
+}
+
+pub async fn promotion_history(
+    pool: &PgPool,
+    min_successes: i64,
+    window_days: i64,
+) -> anyhow::Result<(DateTime<Utc>, DateTime<Utc>, Vec<PromotionEvidence>)> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL statement_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    let end: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *tx)
+        .await?;
+    let start = end - Duration::days(window_days);
+    let frozen: bool = sqlx::query_scalar(
+        r#"SELECT EXISTS (SELECT 1 FROM control_state WHERE id = 1 AND "freeze")"#,
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let rows = if frozen {
+        Vec::new()
+    } else {
+        promotion_between(&mut tx, start, end, min_successes).await?
+    };
+    tx.commit().await?;
+    Ok((start, end, rows))
+}
+
+pub(crate) async fn promotion_between(
+    conn: &mut PgConnection,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    min_successes: i64,
+) -> anyhow::Result<Vec<PromotionEvidence>> {
+    // Aggregate the event lookup before counting. Retention and partitioned event IDs
+    // can leave a command with zero or multiple plausible namespaces.
+    Ok(sqlx::query_as(r#"
+        WITH recurrences AS (
+            SELECT DISTINCT proposal_id, proposal_created_at FROM remediation_transitions
+            WHERE kind = 'recurred' AND at >= $1 AND at < $2
+        ), history AS (
+            SELECT c.command_id, c.proposal_id, c.envelope, c.outcome, c.agent_id AS issued_agent,
+                   r.host, r.template_id, r.risk_tier AS tier, r.proposal, r.decision_json,
+                   r.result_json, r.agent_id, r.event_id, r.effectiveness, r.fault_signature,
+                   r.soak_until, r.command_signature, r.decision_state, r.command_id AS recorded_command,
+                   e.source, e.namespace, e.known_scope AND r.event_id::text = r.proposal->>'event_id'
+                       AND r.host = r.proposal->>'host' AND r.agent_id::text = r.proposal->>'agent_id' AS known_scope,
+                   c.completed_at >= $1 AS in_window, t.proposal_id IS NOT NULL AS late_recurrence
+            FROM remediation_commands c
+            LEFT JOIN remediation_records r USING (proposal_id, proposal_created_at)
+            LEFT JOIN recurrences t USING (proposal_id, proposal_created_at)
+            CROSS JOIN LATERAL (
+                SELECT min(source) AS source,
+                       min(payload->>'namespace') FILTER (WHERE source = 'kube_workload') AS namespace,
+                       count(*) = 1 AND bool_and(CASE WHEN source = 'kube_workload' THEN
+                           payload->>'kind' = source AND jsonb_typeof(payload->'namespace') = 'string'
+                           AND trim(payload->>'namespace') <> ''
+                           WHEN source = 'ravn_internal' THEN payload->>'kind' IN ('circuit_breaker_trip', 'agent_silence')
+                           ELSE payload->>'kind' = source END) AS known_scope
+                FROM events WHERE id = r.event_id AND agent_id = r.agent_id AND host = r.host
+            ) e
+            WHERE c.completed_at IS NOT NULL AND c.completed_at < $2
+              AND (c.completed_at >= $1 OR t.proposal_id IS NOT NULL)
+        ), veto AS (
+            SELECT * FROM history
+            WHERE late_recurrence OR effectiveness = 'recurred'
+               OR outcome IS DISTINCT FROM 'succeeded' OR result_json->>'status' IS DISTINCT FROM 'succeeded'
+               OR result_json->>'command_id' IS DISTINCT FROM command_id::text
+               OR envelope->>'command_id' IS DISTINCT FROM command_id::text
+               OR envelope->>'agent_id' IS DISTINCT FROM issued_agent::text
+               OR agent_id IS DISTINCT FROM issued_agent OR recorded_command IS DISTINCT FROM command_id
+               OR envelope->>'template_id' IS DISTINCT FROM template_id
+               OR jsonb_typeof(envelope->'steps') IS DISTINCT FROM 'array'
+               OR envelope->'steps' = '[]'
+               OR jsonb_path_exists(envelope, '$.steps[*] ? (!exists(@.capability) || @.capability.type() != "string")')
+               OR envelope->'steps' @> '[{"capability":"nix_rollback"}]'
+               OR envelope->'steps' @> '[{"capability":"rollout_undo"}]'
+        ), positives AS (
+            SELECT h.*, (proposal->>'template_version')::bigint AS template_version,
+                   count(*) OVER (PARTITION BY template_id, proposal->'template_version', tier, host, namespace) AS successes
+            FROM history h
+            WHERE in_window AND known_scope AND decision_state = 'approved'
+              AND proposal->>'policy_decision' = 'approve'
+              AND decision_json->>'decision' = 'approved'
+              AND decision_json->'by' = envelope->'approval_ref'
+              AND decision_json #>> '{by,kind}' = 'human'
+              AND decision_json #>> '{by,user}' ~ '^user:.*[^[:space:]]'
+              AND proposal->>'id' = proposal_id::text AND proposal->>'event_id' = event_id::text
+              AND proposal->>'agent_id' = agent_id::text AND proposal->>'host' = host
+              AND proposal->>'template_id' = template_id AND proposal->>'risk_tier' = tier
+              AND envelope->>'risk_tier' = tier AND envelope->'template_version' = proposal->'template_version'
+              AND jsonb_typeof(proposal->'template_version') = 'number'
+              AND proposal->>'template_version' ~ '^[0-9]{1,10}$'
+              AND envelope->>'sig' = command_signature AND trim(command_signature) <> ''
+              AND jsonb_typeof(envelope #> '{verify,check}') = 'object'
+              AND jsonb_typeof(envelope #> '{verify,equals}') = 'string'
+              AND (result_json->'observed_state') = (envelope #> '{verify,equals}')
+              AND trim(fault_signature) <> '' AND effectiveness = 'soaking' AND soak_until < $2
+              AND NOT EXISTS (
+                  SELECT FROM veto v WHERE (v.host IS NULL OR v.agent_id IS DISTINCT FROM v.issued_agent
+                         OR h.host IN (v.host, v.proposal->>'host'))
+                    AND (COALESCE(v.template_id, v.envelope->>'template_id') IS NULL
+                         OR h.template_id IN (v.template_id, v.envelope->>'template_id', v.proposal->>'template_id'))
+                    AND (v.known_scope IS NOT TRUE OR v.agent_id IS DISTINCT FROM v.issued_agent
+                         OR v.namespace IS NOT DISTINCT FROM h.namespace))
+        )
+        SELECT template_id, template_version, tier, host, namespace, source, command_id, proposal_id,
+               COALESCE(proposal->'params', '{}') AS params, envelope
+        FROM positives WHERE successes >= $3
+        ORDER BY template_id, template_version, tier, host, namespace, command_id
+    "#).bind(start).bind(end).bind(min_successes).fetch_all(conn).await?)
+}
+
 pub async fn portal_outcomes(pool: &PgPool, days: i64) -> anyhow::Result<PortalOutcomes> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL statement_timeout = '5s'")

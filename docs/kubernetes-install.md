@@ -157,6 +157,131 @@ kubectl apply -f k8s/test-workloads.yaml
 kubectl get events -n ravn-test
 ```
 
+## TLS Ingress and NetworkPolicy
+
+Both features default to disabled. For a full release, point your DNS record at
+the installed Ingress controller and create a `kubernetes.io/tls` Secret in the
+release namespace with a certificate covering every configured host. The
+controller terminates TLS on 443 and forwards plain HTTP to port 8080. Configure
+HTTP-to-HTTPS redirect or disable HTTP there. Suppress query strings in
+controller access and error logs for `/ws/`, where the browser sends its access
+token. [Kubernetes Ingress](https://kubernetes.io/docs/concepts/services-networking/ingress/).
+
+Identify the peers before enabling isolation. Check the resolver from a pod's
+`/etc/resolv.conf` and inspect the Services, EndpointSlices and backing pod labels.
+Service address translation and NodeLocal DNS can change which destination an
+enforcing CNI sees.
+
+```sh
+kubectl -n default get svc kubernetes -o wide
+kubectl -n default get endpointslice -l kubernetes.io/service-name=kubernetes -o yaml
+kubectl -n kube-system get svc kube-dns -o yaml
+kubectl -n kube-system get pods --show-labels
+kubectl get ingressclass
+```
+
+Save the following as `networking.yaml`. Replace the example names, API
+addresses and selectors with values from your cluster. The two API rules cover
+the Service and its backing endpoint. The default DNS peer selects CoreDNS pods
+labelled `k8s-app=kube-dns` in `kube-system` on UDP and TCP 53. Set
+`networkPolicy.dnsPeers` to override it.
+
+```yaml
+server:
+  enabled: true
+  database: {existingSecret: ravn-db}
+  auth: {existingSecret: ravn-auth}
+portal: {enabled: true}
+ingress:
+  enabled: true
+  ingressClassName: traefik
+  hosts: [portal.example.test]
+  tls: {secretName: portal-tls}
+networkPolicy:
+  enabled: true
+  ingressControllerPeers:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+      podSelector: {matchLabels: {app.kubernetes.io/name: traefik}}
+  kubeApiEgress:
+    - to: [{ipBlock: {cidr: 10.43.0.1/32}}]
+      ports: [{protocol: TCP, port: 443}]
+    - to: [{ipBlock: {cidr: 192.0.2.10/32}}]
+      ports: [{protocol: TCP, port: 6443}]
+  postgresEgress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: data}}
+          podSelector: {matchLabels: {app: postgres}}
+      ports: [{protocol: TCP, port: 5432}]
+```
+
+```sh
+helm template ravn deploy/helm/ravn -n ravn-system -f values-prod.yaml -f networking.yaml
+helm upgrade --install ravn deploy/helm/ravn -n ravn-system -f values-prod.yaml -f networking.yaml
+```
+
+The root path serves the portal. With the chart server and the default
+`portal.upstream`, the controller sends the `/api` prefix directly to the
+server. An overridden upstream sends both paths through the portal. nginx proxies
+`/auth/config`, `/openapi.json` and WebSocket upgrades at `/ws/`. When using
+your own Ingress, leave `ingress.enabled` off and set `ingressControllerPeers`
+to reach the portal.
+
+### Optional peers
+
+Add only the rules for integrations you use. This fragment adds a scraper and
+shows independent server destinations for an external NATS broker, remote JWKS,
+HTTPS notifications and SMTP submission. For external NATS, also set
+`nats.enabled=false` and `nats.url`. The default loopback sidecar requires zero
+broker rules.
+
+```yaml
+networkPolicy:
+  prometheusPeers:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+      podSelector: {matchLabels: {app: prometheus}}
+  serverExtraEgress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: messaging}}
+          podSelector: {matchLabels: {app: nats}}
+      ports: [{protocol: TCP, port: 4222}]
+    - to: [{ipBlock: {cidr: 192.0.2.11/32}}] # JWKS
+      ports: [{protocol: TCP, port: 443}]
+    - to: [{ipBlock: {cidr: 192.0.2.12/32}}] # webhook
+      ports: [{protocol: TCP, port: 443}]
+    - to: [{ipBlock: {cidr: 192.0.2.13/32}}] # SMTP
+      ports: [{protocol: TCP, port: 587}]
+```
+
+- An agents-only release needs API rules for watches plus
+  `controllerExtraEgress` and `nodeAgentExtraEgress` rules for the actual
+  external ingest endpoint. HTTP publishers normally need TCP 443. A publisher
+  configured with an empty `RAVN_INGEST_URL` uses NATS and needs its broker peer
+  and port. For agents outside the release, add their peers to `extraAgentPeers`
+  on the server and configure ingest authentication.
+- An executor gets a bidirectional allowance to the enabled local server when
+  `executor.controlPlaneUrl` is `http://ravn-server:8080` or
+  `http://ravn-server.<release-namespace>.svc:8080`. Substitute the release
+  namespace in the second form. Other URLs require `executorExtraEgress`.
+  Use `portalExtraEgress` for an overridden portal upstream. For rotating
+  external IPs, use a stable egress proxy or a CNI-specific FQDN policy.
+- Keep the namespace selector and pod selector together in a single peer to
+  require both. The peer owner must also allow the corresponding direction on
+  any isolated controller, scraper, database or broker. NetworkPolicies are
+  additive. An existing allow can widen access. TCP 8080 grants the scraper
+  access to all server routes on that port, subject to application auth.
+  Node and host-network traffic can receive special treatment. Clusters without
+  NetworkPolicy enforcement provide no isolation from these objects.
+  [Kubernetes NetworkPolicies](https://kubernetes.io/docs/concepts/services-networking/network-policies/).
+
+After upgrade, verify HTTPS, an authenticated API request and a fresh event at
+the server. Check that a selected scraper can fetch metrics and that a new
+connection from an unrelated pod to the same server port fails. To withdraw
+public access, disable the chart Ingress and upgrade. To recover a blocked
+dependency, correct its peer and port or use
+`helm rollback ravn <working-revision> -n ravn-system`. Disabling NetworkPolicy
+can widen access. Recheck readiness, ingest and portal authentication after
+rollback. The database and TLS Secret are operator-owned.
+
 ## Key values reference
 
 | Value | Purpose | Default |
@@ -174,7 +299,8 @@ kubectl get events -n ravn-test
 | `nodeAgent.enabled` | Deploy the per-node DaemonSet | `true` |
 | `nodeAgent.tolerations` | DaemonSet tolerations | tolerate all taints |
 | `controller.podLogs` | Grant `get` on `pods/log`: previous-log evidence, and the log scraper starts emitting log-line events | `false` |
-| `executor.enabled` | Deploy the pod-healing executor | `false` |
+| `executor.enabled` | Deploy the supervised remediation executor | `false` |
+| `executor.nodeCordon` | Grant the executor cluster-wide `get` and `patch` on Nodes | `false` |
 | `namespace.create` | Have the chart manage the Namespace object | `false` |
 | `imagePullSecrets` | Image pull secrets | `[]` |
 
@@ -343,8 +469,8 @@ with this chart; see `SECURITY.md`). Bare pods without a controller owner are
 never deleted. The executor's RBAC: `get`, `list`, `delete` on pods; `get`,
 `patch` on deployments; `get`, `list` on replicasets (to find the previous
 revision for `rollout_undo`); `get`, `patch` on `deployments/scale`
-(`scale_deployment`, which never lowers the count). Nothing on nodes, no
-evictions, no `update` or `delete` on Deployments.
+(`scale_deployment`, which never lowers the count). Node access requires the
+separate grant below.
 
 Prerequisites:
 
@@ -379,6 +505,39 @@ Credentials and the command ledger are stored on a PersistentVolumeClaim
 (`/var/lib/ravn-executor`). Once the executor has enrolled, you can delete the
 `ravn-executor-enroll` Secret. If the PVC is lost or `clusterAgentId` changes,
 delete the old agent in the portal (or recreate the PVC) so it can re-enroll.
+
+### Enable cordon and uncordon
+
+Upgrade the in-cluster executor first so it understands the signed node
+capabilities. Then enable the grant and load the two alert templates on a
+control plane that supports them. Older executors reject these commands.
+
+- **Helm** — With `executor.enabled=true` and `serviceAccount.create=true`,
+  set `executor.nodeCordon=true` on upgrade. The chart binds the additional
+  ClusterRole to `ravn-executor` in the release namespace. Set the flag to
+  `false` on upgrade to revoke the grant. With externally managed RBAC,
+  supply the equivalent grant explicitly.
+- **Raw manifests** — Run `kubectl apply -f k8s/rbac/optional/executor-node-cordon.yaml`
+  to grant access to `ravn-system/ravn-k8s-executor`. Revoke it with
+  `kubectl delete -f k8s/rbac/optional/executor-node-cordon.yaml`.
+
+The grant permits GET and PATCH on every Node in the cluster. Kubernetes
+RBAC cannot limit PATCH to a single field. The executor sets only
+`spec.unschedulable` and requires the version it just read.
+
+For either alert, check that its host maps to the intended cluster executor.
+Compare the node in the proposed step **and** verify check with the
+maintenance request. Inspect that exact node in the intended cluster:
+
+```sh
+kubectl --context "$context" get node "$node" -o 'custom-columns=NAME:.metadata.name,UNSCHEDULABLE:.spec.unschedulable'
+```
+
+An omitted flag means scheduling is enabled. Cordon prevents new scheduling
+and leaves existing pods running. When the maintenance owner confirms that
+scheduling may resume, request and approve the companion uncordon on the
+same node. Each direction requires its own approval under default policy.
+Revoking RBAC leaves any existing cordon in place.
 
 ## Raw manifests (kubectl apply)
 

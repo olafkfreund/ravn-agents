@@ -1,0 +1,21 @@
+id = "alert-node-uncordon"
+version = 1
+title = "Uncordon the named Kubernetes node"
+risk_tier = "guarded"
+rollback = "none"
+
+[match]
+source = "alert"
+conditions = { "payload.labels.alertname" = "NodeUncordonRequested" }
+
+[parameters]
+node = { type = "string", from = "payload.labels.node" }
+
+[[steps]]
+capability = "uncordon_node"
+node = "{{node}}"
+
+[verify]
+check = { capability = "node_unschedulable", node = "{{node}}" }
+equals = "false"
+timeout_s = 30

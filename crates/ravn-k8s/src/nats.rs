@@ -197,7 +197,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("nats://{}", listener.local_addr().unwrap());
         // Ignores the client's CONNECT line; returns the subject of the first PUB.
-        let server = tokio::spawn(async move {
+        let (subject, received) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut subject = Some(subject);
             let (mut sock, _) = listener.accept().await.unwrap();
             sock.write_all(b"INFO {\"max_payload\":1048576}\r\n")
                 .await
@@ -208,10 +210,13 @@ mod tests {
                 if line == "PING" {
                     write.write_all(b"PONG\r\n").await.unwrap();
                 } else if let Some(rest) = line.strip_prefix("PUB ") {
-                    return rest.split(' ').next().unwrap().to_string();
+                    if let Some(subject) = subject.take() {
+                        subject
+                            .send(rest.split(' ').next().unwrap().to_string())
+                            .unwrap();
+                    }
                 }
             }
-            panic!("no PUB received");
         });
 
         // Queued by an earlier container, so its id is not the running one.
@@ -230,14 +235,47 @@ mod tests {
                 ..Default::default()
             }),
         });
-        let publisher = NatsPublisher::connect(&url).await.unwrap();
-        publisher.publish(&message).await.unwrap();
+        let config = crate::config::Config {
+            nats_url: url,
+            agent_id: message.event.agent_id,
+            host: "h".into(),
+            namespace: None,
+            node_name: None,
+            ingest_url: None,
+            sa_token_file: String::new(),
+            buffer_path: ":memory:".into(),
+            buffer_max: 100,
+        };
+        let publisher = crate::publish::Publisher::connect(&config).await.unwrap();
+        publisher.publish(&message).await;
 
         let want = format!("ravn.messages.{}", message.event.agent_id.0);
-        let got = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), received)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(got, want, "a queued message must go out on its own id");
+        let mut oversized = message;
+        oversized.event.id = uuid::Uuid::now_v7();
+        oversized.event.title = "x".repeat(1048576);
+        publisher.publish(&oversized).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let text = publisher.metrics().encode().await.unwrap();
+                if text
+                    .lines()
+                    .any(|line| line == "ravn_k8s_publish_failures_total 1")
+                {
+                    assert!(text
+                        .lines()
+                        .any(|line| line == "ravn_k8s_events_published_total 1"));
+                    assert!(text.lines().any(|line| line == "ravn_k8s_queue_depth 1"));
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }

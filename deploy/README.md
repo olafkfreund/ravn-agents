@@ -69,25 +69,68 @@ helm install ravn deploy/helm/ravn --namespace ravn-system \
 ```
 
 Rendering fails without `server.auth.existingSecret` (or `server.oidc.issuer`)
-or without `server.database.existingSecret`. Reach the UI with
-`kubectl -n ravn-system port-forward svc/ravn-portal 8080` or your own
-Ingress; the chart ships none.
+or without `server.database.existingSecret`. For local access, run
+`kubectl -n ravn-system port-forward svc/ravn-portal 8080`. For browser access
+over HTTPS, set `ingress.enabled`, the Ingress class, hosts and an existing TLS
+Secret. Independently enable `networkPolicy.enabled` to isolate release pods
+after mapping their DNS, API, database and integration peers.
+[Networking values and rollback](../docs/kubernetes-install.md#tls-ingress-and-networkpolicy).
 
 For an external NATS, set `nats.enabled=false` and `nats.url` (and optionally
 `nats.auth.existingSecret` with keys `user` and `password`).
-
-Monitoring, each off by default: `metrics.serviceMonitor.enabled` and
-`metrics.prometheusRule.enabled` (Prometheus Operator CRDs), and
-`metrics.grafanaDashboard.enabled` (a ConfigMap labelled
-`grafana_dashboard: "1"` for the Grafana sidecar). The dashboard
-(`deploy/helm/ravn/dashboards/ravn-control-plane.json`) and the alert rules
-(`deploy/helm/ravn/rules/ravn-alerts.yaml`) also work on their own; both
-expect the scrape job `ravn-server`.
 
 No workflow publishes the `ravn-server` and `ravn-portal` images yet. Build
 them with `nix build .#ravn-server-image` and
 `docker build -f docker/portal.Dockerfile .`, push them to your registry, and
 set `server.image.*` and `portal.image.*`.
+
+### Monitoring
+
+In either release mode, set `metrics.agents.enabled=true` to expose
+`GET /metrics` on each enabled agent. Set `image.tag` to a build of
+`ravn-k8s` containing the #272 exporter before enabling it. The chart
+sets `RAVN_K8S_METRICS_BIND=0.0.0.0:9090` in those containers.
+`metrics.agents.port` accepts integers from 1024 through 65535.
+Standalone binaries open the listener only when the bind variable contains
+a socket address.
+
+Each agent has a ClusterIP Service labelled `ravn.io/agent-metrics: "true"`.
+Set `metrics.agents.serviceMonitor.enabled=true` for Prometheus Operator
+discovery. The `ravn-agents` monitor selects those Services by release in
+the release namespace. The default job names are `ravn-controller-metrics`,
+`ravn-node-agent-metrics` and `ravn-executor-metrics`.
+`metrics.labels` sets monitor labels and `metrics.serviceMonitor.interval`
+sets the scrape interval for both agent and server monitors.
+
+Agent scrapes are unauthenticated. With `networkPolicy.enabled=true`,
+add the scraping Prometheus namespace and pod labels in a single peer to
+allow just those pods through the release's default-deny policy. This allow
+also applies to manual scrapes. For example, add the following to values
+that already configure the required egress, replacing both selectors with
+labels from your cluster.
+
+```yaml
+networkPolicy:
+  prometheusPeers:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
+```
+
+From an allowed pod, scrape a controller manually with
+`curl -fsS http://ravn-controller-metrics.ravn-system.svc:9090/metrics`.
+
+`metrics.grafanaDashboard.enabled=true` provisions the dashboard ConfigMap
+labelled `grafana_dashboard: "1"` when the server or any metrics-enabled agent
+is present. The agent panels show accepted sends per second, failed attempts
+per second, pending outbox rows and executor dispatches per second by target.
+The server has its own `metrics.serviceMonitor.enabled` and
+`metrics.prometheusRule.enabled` switches. Its panels and alerts use the
+`ravn-server` job. Both ServiceMonitors and the rule require their respective
+Prometheus Operator CRDs.
 
 ### Upgrade
 
@@ -115,6 +158,8 @@ helm upgrade ravn deploy/helm/ravn \
 | `server.auth.existingSecret` | Secret with the admin token (key `admin-token`) | `""` (this or `server.oidc.issuer` required) |
 | `portal.enabled` | Run the web portal | `false` |
 | `nats.enabled` / `nats.url` | Loopback NATS sidecar, or the external NATS URL when `false` | `true` / `""` |
+| `metrics.agents.enabled` / `metrics.agents.serviceMonitor.enabled` | Agent listeners and Services / agent scrape discovery | `false` / `false` |
+| `metrics.agents.port` | Agent metrics TCP port | `9090` |
 | `metrics.serviceMonitor.enabled` / `metrics.prometheusRule.enabled` / `metrics.grafanaDashboard.enabled` | Monitoring objects | `false` |
 
 ### Executor

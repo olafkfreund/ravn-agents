@@ -15,13 +15,13 @@ use uuid::Uuid;
 
 /// The stub control plane. While `up` is false it closes every connection
 /// unanswered; otherwise it gives the event `refuse` names that answer and any
-/// other request 202, recording an event's id. While `overloaded` is true it
+/// other request 202, recording an event's id. For the first `overloaded` requests it
 /// answers every request 503 and counts it in `turned_away`.
 struct Stub {
     url: String,
     up: Arc<AtomicBool>,
     stored: Arc<Mutex<Vec<String>>>,
-    overloaded: Arc<AtomicBool>,
+    overloaded: Arc<AtomicUsize>,
     turned_away: Arc<AtomicUsize>,
 }
 
@@ -33,7 +33,7 @@ impl Stub {
         let stored = Arc::new(Mutex::new(Vec::new()));
         let refuse = refuse.map(|(id, answer)| (id.to_string(), answer));
         let (is_up, store) = (up.clone(), stored.clone());
-        let overloaded = Arc::new(AtomicBool::new(false));
+        let overloaded = Arc::new(AtomicUsize::new(0));
         let turned_away = Arc::new(AtomicUsize::new(0));
         let (is_overloaded, count) = (overloaded.clone(), turned_away.clone());
         tokio::spawn(async move {
@@ -45,7 +45,7 @@ impl Stub {
                 let Some(body) = read_body(&mut sock).await else {
                     continue;
                 };
-                if is_overloaded.load(Ordering::SeqCst) {
+                if count.load(Ordering::SeqCst) < is_overloaded.load(Ordering::SeqCst) {
                     count.fetch_add(1, Ordering::SeqCst);
                     let _ = sock
                         .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
@@ -183,13 +183,22 @@ fn sorted(mut ids: Vec<String>) -> Vec<String> {
     ids
 }
 
-/// Poll `check` for up to 10 s: the drain waits 1 s after a failed pass.
+/// Allow a full 10 s retry tick plus the overload backoff.
 async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !check() {
         assert!(Instant::now() < deadline, "timed out waiting for: {what}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+async fn assert_metric(publisher: &Publisher, name: &str, value: usize) {
+    let text = publisher.metrics().encode().await.unwrap();
+    let want = format!("ravn_k8s_{name} {value}");
+    assert!(
+        text.lines().any(|line| line == want),
+        "{want} missing in {text}"
+    );
 }
 
 #[tokio::test]
@@ -230,11 +239,18 @@ async fn entries_left_by_a_previous_container_are_sent() {
         }
     }
 
-    let stub = Stub::start(true, None).await;
-    let _publisher = Publisher::connect(&config(&stub, &files, files.outbox(), 100))
+    let stub = Stub::start(false, None).await;
+    let publisher = Publisher::connect(&config(&stub, &files, files.outbox(), 100))
         .await
         .unwrap();
-    eventually("both queued events stored", || stub.stored() == ids(&left)).await;
+    assert_metric(&publisher, "queue_depth", 2).await;
+    publisher.publish(&left[0]).await;
+    assert_metric(&publisher, "queue_depth", 2).await;
+    stub.up.store(true, Ordering::SeqCst);
+    eventually("both queued events stored", || {
+        sorted(stub.stored()) == sorted(ids(&left))
+    })
+    .await;
 }
 
 /// Only 202 removes an entry: a refusal, a proxy's 200 and a redirect (which,
@@ -275,7 +291,7 @@ async fn refused_entry_does_not_block_the_next() {
 async fn overloaded_control_plane_is_not_hammered() {
     let files = Files::new();
     let stub = Stub::start(true, None).await;
-    stub.overloaded.store(true, Ordering::SeqCst);
+    stub.overloaded.store(usize::MAX, Ordering::SeqCst);
     // In memory: on a busy disk the file's fsyncs would time the recovery below.
     let config = config(&stub, &files, ":memory:".into(), 100);
     let publisher = Publisher::connect(&config).await.unwrap();
@@ -291,7 +307,7 @@ async fn overloaded_control_plane_is_not_hammered() {
         "{sent} requests in 2 s of 503 answers"
     );
 
-    stub.overloaded.store(false, Ordering::SeqCst);
+    stub.overloaded.store(0, Ordering::SeqCst);
     // Entries tried during the overload wait for the retry tick.
     eventually("the five events stored", || {
         sorted(stub.stored()) == sorted(ids(&messages))
@@ -310,6 +326,7 @@ async fn outbox_is_bounded() {
     for m in &messages {
         publisher.publish(m).await;
     }
+    assert_metric(&publisher, "queue_depth", 3).await;
     eventually("three entries queued", || {
         files.queued().map(|q| q.len()) == Some(3)
     })
@@ -325,7 +342,7 @@ async fn outbox_is_bounded() {
 #[tokio::test]
 async fn missing_volume_falls_back_to_memory() {
     let files = Files::new();
-    let stub = Stub::start(true, None).await;
+    let stub = Stub::start(false, None).await;
     let missing = std::env::temp_dir().join(format!("ravn-k8s-no-volume-{}", Uuid::now_v7()));
     let buffer_path = missing.join("outbox.db").display().to_string();
     let config = config(&stub, &files, buffer_path, 100);
@@ -333,9 +350,71 @@ async fn missing_volume_falls_back_to_memory() {
 
     let m = message(config.agent_id);
     publisher.publish(&m).await;
+    assert_metric(&publisher, "queue_depth", 1).await;
+    stub.up.store(true, Ordering::SeqCst);
     eventually("the event stored", || {
         stub.stored() == ids(std::slice::from_ref(&m))
     })
     .await;
     assert!(!missing.exists(), "the fall-back creates nothing on disk");
+}
+
+#[tokio::test]
+async fn overload_then_acceptance_counts_both_attempts() {
+    let files = Files::new();
+    let stub = Stub::start(true, None).await;
+    stub.overloaded.store(1, Ordering::SeqCst);
+    let config = config(&stub, &files, files.outbox(), 100);
+    let publisher = Publisher::connect(&config).await.unwrap();
+    publisher.publish(&message(config.agent_id)).await;
+    eventually("row delivered after overload", || {
+        files.queued() == Some(vec![])
+    })
+    .await;
+    assert_metric(&publisher, "publish_failures_total", 1).await;
+    assert_metric(&publisher, "events_published_total", 1).await;
+    assert_metric(&publisher, "queue_depth", 0).await;
+}
+
+#[tokio::test]
+async fn permanent_rejection_counts_a_failure_and_retires_the_row() {
+    let files = Files::new();
+    let msg = message(AgentId(Uuid::now_v7()));
+    let stub = Stub::start(
+        true,
+        Some((
+            msg.event.id,
+            "422 Unprocessable Entity\r\nx-ravn-publish: rejected",
+        )),
+    )
+    .await;
+    let publisher = Publisher::connect(&config(&stub, &files, files.outbox(), 100))
+        .await
+        .unwrap();
+    publisher.publish(&msg).await;
+    eventually("rejected row retired", || files.queued() == Some(vec![])).await;
+    assert_metric(&publisher, "publish_failures_total", 1).await;
+    assert_metric(&publisher, "events_published_total", 0).await;
+    assert_metric(&publisher, "queue_depth", 0).await;
+}
+
+#[tokio::test]
+async fn read_only_outbox_counts_direct_send_once() {
+    let files = Files::new();
+    Buffer::open(&files.outbox(), 100).unwrap();
+    let stub = Stub::start(true, None).await;
+    let config = config(
+        &stub,
+        &files,
+        format!("file:{}?mode=ro", files.outbox()),
+        100,
+    );
+    let publisher = Publisher::connect(&config).await.unwrap();
+    publisher.publish(&message(config.agent_id)).await;
+    assert_eq!(stub.stored().len(), 1);
+    assert_metric(&publisher, "events_published_total", 1).await;
+    std::fs::remove_file(&files.token).unwrap();
+    publisher.publish(&message(config.agent_id)).await;
+    assert_metric(&publisher, "publish_failures_total", 1).await;
+    assert_metric(&publisher, "queue_depth", 0).await;
 }

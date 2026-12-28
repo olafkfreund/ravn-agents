@@ -13,9 +13,10 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 /// The chained tables and their time column: the only names put into SQL text.
-pub const TABLES: [(&str, &str); 2] = [
+pub const TABLES: [(&str, &str); 3] = [
     ("remediation_transitions", "at"),
     ("control_state_audit", "changed_at"),
+    ("silence_audit", "changed_at"),
 ];
 /// The most rows one export returns; a larger range is refused, never cut off.
 pub const MAX_EXPORT_ROWS: i64 = 100_000;
@@ -307,8 +308,8 @@ fn hex_decode(hex: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    /// A scratch database at the schema just before the audit chain.
-    async fn before_chain_db() -> (PgPool, PgPool, String) {
+    /// A scratch database migrated up to, but excluding, the supplied version.
+    async fn before_chain_db(version: i64) -> (PgPool, PgPool, String) {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for this test");
         let admin = crate::db::connect(&url).await.expect("connect");
         let name = format!("ravn_audit_{}", uuid::Uuid::now_v7().simple());
@@ -324,14 +325,11 @@ mod tests {
         before.migrations = before
             .migrations
             .iter()
-            .take_while(|m| m.description != "audit chain")
+            .take_while(|m| m.version < version)
             .cloned()
             .collect::<Vec<_>>()
             .into();
-        before
-            .run(&pool)
-            .await
-            .expect("migrate up to the audit chain");
+        before.run(&pool).await.expect("migrate scratch database");
         (admin, pool, name)
     }
 
@@ -361,10 +359,76 @@ mod tests {
          (proposal_id, proposal_created_at, kind, actor, detail)
          VALUES (gen_random_uuid(), now(), 'proposed', 'test', '{\"n\": 1}')";
 
+    const SILENCE: &str = "INSERT INTO silence_audit (actor, silence_id, new)
+         VALUES ('test', gen_random_uuid(), '{}')";
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn silence_chain_backfill() {
+        let (admin, pool, name) = before_chain_db(20).await;
+        let silence_id = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO silence_audit (changed_at, actor, silence_id, old, new) VALUES
+             ('2026-01-03 UTC', 'create', $1, NULL, '{\"reason\":\"patch\"}'),
+             ('2026-01-01 UTC', 'edit', $1, '{\"reason\":\"patch\"}', '{\"reason\":\"reboot\"}'),
+             ('2026-01-02 UTC', 'delete', $1, '{\"reason\":\"reboot\"}', NULL)",
+        )
+        .bind(silence_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let originals: Vec<serde_json::Value> =
+            sqlx::query_scalar("SELECT to_jsonb(t) FROM silence_audit t ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+
+        let mut writer = pool.acquire().await.unwrap();
+        crate::db::migrate(&pool).await.expect("migrate");
+        sqlx::query(SILENCE).execute(&mut *writer).await.unwrap();
+        drop(writer);
+
+        let backfilled: Vec<(serde_json::Value, serde_json::Value)> = sqlx::query_as(
+            "SELECT to_jsonb(t) - 'prev_hash' - 'row_hash', ravn_audit_canonical(t)::jsonb
+               FROM silence_audit t ORDER BY id LIMIT 3",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(backfilled.len(), 3);
+        for ((fields, canonical), mut original) in backfilled.into_iter().zip(originals) {
+            assert_eq!(fields, original);
+            original["table"] = "silence_audit".into();
+            assert_eq!(canonical, original);
+        }
+        assert_eq!(broken(&pool, "silence_audit").await, 0);
+
+        let mut writers = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let mut conn = pool.acquire().await.unwrap();
+            writers.spawn(async move {
+                for _ in 0..10 {
+                    sqlx::query(SILENCE).execute(&mut *conn).await.unwrap();
+                }
+            });
+        }
+        while let Some(writer) = writers.join_next().await {
+            writer.unwrap();
+        }
+        let counts: (i64, i64) =
+            sqlx::query_as("SELECT count(*), count(DISTINCT prev_hash) FROM silence_audit")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(counts, (44, 44));
+        assert_eq!(broken(&pool, "silence_audit").await, 0);
+        crate::remediation::tests::drop_scratch_db(admin, pool, name).await;
+    }
+
     #[tokio::test]
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
     async fn chain_covers_backfill_and_every_writer() {
-        let (admin, pool, name) = before_chain_db().await;
+        let (admin, pool, name) = before_chain_db(16).await;
         for _ in 0..3 {
             exec(&pool, TRANSITION).await;
         }
@@ -445,27 +509,38 @@ mod tests {
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
     async fn stale_snapshot_cannot_fork() {
         let (admin, pool, name) = crate::remediation::tests::migrated_scratch_db().await;
-        exec(&pool, TRANSITION).await;
-        let mut a = pool.begin().await.unwrap();
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *a)
+        for (table, insert, constraint) in [
+            (
+                "remediation_transitions",
+                TRANSITION,
+                "rem_transitions_prev_hash_key",
+            ),
+            ("silence_audit", SILENCE, "silence_audit_prev_hash_key"),
+        ] {
+            exec(&pool, insert).await;
+            let mut stale = pool.begin().await.unwrap();
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *stale)
+                .await
+                .unwrap();
+            sqlx::query(&format!(
+                "SELECT row_hash FROM {table} ORDER BY id DESC LIMIT 1"
+            ))
+            .fetch_one(&mut *stale)
             .await
             .unwrap();
-        sqlx::query("SELECT count(*) FROM remediation_transitions")
-            .execute(&mut *a)
-            .await
-            .unwrap();
-        exec(&pool, TRANSITION).await;
-        let err = sqlx::query(TRANSITION)
-            .execute(&mut *a)
-            .await
-            .expect_err("a stale head must not fork the chain");
-        assert!(
-            err.to_string().contains("rem_transitions_prev_hash_key"),
-            "{err}"
-        );
-        a.rollback().await.unwrap();
-        assert_eq!(broken(&pool, "remediation_transitions").await, 0);
+            exec(&pool, insert).await;
+            let err = sqlx::query(insert)
+                .execute(&mut *stale)
+                .await
+                .expect_err("a stale head must not fork the chain");
+            assert_eq!(
+                err.as_database_error().and_then(|e| e.constraint()),
+                Some(constraint)
+            );
+            stale.rollback().await.unwrap();
+            assert_eq!(broken(&pool, table).await, 0);
+        }
         crate::remediation::tests::drop_scratch_db(admin, pool, name).await;
     }
 
@@ -479,8 +554,13 @@ mod tests {
             "INSERT INTO control_state_audit (actor, old, new) VALUES ('t', '{}', '{}')",
         )
         .await;
+        exec(&pool, SILENCE).await;
         assert_eq!(broken(&pool, "control_state_audit").await, 0);
-        for table in ["remediation_transitions", "control_state_audit"] {
+        for table in [
+            "remediation_transitions",
+            "control_state_audit",
+            "silence_audit",
+        ] {
             for sql in [
                 format!("UPDATE {table} SET actor = 'x'"),
                 format!("DELETE FROM {table}"),
@@ -739,7 +819,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
     async fn export_round_trip() {
-        let (admin, pool, name) = before_chain_db().await;
+        let (admin, pool, name) = before_chain_db(16).await;
         let control = "INSERT INTO control_state_audit (actor, old, new)
                        VALUES ('test', '{\"ü\": \"\\\"\"}', '{}')";
         transition_at(&pool, 1).await;
@@ -814,6 +894,75 @@ mod tests {
         crate::remediation::tests::drop_scratch_db(admin, pool, name).await;
     }
 
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn silence_export_keeps_intervening_rows() {
+        let (admin, pool, name) = crate::remediation::tests::migrated_scratch_db().await;
+        for second in [1, 2, 4, 3, 4] {
+            sqlx::query(
+                "INSERT INTO silence_audit (changed_at, actor, silence_id, new)
+                 VALUES ($1, 'test', gen_random_uuid(), '{}')",
+            )
+            .bind(at(second))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let all = exported(&pool, "silence_audit").await;
+        let piece = export(&pool, "silence_audit", Some(at(2)), Some(at(4)))
+            .await
+            .unwrap();
+        assert_eq!(ids(&piece), ids(&all[1..4]));
+        for text in [jsonl(&piece), csv(&piece)] {
+            verify(&text, Some(&all[2].hash)).expect("intervening head in range");
+            assert_eq!(
+                verify(&text, Some(&all[0].hash)),
+                Err(format!(
+                    "FAIL: no record has the expected hash {}",
+                    all[0].hash
+                ))
+            );
+        }
+        crate::remediation::tests::drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres — run with DATABASE_URL set"]
+    async fn silence_export_detects_rewrite() {
+        let (admin, pool, name) = crate::remediation::tests::migrated_scratch_db().await;
+        for _ in 0..3 {
+            exec(&pool, SILENCE).await;
+        }
+        let clean = exported(&pool, "silence_audit").await;
+        verify(&jsonl(&clean), None).expect("clean silence export");
+        let middle = ids(&clean)[1];
+
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("ALTER TABLE silence_audit DISABLE TRIGGER silence_audit_no_change")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE silence_audit SET actor = 'changed' WHERE id = $1")
+            .bind(middle)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE silence_audit ENABLE TRIGGER silence_audit_no_change")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let fresh = exported(&pool, "silence_audit").await;
+        assert_eq!(
+            verify(&jsonl(&fresh), None),
+            Err(format!(
+                "FAIL: line 2 (id {middle}): hash does not match prev_hash and row"
+            ))
+        );
+        crate::remediation::tests::drop_scratch_db(admin, pool, name).await;
+    }
+
     /// The hash does not depend on the writer's session time zone.
     #[tokio::test]
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
@@ -823,12 +972,17 @@ mod tests {
         for sql in [
             "SET LOCAL timezone = 'Asia/Kolkata'",
             TRANSITION,
+            SILENCE,
             "INSERT INTO control_state_audit (actor, old, new) VALUES ('t', '{}', '{}')",
         ] {
             sqlx::query(sql).execute(&mut *tx).await.expect(sql);
         }
         tx.commit().await.unwrap();
-        for table in ["remediation_transitions", "control_state_audit"] {
+        for table in [
+            "remediation_transitions",
+            "control_state_audit",
+            "silence_audit",
+        ] {
             let text = jsonl(&exported(&pool, table).await);
             assert!(verify(&text, None).is_ok(), "{text}");
         }

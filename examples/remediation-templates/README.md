@@ -38,6 +38,9 @@ There is no arbitrary-shell capability by design.
 | `deployment_state` | read | `namespace`, `deployment` | `Progressing` / `ProgressDeadlineExceeded` / `Available` (`kubectl rollout status`) |
 | `rollout_undo` | mutate | `namespace`, `deployment` | undo to the previous revision only; tier at least `guarded` |
 | `scale_deployment` | mutate | `namespace`, `deployment`, `replicas` (1–20) | scale up only; tier at least `guarded` |
+| `cordon_node` | mutate | `node` | prevent new scheduling on the named node, minimum tier `guarded` |
+| `uncordon_node` | mutate | `node` | restore scheduling on the named node, minimum tier `guarded` |
+| `node_unschedulable` | read | `node` | return the scheduling flag as `"true"` or `"false"` |
 | `reload_unit` | mutate | `unit` | `systemctl reload`; tier at least `guarded` |
 | `cleanup_tmp` | mutate | `root`, `min_age_secs`, `max_files`, `max_bytes`, `dry_run` | host-only, standalone, human approval in both modes |
 | `vacuum_journal` | mutate | `max_size_mb` (≥ 256) | `journalctl --vacuum-size`; tier `dangerous` |
@@ -96,8 +99,8 @@ string fields, including `payload.recovered` as `"true"` or `"false"`.
 
 - **Auth remediation** — there's no "block IP" / "lock user" capability, so auth
   events are detect-only.
-- **Node drain / cordon, or scaling down** — no node-level capability, and
-  `scale_deployment` only scales up.
+- **Node drain and scaling down** — cordon leaves existing pods running.
+  Pod eviction and lowering Deployment replica counts are unsupported.
 - **Arbitrary scripts/commands** — by design. Adding a new action means adding a
   *typed* capability (Rust change), so it stays signed and auditable.
 
@@ -183,5 +186,15 @@ old public key and restart.
 | `alert-deployment-scale-up.toml` | alert (DeploymentSaturated) | guarded | scale up to 4, verify Available, **manual** |
 | `host-tmp-cleanup.toml` | host_check (active disk/inodes on /var/tmp) | guarded | count eligible disposable files in a signed dry run |
 | `alert-unit-reload.toml` | alert (UnitConfigChanged) | guarded | reload the named unit, verify active, **manual** |
+| `alert-node-cordon.toml` | alert (NodeCordonRequested) | guarded | cordon the named node and verify the flag is true |
+| `alert-node-uncordon.toml` | alert (NodeUncordonRequested) | guarded | restore scheduling and verify the flag is false |
+
+For node scheduling, enable the optional executor grant and map the alert's
+`host` label to the cluster executor. Set `ravn_remediate="true"` and put the
+exact node name in the `node` label. Check both the action and verify target
+against the maintenance request before approval. Undo uses a separately
+approved uncordon once the maintenance owner confirms scheduling can resume.
+A failed verify leaves scheduling as observed. Both actions accept repeats.
+[Executor installation and permissions](../../docs/kubernetes-install.md#enable-cordon-and-uncordon)
 
 Each is a pattern — change the unit/namespace/path and tier to fit your services.

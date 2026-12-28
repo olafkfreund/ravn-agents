@@ -199,13 +199,40 @@ pub struct TokenReviewConfig {
     pub api_url: String,
     /// Bearer the control plane authenticates to the API with (needs
     /// `system:auth-delegator`). `RAVN_INGEST_TOKENREVIEW_TOKEN[_FILE]`.
-    pub bearer: String,
+    pub credential: ReviewerCredential,
     /// Optional PEM CA bundle for the cluster API TLS.
     /// `RAVN_INGEST_TOKENREVIEW_CA_FILE`.
     pub ca_pem: Option<String>,
     /// Audience the presented token must be valid for. `RAVN_INGEST_AUDIENCE`,
     /// default `ravn`.
     pub audience: String,
+}
+
+#[derive(Clone)]
+pub enum ReviewerCredential {
+    Inline(String),
+    File {
+        path: std::path::PathBuf,
+        bearer: std::sync::Arc<tokio::sync::Mutex<String>>,
+    },
+}
+
+impl std::fmt::Debug for ReviewerCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Inline(_) => "Inline([redacted])",
+            Self::File { .. } => "File([redacted])",
+        })
+    }
+}
+
+pub fn reviewer_file_bearer(contents: &str) -> anyhow::Result<&str> {
+    let bearer = contents.trim();
+    anyhow::ensure!(
+        !bearer.is_empty() && HeaderValue::from_str(bearer).is_ok(),
+        "invalid bearer in RAVN_INGEST_TOKENREVIEW_TOKEN_FILE"
+    );
+    Ok(bearer)
 }
 
 /// `RAVN_CORS_ORIGINS`: exact origins as a browser sends them
@@ -606,17 +633,21 @@ impl Config {
         let Some(api_url) = token("RAVN_INGEST_TOKENREVIEW_URL") else {
             return Ok(None);
         };
-        let bearer = match token("RAVN_INGEST_TOKENREVIEW_TOKEN") {
-            Some(t) => t,
-            None => match token("RAVN_INGEST_TOKENREVIEW_TOKEN_FILE") {
-                Some(path) => std::fs::read_to_string(&path)
-                    .with_context(|| format!("reading RAVN_INGEST_TOKENREVIEW_TOKEN_FILE at {path}"))?
-                    .trim()
-                    .to_string(),
-                None => anyhow::bail!(
+        let credential = match token("RAVN_INGEST_TOKENREVIEW_TOKEN").filter(|t| !t.is_empty()) {
+            Some(token) => ReviewerCredential::Inline(token),
+            None => {
+                let path = token("RAVN_INGEST_TOKENREVIEW_TOKEN_FILE").context(
                     "RAVN_INGEST_TOKENREVIEW_URL set but no credential — set RAVN_INGEST_TOKENREVIEW_TOKEN or _TOKEN_FILE"
-                ),
-            },
+                )?;
+                let contents = std::fs::read_to_string(&path)
+                    .context("reading RAVN_INGEST_TOKENREVIEW_TOKEN_FILE")?;
+                ReviewerCredential::File {
+                    path: path.into(),
+                    bearer: std::sync::Arc::new(tokio::sync::Mutex::new(
+                        reviewer_file_bearer(&contents)?.to_owned(),
+                    )),
+                }
+            }
         };
         let ca_pem =
             match token("RAVN_INGEST_TOKENREVIEW_CA_FILE") {
@@ -628,7 +659,7 @@ impl Config {
         let audience = token("RAVN_INGEST_AUDIENCE").unwrap_or_else(|| "ravn".to_string());
         Ok(Some(TokenReviewConfig {
             api_url,
-            bearer,
+            credential,
             ca_pem,
             audience,
         }))
@@ -801,6 +832,306 @@ pub fn is_airgapped() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::auth::tests::review_stub;
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        routing::post,
+        Json,
+    };
+    use serde_json::{json, Value};
+    use std::{
+        fs,
+        path::Path,
+        sync::{Arc, Mutex},
+    };
+
+    const REVIEWER_A: &str = "synthetic-reviewer-A";
+    const REVIEWER_B: &str = "synthetic-reviewer-B";
+    const AGENT: &str = "synthetic-agent";
+    const SUBJECT: &str = "system:serviceaccount:ravn:agent";
+
+    fn review_config(vars: &[(&str, &str)]) -> anyhow::Result<Option<TokenReviewConfig>> {
+        Config::token_review_from_env(&|key| {
+            vars.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    fn file_validator(url: &str, path: &Path) -> crate::auth::TokenReviewValidator {
+        let cfg = review_config(&[
+            ("RAVN_INGEST_TOKENREVIEW_URL", url),
+            ("RAVN_INGEST_TOKENREVIEW_TOKEN_FILE", path.to_str().unwrap()),
+            ("RAVN_INGEST_AUDIENCE", "test-audience"),
+        ])
+        .unwrap()
+        .unwrap();
+        validator(cfg)
+    }
+
+    fn validator(cfg: TokenReviewConfig) -> crate::auth::TokenReviewValidator {
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains(REVIEWER_A) && !debug.contains(AGENT));
+        crate::auth::TokenReviewValidator::new(
+            &cfg.api_url,
+            cfg.credential,
+            cfg.ca_pem.as_deref(),
+            cfg.audience,
+        )
+        .unwrap()
+    }
+
+    fn review_response(accepted: bool) -> (StatusCode, Json<Value>) {
+        let status = if accepted {
+            StatusCode::OK
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        (
+            status,
+            Json(json!({"status": {"authenticated": true, "user": {"username": SUBJECT}}})),
+        )
+    }
+
+    fn generation(headers: &HeaderMap) -> char {
+        match headers["authorization"]
+            .to_str()
+            .unwrap()
+            .strip_prefix("Bearer ")
+        {
+            Some(REVIEWER_A) => 'A',
+            Some(REVIEWER_B) => 'B',
+            _ => panic!("unexpected reviewer authorization"),
+        }
+    }
+
+    #[tokio::test]
+    async fn token_review_rotated_file() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (generation, bearer) in [("A", REVIEWER_A), ("B", REVIEWER_B)] {
+            fs::create_dir(root.join(generation)).unwrap();
+            fs::write(root.join(generation).join("token"), format!("{bearer}\n")).unwrap();
+        }
+        symlink("A", root.join("..data")).unwrap();
+        symlink("..data/token", root.join("token")).unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let requests = seen.clone();
+        let url = review_stub(post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                let mut requests = requests.lock().unwrap();
+                let reviewer = generation(&headers);
+                let accepted = reviewer == if requests.is_empty() { 'A' } else { 'B' };
+                requests.push((reviewer, body));
+                review_response(accepted)
+            }
+        }))
+        .await;
+        let validator = file_validator(&url, &root.join("token"));
+        assert_eq!(validator.validate(AGENT).await.unwrap().sub, SUBJECT);
+        symlink("B", root.join("..data_tmp")).unwrap();
+        fs::rename(root.join("..data_tmp"), root.join("..data")).unwrap();
+        let rotated = validator.validate(AGENT).await;
+        assert!(rotated.is_ok(), "rotated reviewer should authenticate");
+        assert_eq!(rotated.unwrap().sub, SUBJECT);
+        assert_eq!(validator.validate(AGENT).await.unwrap().sub, SUBJECT);
+        let requests = seen.lock().unwrap();
+        let expected = ['A', 'A', 'B', 'B'];
+        assert_eq!(requests.len(), expected.len());
+        for ((reviewer, body), generation) in requests.iter().zip(expected) {
+            assert_eq!(*reviewer, generation);
+            assert!(body == &requests[0].1);
+            assert!(body["spec"] == json!({"token": AGENT, "audiences": ["test-audience"]}));
+        }
+    }
+
+    #[test]
+    fn token_review_startup_requires_usable_file_only_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        let file = ("RAVN_INGEST_TOKENREVIEW_TOKEN_FILE", path.to_str().unwrap());
+        let url = ("RAVN_INGEST_TOKENREVIEW_URL", "http://localhost");
+        assert!(review_config(&[file]).unwrap().is_none());
+        assert!(review_config(&[url]).is_err());
+        for contents in [None, Some(" \n"), Some("bad\nheader")] {
+            if let Some(contents) = contents {
+                fs::write(&path, contents).unwrap();
+            }
+            assert!(review_config(&[url, file]).is_err());
+        }
+        fs::write(&path, REVIEWER_A).unwrap();
+        let cfg = review_config(&[url, file, ("RAVN_INGEST_TOKENREVIEW_TOKEN", "")])
+            .unwrap()
+            .unwrap();
+        assert!(matches!(cfg.credential, ReviewerCredential::File { .. }));
+    }
+
+    #[tokio::test]
+    async fn token_review_inline_precedes_unreadable_file_and_never_retries() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let calls = seen.clone();
+        let url = review_stub(post(move |headers: HeaderMap| {
+            calls.lock().unwrap().push(generation(&headers));
+            async { StatusCode::UNAUTHORIZED }
+        }))
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = review_config(&[
+            ("RAVN_INGEST_TOKENREVIEW_URL", &url),
+            ("RAVN_INGEST_TOKENREVIEW_TOKEN", REVIEWER_A),
+            (
+                "RAVN_INGEST_TOKENREVIEW_TOKEN_FILE",
+                dir.path().to_str().unwrap(),
+            ),
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(validator(cfg).validate(AGENT).await.is_err());
+        assert_eq!(*seen.lock().unwrap(), ['A']);
+    }
+
+    #[tokio::test]
+    async fn token_review_concurrent_rejections_share_the_replacement() {
+        use tokio::sync::{Barrier, Notify};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        fs::write(&path, REVIEWER_A).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let calls = seen.clone();
+        let both = Arc::new(Barrier::new(2));
+        let refreshed = Arc::new(Notify::new());
+        let file = path.clone();
+        let url = review_stub(post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let reviewer = generation(&headers);
+            assert!(body["spec"] == json!({"token": AGENT, "audiences": ["test-audience"]}));
+            let index = {
+                let mut calls = calls.lock().unwrap();
+                calls.push(reviewer);
+                calls.len()
+            };
+            let (both, refreshed, file) = (both.clone(), refreshed.clone(), file.clone());
+            async move {
+                if reviewer == 'A' {
+                    both.wait().await;
+                    if index == 2 {
+                        refreshed.notified().await;
+                    }
+                    return review_response(false);
+                }
+                if index == 3 {
+                    // The delayed 401 can succeed only by reusing the shared cache.
+                    fs::remove_file(file).unwrap();
+                    refreshed.notify_one();
+                }
+                review_response(true)
+            }
+        }))
+        .await;
+        let validator = file_validator(&url, &path);
+        fs::write(&path, REVIEWER_B).unwrap();
+        let (one, two) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(validator.validate(AGENT), validator.validate(AGENT))
+        })
+        .await
+        .expect("concurrent reviews should finish");
+        for result in [one, two, validator.validate(AGENT).await] {
+            assert_eq!(result.unwrap().sub, SUBJECT);
+        }
+        assert_eq!(*seen.lock().unwrap(), ['A', 'A', 'B', 'B', 'B']);
+    }
+
+    #[tokio::test]
+    async fn token_review_unusable_replacements_recover_and_second_401_ends_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        fs::write(&path, REVIEWER_A).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let calls = seen.clone();
+        let url = review_stub(post(move |headers: HeaderMap| {
+            let reviewer = generation(&headers);
+            let mut calls = calls.lock().unwrap();
+            let accepted = reviewer == 'B' && calls.contains(&'B');
+            calls.push(reviewer);
+            async move { review_response(accepted) }
+        }))
+        .await;
+        let validator = file_validator(&url, &path);
+        for replacement in [Some(REVIEWER_A), None, Some(" \n"), Some("bad\nheader")] {
+            match replacement {
+                Some(contents) => fs::write(&path, contents).unwrap(),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            assert!(validator.validate(AGENT).await.is_err());
+            assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), ['A']);
+        }
+        fs::write(&path, REVIEWER_B).unwrap();
+        assert!(validator.validate(AGENT).await.is_err());
+        assert_eq!(*seen.lock().unwrap(), ['A', 'B']);
+        assert_eq!(validator.validate(AGENT).await.unwrap().sub, SUBJECT);
+        assert_eq!(*seen.lock().unwrap(), ['A', 'B', 'B']);
+    }
+
+    #[tokio::test]
+    async fn token_review_other_responses_keep_the_cached_bearer() {
+        use axum::http::header::LOCATION;
+        for (status, body) in [
+            (StatusCode::FORBIDDEN, "{}"),
+            (StatusCode::TEMPORARY_REDIRECT, "{}"),
+            (StatusCode::OK, "{"),
+            (StatusCode::OK, r#"{"status":{"authenticated":false}}"#),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("token");
+            fs::write(&path, REVIEWER_A).unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let calls = seen.clone();
+            let url = review_stub(post(move |headers: HeaderMap| {
+                calls.lock().unwrap().push(generation(&headers));
+                async move {
+                    (
+                        status,
+                        [(LOCATION, "/apis/authentication.k8s.io/v1/tokenreviews")],
+                        body,
+                    )
+                }
+            }))
+            .await;
+            let validator = file_validator(&url, &path);
+            fs::write(&path, REVIEWER_B).unwrap();
+            for _ in 0..2 {
+                assert!(validator.validate(AGENT).await.is_err());
+            }
+            assert_eq!(*seen.lock().unwrap(), ['A', 'A']);
+        }
+    }
+
+    #[tokio::test]
+    async fn token_review_transport_failure_sends_one_request() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.read_exact(&mut [0; 1]).await.unwrap();
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Close before sending any HTTP response.
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        fs::write(&path, REVIEWER_A).unwrap();
+        let validator = file_validator(&url, &path);
+        fs::write(&path, REVIEWER_B).unwrap();
+        assert!(validator.validate(AGENT).await.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn event_retention_days_default_zero_and_garbage() {

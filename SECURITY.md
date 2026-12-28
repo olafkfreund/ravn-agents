@@ -71,6 +71,21 @@ Upgrade the actuator and relay before installing the example, check the tap's fi
   (`controller.podLogs=true`, or `k8s/rbac/controller-pod-logs-rbac.yaml`)
   adds `get` on `pods/log` **cluster-wide**; it also lets the log scraper
   read logs, so it starts sending log-line events.
+- **Node scheduling** is a separate, default-off grant. Upgrade the executor first,
+  then enable the grant and load the cordon/uncordon examples. Raw installs use
+  `kubectl apply -f k8s/rbac/optional/executor-node-cordon.yaml` for
+  `ravn-system/ravn-k8s-executor` and
+  `kubectl delete -f k8s/rbac/optional/executor-node-cordon.yaml` to revoke it.
+  With the executor and ServiceAccount enabled, Helm's `executor.nodeCordon=true`
+  binds `ravn-executor` in the release namespace. Set it to `false` on upgrade
+  to revoke it. Both grants allow GET and PATCH on **all Nodes**. A compromised
+  ServiceAccount could patch other writable Node fields even though the executor
+  patches only `spec.unschedulable` with a resource-version check.
+  Before approving either direction, confirm the target cluster and compare the
+  preview's action and verify node with the maintenance request and
+  `kubectl --context "$context" get node "$node" -o wide`. Uncordon requires
+  separate approval under default policy. Confirm maintenance is complete with
+  the owner first. Revoking the grant leaves previous cordons in place.
 - Evidence (#251) leaves the host and the cluster with a fault's event: on a
   host, a failed unit's `systemctl show` properties (no command lines), its
   last 50 journal lines and the disk usage of `/var`; in a cluster, a faulting

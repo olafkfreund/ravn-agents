@@ -52,7 +52,17 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["ravn-node-agent"]
+          {{- if .Values.metrics.agents.enabled }}
+          ports:
+            - name: metrics
+              containerPort: {{ int .Values.metrics.agents.port }}
+              protocol: TCP
+          {{- end }}
           env:
+            {{- if .Values.metrics.agents.enabled }}
+            - name: RAVN_K8S_METRICS_BIND
+              value: "0.0.0.0:{{ int .Values.metrics.agents.port }}"
+            {{- end }}
             # NODE_NAME scopes each DaemonSet pod's watch to its own node
             # (downward API) and is recorded as the event `host`.
             - name: NODE_NAME

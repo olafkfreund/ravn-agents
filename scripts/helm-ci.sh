@@ -12,6 +12,7 @@ full_values=(
   --set server.enabled=true
   --set portal.enabled=true
   --set executor.enabled=true
+  --set executor.nodeCordon=true
   --set metrics.serviceMonitor.enabled=true
   --set metrics.prometheusRule.enabled=true
   --set metrics.grafanaDashboard.enabled=true
@@ -41,11 +42,33 @@ check_profile() {
       fi
     done
   fi
+  # Schema downloads can fail transiently: retry those only, never a validation error (#311).
+  mkdir -p "$render_dir/schemas"
+  local attempt output status
+  for attempt in 1 2 3; do
+    status=0
+    output=$(kubeconform_once "$manifest" 2>&1) || status=$?
+    printf '%s\n' "$output"
+    if ((status == 0)) || ! grep -q 'failed downloading schema' <<<"$output"; then
+      return "$status"
+    fi
+    if ((attempt < 3)); then
+      printf 'Schema download failed; retrying (%d of 3)\n' "$((attempt + 1))" >&2
+      sleep 5
+    fi
+  done
+  return "$status"
+}
+
+kubeconform_once() {
   kubeconform -strict -verbose -summary -kubernetes-version "$kubernetes_version" \
+    -cache "$render_dir/schemas" \
     -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/9e592d889a893482d023f542e28d6e24e3d7303f/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
     -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/d373214d580a4891427df490c2d40f0c00a78b9a/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
-    "$manifest"
+    "$1"
 }
+
+ruby "$CHART_DIR/../../../scripts/test-executor-node-rbac.rb"
 
 check_profile default
 check_profile full "${full_values[@]}"

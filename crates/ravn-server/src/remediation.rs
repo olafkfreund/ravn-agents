@@ -1276,8 +1276,8 @@ pub(crate) mod tests {
             }
         }
         assert!(
-            checked >= 12,
-            "found {checked} templates; expected the 5 shipped and 7 examples"
+            checked >= 14,
+            "found {checked} templates; expected the 5 shipped and 9 examples"
         );
     }
 

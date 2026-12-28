@@ -296,6 +296,42 @@ mod tests {
     }
 
     #[test]
+    fn dryrun_node_actions_require_approval_in_examples_only() {
+        let node = "worker-1.eu.example";
+        for (id, action, expected) in [
+            ("alert-node-cordon", "cordon_node", "true"),
+            ("alert-node-uncordon", "uncordon_node", "false"),
+        ] {
+            let event = fixture(id);
+            for auto in [false, true] {
+                assert_eq!(test(&event, None, auto), json!({"template": null}));
+                let out = run(
+                    &repo("examples/remediation-templates"),
+                    &event,
+                    None,
+                    auto,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(out["template"]["id"], id);
+                assert_eq!(out["template"]["risk_tier"], "guarded");
+                assert_eq!(out["params"], json!({"node": node}));
+                assert_eq!(out["policy"], "approve");
+                assert_eq!(out["preconditions"], json!([]));
+                assert_eq!(out["steps"], json!([{"capability": action, "node": node}]));
+                assert_eq!(
+                    out["verify"],
+                    json!({
+                        "check": {"capability": "node_unschedulable", "node": node},
+                        "equals": expected, "timeout_s": 30
+                    })
+                );
+                assert_eq!(out["rollback"], "none");
+            }
+        }
+    }
+
+    #[test]
     fn dryrun_recovered_disk_check_is_no_proposal() {
         let tmp = tempfile::tempdir().unwrap();
         let event = tmp.path().join("disk-ok.json");

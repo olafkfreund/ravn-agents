@@ -171,6 +171,8 @@ nodeAgent:
 # Secret (key `token`) in the release namespace for initial enrollment.
 executor:
   enabled: false
+  # Grant the executor cluster-wide get/patch on Nodes for cordon and uncordon.
+  nodeCordon: false
 
   # Control plane base URL passed as RAVN_ENROLL_ENDPOINT (e.g.
   # "https://ravn-cp.example.com"). Required when executor.enabled=true.
@@ -316,7 +318,7 @@ nats:
 # ---------------------------------------------------------------------------
 # The web UI: nginx serving the built portal and proxying /api/, /auth/config,
 # /openapi.json and /ws/ to the server. Deployment and ClusterIP Service
-# ravn-portal on port 8080; no Ingress (add your own, or port-forward).
+# ravn-portal on port 8080. Set ingress.enabled for external TLS access.
 # Runs as nginx's uid 101 on a read-only root filesystem.
 portal:
   enabled: false
@@ -344,13 +346,18 @@ portal:
   podAnnotations: {}
 
 # ---------------------------------------------------------------------------
-# Monitoring (each needs server.enabled)
+# Monitoring
 # ---------------------------------------------------------------------------
 # The dashboard and rules are also plain files in the chart:
-# dashboards/ravn-control-plane.json and rules/ravn-alerts.yaml. Both assume
-# the scrape job is named "ravn-server", which the ServiceMonitor gives (the
-# Service's name). With your own scrape config, name the job ravn-server.
+# dashboards/ravn-control-plane.json and rules/ravn-alerts.yaml. Their
+# queries use the default Service-based job names for the server and agents.
 metrics:
+  agents:
+    # Expose the enabled Kubernetes agents on individual ClusterIP Services.
+    enabled: false
+    port: 9090
+    serviceMonitor:
+      enabled: false
   serviceMonitor:
     # Prometheus Operator ServiceMonitor for /metrics (needs its CRD).
     enabled: false
@@ -361,7 +368,7 @@ metrics:
   grafanaDashboard:
     # ConfigMap labelled grafana_dashboard: "1" for the Grafana sidecar.
     enabled: false
-  # Extra labels on the three objects, for Prometheus or Grafana selectors.
+  # Extra labels on monitors, rules and dashboards, for Prometheus or Grafana selectors.
   labels: {}
 
 # ---------------------------------------------------------------------------
@@ -388,3 +395,30 @@ containerSecurityContext:
   readOnlyRootFilesystem: true
   capabilities:
     drop: ["ALL"]
+
+# Browser access through an installed TLS-terminating Ingress controller.
+ingress:
+  enabled: false
+  ingressClassName: ""
+  hosts: []
+  tls:
+    secretName: ""
+
+# Standard networking.k8s.io/v1 peers and rules. See docs/kubernetes-install.md.
+networkPolicy:
+  enabled: false
+  ingressControllerPeers: []
+  prometheusPeers: []
+  extraAgentPeers: []
+  dnsPeers:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: kube-system}
+      podSelector:
+        matchLabels: {k8s-app: kube-dns}
+  kubeApiEgress: []
+  postgresEgress: []
+  serverExtraEgress: []
+  controllerExtraEgress: []
+  nodeAgentExtraEgress: []
+  executorExtraEgress: []
+  portalExtraEgress: []

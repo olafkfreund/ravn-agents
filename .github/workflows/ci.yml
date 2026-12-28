@@ -74,6 +74,10 @@ jobs:
           kubeconform -v
           promtool --version
           ./scripts/helm-ci.sh
+          bash scripts/test-helm-networking.sh "$RUNNER_TEMP/networking.yaml"
+          kubeconform -strict -summary -kubernetes-version 1.34.0 \
+            -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/9e592d889a893482d023f542e28d6e24e3d7303f/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
+            "$RUNNER_TEMP/networking.yaml"
 
   e2e-smoke:
     name: e2e smoke (docker compose)

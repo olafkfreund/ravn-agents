@@ -43,6 +43,8 @@ tracing-subscriber.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+axum = "0.8"
+prometheus = { version = "0.13", default-features = false }
 async-nats = "0.38"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 futures-util = "0.3"

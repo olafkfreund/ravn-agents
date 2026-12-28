@@ -24,15 +24,15 @@
 //! - `ScaleDeployment` → `deployments/get` and `deployments/scale` `get,patch`.
 //! - `DeploymentState` → `deployments/get` (read-only).
 //!
-//! The executor's ServiceAccount is bound only to the namespaces it operates
-//! in; it never holds cluster-admin.
+//! Node scheduling is a separate cluster-wide opt-in: `CordonNode` and
+//! `UncordonNode` need `nodes/get,patch`; `NodeUnschedulable` needs `nodes/get`.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
 use k8s_openapi::api::autoscaling::v1::Scale;
-use k8s_openapi::api::core::v1::{Pod, PodTemplateSpec};
+use k8s_openapi::api::core::v1::{Node, Pod, PodTemplateSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{DeleteParams, ListParams, Patch, PatchParams, Preconditions};
 use kube::{Api, Client};
@@ -472,6 +472,40 @@ impl KubeExecutor {
         Ok(Some(deployment_state(&d).to_string()))
     }
 
+    async fn node_unschedulable(
+        &self,
+        node: &str,
+        desired: Option<bool>,
+    ) -> Result<Option<String>, ExecError> {
+        if !ravn_core::is_valid_k8s_subdomain(node) {
+            return Err(ExecError(format!("invalid Kubernetes node: {node:?}")));
+        }
+        let api = Api::<Node>::all(self.client.clone());
+        let current = api
+            .get(node)
+            .await
+            .map_err(|e| ExecError(format!("reading node {node}: {e}")))?;
+        let unschedulable = current.spec.and_then(|s| s.unschedulable).unwrap_or(false);
+        let Some(desired) = desired else {
+            return Ok(Some(unschedulable.to_string()));
+        };
+        if desired != unschedulable {
+            let rv = current
+                .metadata
+                .resource_version
+                .filter(|version| !version.is_empty())
+                .ok_or_else(|| ExecError(format!("node {node} has no resourceVersion")))?;
+            let patch = serde_json::json!({
+                "metadata": { "resourceVersion": rv },
+                "spec": { "unschedulable": desired },
+            });
+            api.patch(node, &PatchParams::default(), &Patch::Merge(&patch))
+                .await
+                .map_err(|e| ExecError(format!("patching node {node}: {e}")))?;
+        }
+        Ok(None)
+    }
+
     async fn pod_state(
         &self,
         namespace: &str,
@@ -537,6 +571,11 @@ impl CapabilityExecutor for KubeExecutor {
                     namespace,
                     deployment,
                 } => self.deployment_state(namespace, deployment).await,
+                Capability::CordonNode { node } => self.node_unschedulable(node, Some(true)).await,
+                Capability::UncordonNode { node } => {
+                    self.node_unschedulable(node, Some(false)).await
+                }
+                Capability::NodeUnschedulable { node } => self.node_unschedulable(node, None).await,
                 // Host capabilities — not this executor's concern.
                 Capability::ResetFailed { .. }
                 | Capability::RestartUnit { .. }
@@ -626,6 +665,145 @@ mod tests {
                 ActionStatus::Rejected
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    use http::{Method, Request, Response};
+    use kube::client::Body;
+    use serde_json::json;
+    use std::convert::Infallible;
+    use std::sync::Arc;
+
+    const NODE: &str = "worker-1.eu.example";
+
+    #[tokio::test]
+    async fn node_scheduling_transitions_and_no_ops() {
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let seen = methods.clone();
+        let state = Arc::new(Mutex::new(json!({
+            "metadata": {"name": NODE, "resourceVersion": "1"}, "spec": {}
+        })));
+        let svc = tower::service_fn(move |req: Request<Body>| {
+            let state = state.clone();
+            let seen = seen.clone();
+            async move {
+                assert_eq!(req.uri().path(), "/api/v1/nodes/worker-1.eu.example");
+                let method = req.method().clone();
+                seen.lock().unwrap().push(method.clone());
+                let (parts, body) = req.into_parts();
+                let bytes = body.collect_bytes().await.unwrap();
+                let mut node = state.lock().unwrap();
+                match method {
+                    Method::GET => assert!(bytes.is_empty()),
+                    Method::PATCH => {
+                        assert_eq!(
+                            parts.headers["content-type"],
+                            "application/merge-patch+json"
+                        );
+                        let patch: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        let (version, flag, next) =
+                            match node["metadata"]["resourceVersion"].as_str().unwrap() {
+                                "1" => ("1", true, "2"),
+                                "2" => ("2", false, "3"),
+                                rv => panic!("unexpected patch at version {rv}"),
+                            };
+                        assert_eq!(
+                            patch,
+                            json!({"metadata": {"resourceVersion": version}, "spec": {"unschedulable": flag}})
+                        );
+                        node["metadata"]["resourceVersion"] = next.into();
+                        node["spec"] = patch["spec"].clone();
+                    }
+                    other => panic!("unexpected method {other}"),
+                }
+                Ok::<_, Infallible>(Response::new(Body::from(node.to_string().into_bytes())))
+            }
+        });
+        let executor = KubeExecutor::new(Client::new(svc, "default"));
+        for cap in [
+            Capability::CordonNode {
+                node: "a..b".into(),
+            },
+            Capability::UncordonNode {
+                node: "a..b".into(),
+            },
+            Capability::NodeUnschedulable {
+                node: "a..b".into(),
+            },
+        ] {
+            assert!(executor.run(&cap).await.is_err());
+        }
+        assert!(methods.lock().unwrap().is_empty());
+        let check = Capability::NodeUnschedulable { node: NODE.into() };
+        let cordon = Capability::CordonNode { node: NODE.into() };
+        let uncordon = Capability::UncordonNode { node: NODE.into() };
+        let mutation = [Method::GET, Method::PATCH];
+        let read = [Method::GET];
+        for (action, expected, requests) in [
+            (&cordon, "true", mutation.as_slice()),
+            (&cordon, "true", read.as_slice()),
+            (&uncordon, "false", mutation.as_slice()),
+            (&uncordon, "false", read.as_slice()),
+        ] {
+            assert_eq!(executor.run(action).await.unwrap(), None);
+            assert_eq!(std::mem::take(&mut *methods.lock().unwrap()), requests);
+            assert_eq!(
+                executor.run(&check).await.unwrap().as_deref(),
+                Some(expected)
+            );
+            assert_eq!(std::mem::take(&mut *methods.lock().unwrap()), read);
+        }
+    }
+
+    #[tokio::test]
+    async fn node_api_errors_and_missing_version_fail_closed() {
+        for (method, status, reason) in [
+            (Method::GET, 403, "Forbidden"),
+            (Method::GET, 404, "NotFound"),
+            (Method::PATCH, 403, "Forbidden"),
+            (Method::PATCH, 409, "Conflict"),
+            (Method::GET, 200, "no resourceVersion"),
+        ] {
+            let failing_method = method.clone();
+            let svc = tower::service_fn(move |req: Request<Body>| {
+                let (code, body) = if req.method() == failing_method {
+                    if status == 200 {
+                        (200, json!({"metadata": {"name": NODE}}))
+                    } else {
+                        (
+                            status,
+                            json!({"status":"Failure", "message":reason, "reason":reason, "code":status}),
+                        )
+                    }
+                } else {
+                    assert_eq!(req.method(), Method::GET);
+                    (
+                        200,
+                        json!({"metadata": {"name": NODE, "resourceVersion":"1"}}),
+                    )
+                };
+                async move {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(code)
+                            .body(Body::from(body.to_string().into_bytes()))
+                            .unwrap(),
+                    )
+                }
+            });
+            let executor = KubeExecutor::new(Client::new(svc, "default"));
+            let err = executor
+                .run(&Capability::CordonNode { node: NODE.into() })
+                .await
+                .unwrap_err();
+            assert!(err.0.contains(reason), "{err}");
+            if method == Method::GET && status != 200 {
+                let err = executor
+                    .run(&Capability::NodeUnschedulable { node: NODE.into() })
+                    .await
+                    .unwrap_err();
+                assert!(err.0.contains(reason), "{err}");
+            }
         }
     }
 

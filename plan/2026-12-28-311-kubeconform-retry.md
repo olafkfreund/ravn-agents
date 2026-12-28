@@ -58,4 +58,7 @@ None yet.
 
 ## Evidence
 
+- 1: `nix shell nixpkgs#kubeconform nixpkgs#kubernetes-helm -c bash scripts/helm-ci.sh` → default 9 valid, full 25 valid, 0 errors; `promtool check rules deploy/helm/ravn/rules/ravn-alerts.yaml` → SUCCESS: 12 rules; `shellcheck scripts/helm-ci.sh` → clean
+- O1: `kubeconform -strict` on a ConfigMap with an unknown field → output has no `failed downloading schema` (count 0), so it fails without a retry; download retries are proven by the PR's helm-ci job
+
 ## Review triage

@@ -86,6 +86,21 @@ Upgrade the actuator and relay before installing the example, check the tap's fi
   `kubectl --context "$context" get node "$node" -o wide`. Uncordon requires
   separate approval under default policy. Confirm maintenance is complete with
   the owner first. Revoking the grant leaves previous cordons in place.
+- **Node drain** has an independent default-off ClusterRole. Upgrade the
+  executor before loading the dangerous template. Enable `executor.nodeDrain`
+  for the Helm executor and chart-managed ServiceAccount, or apply
+  `k8s/rbac/optional/executor-node-drain.yaml` for the raw executor. These
+  bind the release namespace's `ravn-executor` and `ravn-system/ravn-k8s-executor`
+  respectively. Set the Helm flag to false or delete the raw manifest to revoke.
+  Node GET is a separate prerequisite. The grant exposes pod specs and allows
+  cluster-wide eviction requests. RBAC cannot enforce the executor's node
+  selector, deadline or human approval. Kubernetes admission enforces PDBs.
+  One signed command covers up to 32 pods and 120 seconds, preserves 1–60
+  seconds of native grace, and stops on 429. A retry requires fresh approval.
+  Inspect acknowledged evictions, skipped workloads, refusals and any
+  unconfirmed UID before maintenance. Skipped pods may retain local data.
+  Separately approved uncordon restores scheduling only. Revocation cannot
+  undo an admitted eviction or recover emptyDir data.
 - Evidence (#251) leaves the host and the cluster with a fault's event: on a
   host, a failed unit's `systemctl show` properties (no command lines), its
   last 50 journal lines and the disk usage of `/var`; in a cluster, a faulting

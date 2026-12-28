@@ -112,6 +112,12 @@ pub enum Capability {
 
     /// Prevent new workload scheduling on the named node.
     CordonNode { node: String },
+    /// Evict a bounded inventory from an already cordoned node.
+    DrainNode {
+        node: String,
+        #[serde(default)]
+        allow_empty_dir: bool,
+    },
     /// Restore scheduling on the named node.
     UncordonNode { node: String },
     /// Read the named node's scheduling flag for a precondition or verification.
@@ -252,7 +258,7 @@ impl Capability {
             | Capability::ReloadUnit { .. }
             | Capability::CordonNode { .. }
             | Capability::UncordonNode { .. } => RiskTier::Guarded,
-            Capability::VacuumJournal { .. } => RiskTier::Dangerous,
+            Capability::DrainNode { .. } | Capability::VacuumJournal { .. } => RiskTier::Dangerous,
         }
     }
 
@@ -268,6 +274,13 @@ impl Capability {
             }
         };
         let resolved = match self {
+            Capability::DrainNode {
+                node,
+                allow_empty_dir,
+            } => Capability::DrainNode {
+                node: resolve_node(node)?,
+                allow_empty_dir: *allow_empty_dir,
+            },
             Capability::CordonNode { node } => Capability::CordonNode {
                 node: resolve_node(node)?,
             },
@@ -759,14 +772,63 @@ impl Template {
                 )
                 .map_err(|_| TemplateError::InvalidRollback)?;
         }
+        if let Some((node, _)) = drain_shape(
+            self.risk_tier,
+            &self.preconditions,
+            &self.steps,
+            self.verify.as_ref(),
+            &self.rollback,
+        )? {
+            if placeholders_in_str(node).is_empty() && !is_valid_k8s_subdomain(node) {
+                return Err(TemplateError::InvalidDrain);
+            }
+        }
         Ok(())
     }
+}
+
+fn drain_shape<'a>(
+    tier: RiskTier,
+    preconditions: &[Condition],
+    steps: &'a [Capability],
+    verify: Option<&Verify>,
+    rollback: &Rollback,
+) -> Result<Option<(&'a str, bool)>, TemplateError> {
+    let drain = |cap: &Capability| matches!(cap, Capability::DrainNode { .. });
+    if preconditions.iter().any(|c| drain(&c.check)) || verify.is_some_and(|v| drain(&v.check)) {
+        return Err(TemplateError::NonReadOnlyCheck);
+    }
+    if !steps.iter().any(drain) {
+        return Ok(None);
+    }
+    if let (
+        [Capability::DrainNode {
+            node,
+            allow_empty_dir,
+        }],
+        [Condition {
+            check: Capability::NodeUnschedulable { node: checked },
+            equals,
+        }],
+    ) = (steps, preconditions)
+    {
+        if tier == RiskTier::Dangerous
+            && node == checked
+            && equals == "true"
+            && verify.is_none()
+            && rollback == &Rollback::None
+        {
+            return Ok(Some((node, *allow_empty_dir)));
+        }
+    }
+    Err(TemplateError::InvalidDrain)
 }
 
 /// Why a [`Template`] failed validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TemplateError {
     InvalidRollback,
+    InvalidDrain,
     BadMatcher(String),
     CleanupShape,
     /// A `{{name}}` placeholder referenced a parameter the template didn't declare.
@@ -788,6 +850,7 @@ impl std::fmt::Display for TemplateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TemplateError::InvalidRollback => RenderError::InvalidRollback.fmt(f),
+            TemplateError::InvalidDrain => f.write_str("drain requires a sole dangerous step, same-node cordon check, no verify and no rollback"),
             TemplateError::CleanupShape => {
                 f.write_str("cleanup_tmp requires one step, no checks and no rollback")
             }
@@ -966,7 +1029,8 @@ fn placeholders_in_capability(cap: &Capability) -> Vec<String> {
         Capability::NixRollback
         | Capability::VacuumJournal { .. }
         | Capability::CleanupTmp { .. } => Vec::new(),
-        Capability::CordonNode { node }
+        Capability::DrainNode { node, .. }
+        | Capability::CordonNode { node }
         | Capability::UncordonNode { node }
         | Capability::NodeUnschedulable { node } => placeholders_in_str(node),
         // K8s capabilities — collect from all string fields.
@@ -1079,6 +1143,17 @@ pub struct CommandEnvelope {
 }
 
 impl CommandEnvelope {
+    /// Extract the sole permitted drain operation after verifying the command signature.
+    pub fn validated_drain(&self) -> Result<Option<(&str, bool)>, TemplateError> {
+        drain_shape(
+            self.risk_tier,
+            &self.preconditions,
+            &self.steps,
+            self.verify.as_ref(),
+            &self.rollback,
+        )
+    }
+
     /// The exact, deterministic bytes that get signed and verified — every field
     /// except `sig`. Stable across runs: struct fields serialize in declaration
     /// order and the only maps involved are sorted `BTreeMap`s.
@@ -1234,6 +1309,13 @@ pub struct RemediationRecord {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn drain_capability_wire_tag() {
+        let cap: Capability =
+            serde_json::from_str(r#"{"capability":"drain_node","node":"worker.test"}"#).unwrap();
+        assert_eq!(serde_json::to_value(cap).unwrap()["allow_empty_dir"], false);
+    }
+
     use super::*;
 
     #[test]
@@ -1241,6 +1323,44 @@ mod tests {
         let wire = serde_json::json!({"previous_revision":{"namespace":"test","deployment":"web"}});
         let policy: Rollback = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(serde_json::to_value(policy).unwrap(), wire);
+    }
+
+    #[test]
+    fn drain_template_requires_same_target_and_dangerous_shape() {
+        let mut tpl = floor_template("dangerous", "capability='drain_node'\nnode='worker.test'");
+        assert!(tpl.validate().is_err());
+        tpl.preconditions.push(Condition {
+            check: Capability::NodeUnschedulable {
+                node: "worker.test".into(),
+            },
+            equals: "true".into(),
+        });
+        tpl.validate().unwrap();
+        let drain = tpl.steps[0].clone();
+        for change in 0..8 {
+            let mut t = tpl.clone();
+            match change {
+                0 => t.risk_tier = RiskTier::Guarded,
+                1 => t.preconditions[0].equals = "false".into(),
+                2 => {
+                    t.preconditions[0].check = Capability::NodeUnschedulable {
+                        node: "other".into(),
+                    }
+                }
+                3 => t.steps.push(drain.clone()),
+                4 => {
+                    t.verify = Some(Verify {
+                        check: drain.clone(),
+                        equals: "true".into(),
+                        timeout_s: 1,
+                    })
+                }
+                5 => t.rollback = Rollback::NixGeneration,
+                6 => t.preconditions[0].check = drain.clone(),
+                _ => t.preconditions.push(t.preconditions[0].clone()),
+            }
+            assert!(t.validate().is_err());
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ services:
     environment:
       RAVN_INSECURE_NO_AUTH: ""
       RAVN_ADMIN_TOKEN: ${E2E_ADMIN_TOKEN}
+      RAVN_ALERT_TOKEN: ${E2E_ALERT_TOKEN:-}
       RAVN_ENROLL_TOKEN: ${E2E_ENROLL_TOKEN}
       RAVN_CA_CERT: /pki/ca.crt
       RAVN_CA_KEY: /pki/ca.key
@@ -18,4 +19,4 @@ services:
     volumes:
       - ${E2E_PKI}:/pki:ro
       # The image does not ship the remediation templates.
-      - ${E2E_TEMPLATES}:/templates:ro
+      - ${E2E_TEMPLATES:-./templates}:/templates:ro

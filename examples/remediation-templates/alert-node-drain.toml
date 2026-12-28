@@ -1,0 +1,21 @@
+id = "alert-node-drain"
+version = 1
+title = "Drain eligible pods from the cordoned Kubernetes node"
+risk_tier = "dangerous"
+rollback = "none"
+
+[match]
+source = "alert"
+conditions = { "payload.labels.alertname" = "NodeDrainRequested" }
+
+[parameters]
+node = { type = "string", from = "payload.labels.node" }
+
+[[preconditions]]
+check = { capability = "node_unschedulable", node = "{{node}}" }
+equals = "true"
+
+[[steps]]
+capability = "drain_node"
+node = "{{node}}"
+allow_empty_dir = false

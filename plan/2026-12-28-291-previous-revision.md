@@ -152,6 +152,7 @@ The expected red reaches approval and reports the step 1 rejection before failin
 - 6: `E2E_CLUSTER=ravn291-e2e E2E_PROJECT=ravn291 E2E_IMAGE=ravn291-k8s:e2e bash scripts/e2e-k8s.sh` → exit 0. recovery-applied: `failed`, verify failed and the final template hash equals the pinned original (`1e2dd0af…`). recovery-competing: `frozen`, the competing rollout is kept (final `3d0530fd…`, not the original `8047041f…`). relative-scale: `requested 5 replicas exceeds per-step limit 4 from 2`. Chart acceptance PASS (manager, k3d)
 - 5: `DATABASE_URL=<disposable Postgres 17> cargo test --locked -p ravn-server transitions_keep_the_first_result -- --ignored` → 1 passed; `cargo test -p ravn-server -- --ignored` → 113 passed (manager)
 - 6: after merging main (#290 cleanup_tmp; `cleanup_root` now takes `&Rollback` because #291 made `Rollback` non-Copy), `cargo test --workspace` → 753 passed, 0 failed; `cargo test -p ravn-server -- --ignored` on Postgres 17 → 113 passed (manager)
+- 6: after merging main (#289 drain; Codex resolved the 12 hunks keeping both features, manager-verified), `E2E_DRAIN=1 bash scripts/e2e-k8s.sh` → exit 0: recovery-applied `failed` and restored, recovery-competing `frozen`, relative-scale refused (5 > limit 4 from 2), drain blocked by PDB then succeeded (`evicted=1 skipped=2`), uncordon succeeded, `PASS: real PDB refusal, freshly approved drain, separate uncordon and grant revocation`; `cargo test --workspace` → 762 passed (manager, k3d)
 
 ## Review triage
 

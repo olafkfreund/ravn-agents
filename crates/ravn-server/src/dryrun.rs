@@ -265,6 +265,44 @@ mod tests {
     }
 
     #[test]
+    fn dryrun_drain_requires_mapped_opt_in_and_human_approval() {
+        let event = fixture("alert-node-drain");
+        let examples = repo("examples/remediation-templates");
+        let node = "worker-1.eu.example";
+        assert_eq!(test(&event, None, true), json!({"template":null}));
+        let out = run(&examples, &event, None, true, None).unwrap();
+        assert_eq!(out["template"]["id"], "alert-node-drain");
+        assert_eq!(out["template"]["risk_tier"], "dangerous");
+        assert_eq!(out["policy"], "approve");
+        assert_eq!(out["params"], json!({"node":node}));
+        assert_eq!(
+            out["preconditions"],
+            json!([{"check":{"capability":"node_unschedulable","node":node},"equals":"true"}])
+        );
+        assert_eq!(
+            out["steps"],
+            json!([{"capability":"drain_node","node":node,"allow_empty_dir":false}])
+        );
+        assert!(out["verify"].is_null());
+        assert_eq!(out["rollback"], "none");
+        let original: Value = serde_json::from_slice(&std::fs::read(event).unwrap()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("event.json");
+        for (field, value) in [
+            ("/agent_id", "00000000-0000-0000-0000-000000000000"),
+            ("/payload/labels/ravn_remediate", "false"),
+        ] {
+            let mut event = original.clone();
+            *event.pointer_mut(field).unwrap() = json!(value);
+            std::fs::write(&path, event.to_string()).unwrap();
+            assert_eq!(
+                run(&examples, &path, None, true, None).unwrap(),
+                json!({"template":null})
+            );
+        }
+    }
+
+    #[test]
     fn dryrun_recovered_disk_check_is_no_proposal() {
         let tmp = tempfile::tempdir().unwrap();
         let event = tmp.path().join("disk-ok.json");

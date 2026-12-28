@@ -300,6 +300,7 @@ rollback. The database and TLS Secret are operator-owned.
 | `nodeAgent.tolerations` | DaemonSet tolerations | tolerate all taints |
 | `controller.podLogs` | Grant `get` on `pods/log`: previous-log evidence, and the log scraper starts emitting log-line events | `false` |
 | `executor.enabled` | Deploy the supervised remediation executor | `false` |
+| `executor.nodeDrain` | Grant cluster-wide pod inventory and eviction through admission | `false` |
 | `executor.nodeCordon` | Grant the executor cluster-wide `get` and `patch` on Nodes | `false` |
 | `namespace.create` | Have the chart manage the Namespace object | `false` |
 | `imagePullSecrets` | Image pull secrets | `[]` |
@@ -538,6 +539,52 @@ and leaves existing pods running. When the maintenance owner confirms that
 scheduling may resume, request and approve the companion uncordon on the
 same node. Each direction requires its own approval under default policy.
 Revoking RBAC leaves any existing cordon in place.
+
+### Enable node drain
+
+Upgrade the in-cluster executor first. Then enable node GET (the cordon grant
+above or a separately managed reader) and the independent drain grant. It
+permits listing core Pods and creating `pods/eviction` across **all namespaces**.
+
+- With Helm, set `executor.enabled=true`, `serviceAccount.create=true` and
+  `executor.nodeDrain=true` on upgrade. The release-prefixed binding grants
+  `ravn-executor` in the release namespace access. Set `executor.nodeDrain=false`
+  on upgrade to revoke it.
+- With raw manifests, run `kubectl apply -f k8s/rbac/optional/executor-node-drain.yaml`.
+  The binding grants access to `ravn-system/ravn-k8s-executor`. Revoke it
+  with `kubectl delete -f k8s/rbac/optional/executor-node-drain.yaml`.
+
+Load the optional `alert-node-drain.toml` example. Cordon the intended node
+first. Send a `NodeDrainRequested` alert with `ravn_remediate="true"`, a
+`host` mapped to the enrolled executor and the exact `node` name. Compare
+the precondition and drain target with the maintenance request. Each drain
+requires human approval, including when automatic remediation is enabled.
+
+The executor freezes one inventory of at most 32 pods, including exclusions.
+It skips mirror pods, DaemonSet pods, terminal pods, pods with emptyDir
+(including memory-backed volumes) and pods without a controller. An explicitly
+approved template with the literal `allow_empty_dir=true` permits losing that
+data. Already-terminating eligible pods are observed until their UID leaves.
+Every other eligible pod must have 1–60 seconds native termination grace
+(default 30). Inventory overflow or unsupported grace stops the command before
+the first eviction. Each admission uses the observed UID and resource version.
+
+One deadline covers all reads, evictions and waits, up to 120 seconds and
+ending at least one second before signed expiry. The executor rechecks cordon
+before each eviction and at completion. A 429 stops immediately. Inspect the
+API reason, recover capacity or wait for throttling to clear, then request and
+approve a fresh command. A timeout or transport error can leave one
+`unconfirmed_uid`. Inspect that pod before retrying, as admission may already
+have happened.
+
+Read `evicted` as acknowledged evictions, including on failure. `skipped`
+counts original exclusions and candidates confirmed already gone after a 404.
+`blocked` counts individual refusals. Unattempted work, terminating waits and
+uncertain writes add nothing to these counts. Success requires a final check
+that all original eligible UIDs have gone and no new eligible pod is present.
+Inspect skipped workloads and local data before taking the node down. A
+separately approved uncordon resumes scheduling. Evicted pods and lost data
+cannot be restored by uncordon or by revoking the grant.
 
 ## Raw manifests (kubectl apply)
 

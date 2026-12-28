@@ -209,4 +209,37 @@ subjects:
     name: ravn-executor
     namespace: {{ .Release.Namespace }}
 {{- end }}
+{{- if .Values.executor.nodeDrain }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "ravn.fullname" . }}-executor-node-drain
+  labels:
+    {{- include "ravn.labels" . | nindent 4 }}
+    app.kubernetes.io/component: executor
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods/eviction"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "ravn.fullname" . }}-executor-node-drain
+  labels:
+    {{- include "ravn.labels" . | nindent 4 }}
+    app.kubernetes.io/component: executor
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "ravn.fullname" . }}-executor-node-drain
+subjects:
+  - kind: ServiceAccount
+    name: ravn-executor
+    namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- end }}

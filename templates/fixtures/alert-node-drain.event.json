@@ -1,0 +1,23 @@
+{
+  "id": "019ed289-1000-7000-8000-000000000001",
+  "occurred_at": "2026-12-28T12:01:00Z",
+  "observed_at": "2026-12-28T12:01:00Z",
+  "agent_id": "019ed289-0000-7000-8000-0000000000aa",
+  "host": "maintenance-cluster",
+  "severity": "notice",
+  "title": "NodeDrainRequested",
+  "category_hints": [],
+  "payload": {
+    "kind": "alert",
+    "alertname": "NodeDrainRequested",
+    "status": "firing",
+    "fingerprint": "alert-node-drain",
+    "labels": {
+      "alertname": "NodeDrainRequested",
+      "ravn_remediate": "true",
+      "host": "maintenance-cluster",
+      "node": "worker-1.eu.example"
+    },
+    "starts_at": "2026-12-28T12:01:00Z"
+  }
+}

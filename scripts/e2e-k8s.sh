@@ -32,7 +32,25 @@ AGENT_ID="$(cat /proc/sys/kernel/random/uuid)"
 
 # Throwaway CA and tokens for this run. Exported before the trap: compose needs
 # them to tear the stack down too.
-E2E_PKI="$(mktemp -d)"
+scratch=$(mktemp -d)
+E2E_PKI="$scratch/pki"
+mkdir "$E2E_PKI"
+export KUBECONFIG="$scratch/kubeconfig"
+E2E_TEMPLATES="$HERE/templates"
+E2E_ALERT_TOKEN=""
+cluster_args=()
+executor_host=ravn-dev
+controller_host=ravn-e2e
+if [[ ${E2E_DRAIN:-0} == 1 ]]; then
+  E2E_ALERT_TOKEN=$(openssl rand -hex 24)
+  executor_host=$CLUSTER
+  controller_host=$CLUSTER
+  E2E_TEMPLATES="$scratch/templates"
+  mkdir "$E2E_TEMPLATES"
+  cp templates/*.toml examples/remediation-templates/alert-node-{drain,uncordon}.toml "$E2E_TEMPLATES/"
+  cluster_args=(--agents 1 --k3s-arg '--node-taint=ravn-drain-test=true:NoSchedule@agent:0')
+fi
+export E2E_TEMPLATES E2E_ALERT_TOKEN
 E2E_ADMIN_TOKEN="$(openssl rand -hex 24)"
 E2E_ENROLL_TOKEN="$(openssl rand -hex 24)"
 E2E_AGENT_ID="$AGENT_ID"
@@ -67,6 +85,7 @@ api() {
 }
 
 forward_pid=""
+cluster_created=""
 cluster_ready=""
 cleanup() {
   local status=$?
@@ -83,9 +102,9 @@ cleanup() {
   fi
   if [[ -n $forward_pid ]]; then kill "$forward_pid" 2>/dev/null || true; fi
   log "cleanup"
-  k3d cluster delete "$CLUSTER" >/dev/null 2>&1 || true
+  if [[ -n $cluster_created ]]; then k3d cluster delete "$CLUSTER" >/dev/null 2>&1 || true; fi
   $COMPOSE down -v >/dev/null 2>&1 || true
-  rm -rf "$E2E_PKI"
+  rm -rf "$scratch"
 }
 trap cleanup EXIT
 
@@ -112,9 +131,10 @@ done
 log "control plane healthy"
 
 log "create k3d cluster '$CLUSTER' on docker network '$NETWORK'"
-k3d cluster create "$CLUSTER" --network "$NETWORK" --wait --timeout 150s
-export KUBECONFIG
-KUBECONFIG="$(k3d kubeconfig write "$CLUSTER")"
+k3d cluster create "$CLUSTER" --network "$NETWORK" --wait --timeout 150s \
+  --kubeconfig-update-default=false --kubeconfig-switch-context=false "${cluster_args[@]}"
+cluster_created=1
+k3d kubeconfig get "$CLUSTER" > "$KUBECONFIG"
 cluster_ready=1
 
 log "import controller image into the cluster"
@@ -160,7 +180,7 @@ spec:
           command: ["ravn-controller"]
           env:
             - { name: NATS_URL, value: "nats://nats:4222" }
-            - { name: RAVN_CLUSTER, value: "ravn-e2e" }
+            - { name: RAVN_CLUSTER, value: "${controller_host}" }
             - { name: RAVN_CONTROLLER_ID, value: "${AGENT_ID}" }
             - { name: RAVN_BUFFER_PATH, value: "/var/lib/ravn/outbox.db" }
             - { name: RAVN_LOG, value: "info" }
@@ -225,7 +245,8 @@ log "deploy the executor (from the raw manifests, enrolling with its own ID)"
 kubectl apply -f k8s/rbac/executor-rbac.yaml
 kubectl -n ravn-system create secret generic ravn-executor-enroll \
   --from-literal=token="$E2E_ENROLL_TOKEN"
-sed -e "s|ravn-k8s:latest|${IMAGE}|" \
+sed -e "s|value: \"ravn-dev\"|value: \"${executor_host}\"|" \
+  -e "s|ravn-k8s:latest|${IMAGE}|" \
   -e "s|REPLACE-WITH-CLUSTER-UUID|${AGENT_ID}|" \
   -e "s|http://REPLACE-WITH-CONTROL-PLANE:8080|http://control-plane:8080|" \
   k8s/rbac/executor-deployment.yaml | kubectl apply -f -
@@ -320,6 +341,166 @@ old_gone() { ! kubectl -n ravn-test get pod "$old_pod" >/dev/null 2>&1; }
 wait_for "$old_pod was not deleted" old_gone
 
 log "PASS: K8s controller -> control plane -> Postgres, and the executor healed $old_pod"
+
+if [[ ${E2E_DRAIN:-0} == 1 ]]; then
+  worker="k3d-${CLUSTER}-agent-0"
+  server="k3d-${CLUSTER}-server-0"
+  kt() { kubectl -n ravn-test "$@"; }
+  can_evict() {
+    local answer rc=0
+    answer=$(kubectl auth can-i create pods --subresource=eviction -n ravn-test \
+      --as=system:serviceaccount:ravn-system:ravn-k8s-executor) || rc=$?
+    case "$rc/$answer" in
+      0/yes|1/no) log "executor create pods/eviction: $answer";;
+      *) fail "authorization probe failed (exit $rc, response '$answer')";;
+    esac
+    [[ $answer == "$1" ]]
+  }
+  kubectl -n ravn-system get pods -l app.kubernetes.io/name=ravn-k8s-executor -o json |
+    jq -e --arg server "$server" '.items | length == 1 and all(.[];
+      .spec.serviceAccountName == "ravn-k8s-executor" and .spec.nodeName == $server)' >/dev/null
+  can_evict no || fail "executor unexpectedly authorized before optional RBAC"
+  kubectl apply -f k8s/rbac/optional/executor-node-cordon.yaml
+  can_evict no || fail "cordon grant allows eviction"
+  if [[ ${E2E_DRAIN_WITHHOLD_GRANT:-0} == 1 ]]; then
+    can_evict yes || fail "positive permission assertion denied with drain grant withheld"
+  else
+    kubectl apply -f k8s/rbac/optional/executor-node-drain.yaml
+    wait_for "executor cannot create pods/eviction after grant" can_evict yes
+  fi
+
+  # Only the worker has this capacity label initially. Add it to the server
+  # after cordon so a second replica can become Ready without a rollout.
+  kubectl label node "$worker" ravn-drain-capacity=yes
+  kt apply -f - <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: drain-protected}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: drain-protected}}
+  template:
+    metadata: {labels: {app: drain-protected}}
+    spec:
+      nodeSelector: {ravn-drain-capacity: "yes"}
+      tolerations: [{key: ravn-drain-test, operator: Exists, effect: NoSchedule}]
+      terminationGracePeriodSeconds: 1
+      containers: [{name: app, image: "busybox:1.36", command: ["sleep", "3600"]}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: drain-protected}
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: drain-protected}}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: drain-daemon}
+spec:
+  selector: {matchLabels: {app: drain-daemon}}
+  template:
+    metadata: {labels: {app: drain-daemon}}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: "$worker"}
+      tolerations: [{key: ravn-drain-test, operator: Exists, effect: NoSchedule}]
+      containers: [{name: daemon, image: "busybox:1.36", command: ["sleep", "3600"]}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: drain-local}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: drain-local}}
+  template:
+    metadata: {labels: {app: drain-local}}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: "$worker"}
+      tolerations: [{key: ravn-drain-test, operator: Exists, effect: NoSchedule}]
+      volumes: [{name: scratch, emptyDir: {}}]
+      containers:
+        - name: local
+          image: busybox:1.36
+          command: ["sleep", "3600"]
+          volumeMounts: [{name: scratch, mountPath: /scratch}]
+YAML
+  for fixture in deploy/drain-protected ds/drain-daemon deploy/drain-local; do
+    kt rollout status "$fixture" --timeout=150s
+  done
+  worker_uid() {
+    kt get pods -l "app=$1" --field-selector "spec.nodeName=$worker" -o json |
+      jq -er '.items | select(length == 1) | .[0] | select(.metadata.deletionTimestamp == null
+        and any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .metadata.uid'
+  }
+  protected=$(worker_uid drain-protected)
+  daemon=$(worker_uid drain-daemon)
+  local_uid=$(worker_uid drain-local)
+  check_skips() {
+    [[ $(worker_uid drain-daemon) == "$daemon" && $(worker_uid drain-local) == "$local_uid" ]]
+  }
+  uid_gone() {
+    kt get pods -o json | jq -e --arg uid "$protected" 'all(.items[]; .metadata.uid != $uid)' >/dev/null
+  }
+  # shellcheck disable=SC2329 # Called through wait_for.
+  pdb_observed() {
+    kt get pdb drain-protected -o json | jq -e --argjson healthy "$1" --argjson allowed "$2" '
+      .status.observedGeneration == .metadata.generation and .status.currentHealthy == $healthy
+      and (.status.disruptionsAllowed | type == "number" and . >= $allowed)
+      and ($allowed > 0 or .status.disruptionsAllowed == 0)' >/dev/null
+  }
+  kubectl cordon "$worker"
+  wait_for "PDB never protected the original replica" pdb_observed 1 0
+
+  # shellcheck disable=SC2329 # Called through wait_for.
+  pending_alert_proposal() {
+    local event_id
+    event_id=$(api '/api/events?source=alert&limit=100' | jq -er --arg fp "$fingerprint" --arg agent "$AGENT_ID" \
+      '.[] | select(.payload.fingerprint == $fp and .agent_id == $agent) | .id') || return 1
+    remediation=$(api /api/remediations | jq -er --arg event "$event_id" --arg template "$template" --arg node "$worker" \
+      '.[] | select(.proposal.event_id == $event and .proposal.template_id == $template and
+      .proposal.params.node == $node and .decision.decision == "pending") | .proposal.id') || return 1
+  }
+  approve_node_alert() {
+    local template=$1 alert=$2 fingerprint
+    fingerprint=$(cat /proc/sys/kernel/random/uuid)
+    jq -nc --arg name "$alert" --arg host "$CLUSTER" --arg node "$worker" --arg fp "$fingerprint" \
+      '{fingerprint:$fp,labels:{alertname:$name,host:$host,node:$node,ravn_remediate:"true"}}' |
+      curl -fsS -H "Authorization: Bearer $E2E_ALERT_TOKEN" -H 'Content-Type: application/json' \
+        --data-binary @- "$API/webhooks/generic" >/dev/null
+    wait_for "no fresh mapped $template proposal for $fingerprint" pending_alert_proposal
+    api "/api/remediations/$remediation/approve" -X POST >/dev/null
+    wait_for "no reported $template result for $remediation" reported
+    log "$template $remediation result $result"
+  }
+
+  approve_node_alert alert-node-drain NodeDrainRequested
+  jq -e '.status == "rejected" and (.detail | test("^evicted=0 skipped=[0-9]+ blocked=1 reason=eviction_429 retryable=true "))
+    and (.detail | contains("disruption budget")) and (.detail | contains("pod=ravn-test/drain-protected-"))' <<<"$result" >/dev/null
+  [[ $(worker_uid drain-protected) == "$protected" ]] || fail "PDB-protected pod changed"
+  check_skips || fail "first drain disturbed a skipped pod"
+
+  kubectl label node "$server" ravn-drain-capacity=yes
+  kt scale deploy/drain-protected --replicas=2
+  kt rollout status deploy/drain-protected --timeout=150s
+  kt get pods -l app=drain-protected --field-selector "spec.nodeName=$server" -o json |
+    jq -e 'any(.items[]; any(.status.conditions[]?; .type == "Ready" and .status == "True"))' >/dev/null
+  wait_for "PDB never observed additional healthy capacity" pdb_observed 2 1
+  approve_node_alert alert-node-drain NodeDrainRequested
+  jq -e '.status == "succeeded" and (.detail | test("^evicted=[1-9][0-9]* skipped=[0-9]+ blocked=0 reason=complete"))
+    and (.detail | test("skipped_daemonset=[1-9]")) and (.detail | test("skipped_empty_dir=[1-9]"))' <<<"$result" >/dev/null
+  uid_gone || fail "evicted UID still present"
+  check_skips || fail "second drain disturbed a skipped pod"
+  kubectl get node "$worker" -o json | jq -e '.spec.unschedulable == true' >/dev/null
+
+  approve_node_alert alert-node-uncordon NodeUncordonRequested
+  jq -e '.status == "succeeded"' <<<"$result" >/dev/null
+  kubectl get node "$worker" -o json | jq -e '(.spec.unschedulable // false) == false' >/dev/null
+  uid_gone || fail "original UID present after uncordon"
+  kubectl delete -f k8s/rbac/optional/executor-node-drain.yaml
+  wait_for "eviction still authorized after revocation" can_evict no
+  log "PASS: real PDB refusal, freshly approved drain, separate uncordon and grant revocation"
+  exit 0
+fi
 
 log "prepare the chart acceptance namespace, images and throwaway Secrets"
 ns=ravn-chart-e2e

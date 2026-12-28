@@ -166,12 +166,21 @@ pub async fn ingest_alerts(
         if let Some(agent) = db::enrolled_agent_for_host(&state.pool, &event.host).await? {
             event.agent_id = AgentId(agent);
         }
-        let Payload::Alert(payload) = &mut event.payload else {
+        let Payload::Alert(payload) = &event.payload else {
             unreachable!("to_event builds an alert payload")
         };
         let fingerprint = payload.fingerprint.clone();
+        let resolved = payload.status == AlertStatus::Resolved;
+        let (silenced, ticket_eligible) = if resolved {
+            (None, false)
+        } else {
+            ingest::silenced_by(state, &event).await
+        };
         let mut tx = state.pool.begin().await?;
-        if payload.status == AlertStatus::Resolved {
+        if resolved {
+            let Payload::Alert(payload) = &mut event.payload else {
+                unreachable!()
+            };
             let Some((id, occurred_at)) = db::close_alert(&mut *tx, &fingerprint).await? else {
                 continue; // nothing open: Alertmanager repeats resolves
             };
@@ -189,7 +198,7 @@ pub async fn ingest_alerts(
                 };
                 let _ = state.events_tx.send(db::message_to_stored(&message));
                 // Alerts send no `event` notification (#232): Alertmanager does.
-                crate::incidents::track(state, &message.event).await;
+                crate::incidents::track(state, &message.event, false).await;
             }
             continue;
         }
@@ -199,7 +208,7 @@ pub async fn ingest_alerts(
         };
         let ev = &message.event;
         let new = db::claim_alert(&mut *tx, &fingerprint, ev.id, ev.occurred_at).await?
-            && db::insert_message(&mut *tx, &message, None).await?;
+            && db::insert_message(&mut *tx, &message, silenced).await?;
         tx.commit().await?;
         if !new {
             continue;
@@ -216,10 +225,11 @@ pub async fn ingest_alerts(
         // After the commit: the lookup never holds the alert transaction (#253).
         let changes = crate::triage::attach(state, ev).await;
         let _ = state.events_tx.send(db::StoredEvent {
+            silenced_by: silenced,
             recent_changes: changes.as_ref().map(|c| serde_json::json!(c)),
             ..db::message_to_stored(&message)
         });
-        crate::incidents::track(state, &message.event).await;
+        crate::incidents::track(state, &message.event, ticket_eligible).await;
         ingest::maybe_explain(state, &message, changes);
         if remediation::alert_opted_in(ev) {
             remediation::prepare(state, &message).await;

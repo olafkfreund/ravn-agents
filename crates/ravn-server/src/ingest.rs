@@ -107,7 +107,7 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
         state.metrics.ingest_errors.inc();
         return true;
     }
-    let silenced = silenced_by(state, &message.event).await;
+    let (silenced, ticket_eligible) = silenced_by(state, &message.event).await;
     let inserted = match db::insert_message(&state.pool, message, silenced).await {
         Ok(inserted) => inserted,
         Err(error) => {
@@ -155,7 +155,7 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
         recent_changes: changes.as_ref().map(|c| serde_json::json!(c)),
         ..db::message_to_stored(message)
     });
-    notify_tracked(state, &message.event, silenced).await;
+    notify_tracked(state, &message.event, silenced, ticket_eligible).await;
 
     // K8s events arrive detection-only; enrich them with an explanation
     // asynchronously, off this path (#58).
@@ -169,9 +169,14 @@ pub async fn persist_message(state: &AppState, message: &Message) -> bool {
 
 /// Track a newly stored event on its incident (#252) and notify only when it
 /// opened one (with its id) or no incident tracks it: once per incident.
-async fn notify_tracked(state: &AppState, event: &ravn_core::Event, silenced: Option<Uuid>) {
+async fn notify_tracked(
+    state: &AppState,
+    event: &ravn_core::Event,
+    silenced: Option<Uuid>,
+    ticket_eligible: bool,
+) {
     // A silenced event still joins its incident (#252) but never notifies (#233).
-    let track = crate::incidents::track(state, event).await;
+    let track = crate::incidents::track(state, event, ticket_eligible).await;
     if silenced.is_some() {
         state.silenced();
     } else if track.notifies() {
@@ -358,31 +363,35 @@ pub async fn sweep_silence(
     }
     let mut marks = Vec::with_capacity(messages.len());
     for message in &messages {
-        let silenced = silenced_by(state, &message.event).await;
+        let (silenced, ticket_eligible) = silenced_by(state, &message.event).await;
         db::insert_message(&mut *tx, message, silenced).await?;
-        marks.push(silenced);
+        marks.push((silenced, ticket_eligible));
     }
     tx.commit().await?;
     // Live subscribers only see what is stored.
-    for (message, silenced) in messages.iter().zip(marks) {
+    for (message, (silenced, ticket_eligible)) in messages.iter().zip(marks) {
         let _ = state.events_tx.send(db::StoredEvent {
             silenced_by: silenced,
             ..db::message_to_stored(message)
         });
-        notify_tracked(state, &message.event, silenced).await;
+        notify_tracked(state, &message.event, silenced, ticket_eligible).await;
     }
     Ok(messages.len())
 }
 
 /// The silence that quiets a new event (#233). Fails open toward noise: when
 /// the silences cannot be read, the event is stored unmarked and notified.
-async fn silenced_by(state: &AppState, event: &ravn_core::Event) -> Option<Uuid> {
-    crate::silence::check_event(state, event)
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "silences unreadable; event not silenced");
-            None
-        })
+pub(crate) async fn silenced_by(
+    state: &AppState,
+    event: &ravn_core::Event,
+) -> (Option<Uuid>, bool) {
+    match crate::silence::check_event(state, event).await {
+        Ok(mark) => (mark, mark.is_none()),
+        Err(error) => {
+            tracing::warn!(%error, "silences unreadable; event unmarked and ticket suppressed");
+            (None, false)
+        }
+    }
 }
 
 /// The `event` notification of a stored event, unless a silence holds it.

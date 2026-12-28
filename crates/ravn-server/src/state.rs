@@ -179,6 +179,10 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn ticket_routes(&self) -> Option<&crate::notify::Notifier> {
+        self.notifier.as_deref().filter(|n| n.tickets_enabled())
+    }
+
     /// Route and queue a notification (#231). Never waits. Built only when
     /// notifications are on, so the redaction costs nothing otherwise.
     pub fn notify(&self, n: impl FnOnce() -> crate::notify::Notification) {

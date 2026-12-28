@@ -346,6 +346,7 @@ pub async fn record_incident(
     clears: bool,
     event: &ravn_core::Event,
     window: Duration,
+    tickets: Option<(&crate::notify::Notifier, Option<&str>)>,
 ) -> anyhow::Result<Track> {
     let mut tx = pool.begin().await?;
     sqlx::query("SET LOCAL lock_timeout = '5s'")
@@ -376,6 +377,7 @@ pub async fn record_incident(
     .fetch_optional(&mut *tx)
     .await
     .context("finding the incident")?;
+    let mut linked = None;
     let track = match candidate {
         Some((id, status, _)) if clears && status != "resolved" => {
             sqlx::query(
@@ -391,6 +393,11 @@ pub async fn record_incident(
         }
         _ if clears => Track::Nothing,
         Some((id, status, severity)) => {
+            if !link_incident_event(&mut tx, id, event).await? {
+                tx.commit().await?;
+                return Ok(Track::Joined(id));
+            }
+            linked = Some(id);
             let reopen = status == "resolved";
             let escalates = serde_json::from_value::<ravn_core::Severity>(severity.into())
                 .is_ok_and(|s| event.severity > s);
@@ -405,24 +412,22 @@ pub async fn record_incident(
             if reopen {
                 sqlx::query(
                     "UPDATE incidents SET status = 'open', acknowledged_at = NULL, \
-                     acknowledged_by = NULL, resolved_at = NULL, resolved_by = NULL WHERE id = $1",
+                     acknowledged_by = NULL, resolved_at = NULL, resolved_by = NULL, ticket_episode=ticket_episode+1, ticket_reopened_at=now() WHERE id = $1",
                 )
                 .bind(id)
                 .execute(&mut *tx)
                 .await
                 .context("reopening the incident")?;
             }
-            if link_incident_event(&mut tx, id, event).await? {
-                sqlx::query(
-                    "UPDATE incidents SET event_count = event_count + 1, \
+            sqlx::query(
+                "UPDATE incidents SET event_count = event_count + 1, \
                      last_seen_at = greatest(last_seen_at, $2) WHERE id = $1",
-                )
-                .bind(id)
-                .bind(event.occurred_at)
-                .execute(&mut *tx)
-                .await
-                .context("counting the incident event")?;
-            }
+            )
+            .bind(id)
+            .bind(event.occurred_at)
+            .execute(&mut *tx)
+            .await
+            .context("counting the incident event")?;
             if escalates {
                 Track::Escalated(id)
             } else if reopen {
@@ -447,9 +452,13 @@ pub async fn record_incident(
             .await
             .context("opening an incident")?;
             link_incident_event(&mut tx, id, event).await?;
+            linked = Some(id);
             Track::Opened(id)
         }
     };
+    if let (Some(id), Some((routes, template))) = (linked, tickets) {
+        crate::tickets::record(&mut tx, id, event, routes, template).await?;
+    }
     tx.commit().await.context("committing the incident")?;
     Ok(track)
 }
@@ -2106,7 +2115,13 @@ pub async fn record_remediation_result(
     let Some(key) = owned else {
         return Ok(ResultOutcome::NotOwner);
     };
-    let row = sqlx::query_as::<_, RemediationRow>(&format!(
+    #[derive(FromRow)]
+    struct Recorded {
+        event_id: Uuid,
+        #[sqlx(flatten)]
+        row: RemediationRow,
+    }
+    let row = sqlx::query_as::<_, Recorded>(&format!(
         r#"
         UPDATE remediation_records
         SET    result_json   = $3,
@@ -2115,7 +2130,7 @@ pub async fn record_remediation_result(
                updated_at    = now()
         WHERE  proposal_id = $1 AND proposal_created_at = $2 AND result_json IS NULL
         RETURNING
-            proposal_id, proposal_created_at, proposal,
+            event_id, proposal_id, proposal_created_at, proposal,
             decision_state, decision_json,
             command_id, command_signature, result_json,
             fault_signature, {EFFECTIVENESS_SQL}, updated_at
@@ -2133,11 +2148,24 @@ pub async fn record_remediation_result(
     .context("recording remediation result")?;
     let detail = serde_json::to_value(result)?;
     let outcome = match row {
-        Some(row) => {
+        Some(Recorded { event_id, row }) => {
             complete_command(&mut tx, result.command_id, &enum_str(&result.status)).await?;
             append_transition(&mut tx, key, "result", actor, Some(detail)).await?;
             let signature = row.fault_signature.clone();
-            ResultOutcome::Recorded(Box::new(row.into_record()?), signature)
+            let record = row.into_record()?;
+            if matches!(result.status, ActionStatus::Failed | ActionStatus::Frozen) {
+                crate::tickets::accelerate(
+                    &mut *tx,
+                    event_id,
+                    if result.status == ActionStatus::Frozen {
+                        "frozen"
+                    } else {
+                        "failed"
+                    },
+                )
+                .await?;
+            }
+            ResultOutcome::Recorded(Box::new(record), signature)
         }
         None => {
             // One is enough evidence, and the table cannot be pruned. The command
@@ -3655,7 +3683,7 @@ pub(crate) mod tests {
     /// Record `e` on its incident with the default window.
     async fn record(pool: &PgPool, e: &ravn_core::Event) -> Track {
         let (key, clears) = crate::incidents::incident_key(e).expect("tracked");
-        record_incident(pool, &key, clears, e, crate::incidents::REOPEN_WINDOW)
+        record_incident(pool, &key, clears, e, crate::incidents::REOPEN_WINDOW, None)
             .await
             .unwrap()
     }
@@ -3775,8 +3803,8 @@ pub(crate) mod tests {
             let other = fresh(&e);
             let w = crate::incidents::REOPEN_WINDOW;
             let (a, b) = tokio::join!(
-                record_incident(&pool, &key, false, &e, w),
-                record_incident(&replica, &key, false, &other, w),
+                record_incident(&pool, &key, false, &e, w, None),
+                record_incident(&replica, &key, false, &other, w, None),
             );
             let (a, b) = (a.unwrap(), b.unwrap());
             let opened = [a, b]

@@ -24,6 +24,7 @@ mod remediation;
 mod rules;
 mod silence;
 mod state;
+mod tickets;
 mod triage;
 
 use anyhow::Context;
@@ -394,6 +395,12 @@ async fn main() -> anyhow::Result<()> {
     });
     // Notification delivery (#231). Not a /ready check: a dead sink must not
     // take the API out of service.
+    if let Some(routes) = app_state.notifier.clone().filter(|n| n.tickets_enabled()) {
+        let pool = app_state.pool.clone();
+        state::supervise("tickets", Default::default(), move || {
+            tickets::run(pool.clone(), routes.clone())
+        });
+    }
     if let Some(delivery) = delivery {
         let metrics = app_state.metrics.clone();
         state::supervise("notify", Default::default(), move || {

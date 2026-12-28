@@ -13,10 +13,11 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 /// The chained tables and their time column: the only names put into SQL text.
-pub const TABLES: [(&str, &str); 3] = [
+pub const TABLES: [(&str, &str); 4] = [
     ("remediation_transitions", "at"),
     ("control_state_audit", "changed_at"),
     ("silence_audit", "changed_at"),
+    ("ticket_audit", "changed_at"),
 ];
 /// The most rows one export returns; a larger range is refused, never cut off.
 pub const MAX_EXPORT_ROWS: i64 = 100_000;

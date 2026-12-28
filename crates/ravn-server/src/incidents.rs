@@ -48,11 +48,21 @@ pub fn incident_key(event: &Event) -> Option<(String, bool)> {
 
 /// Record `event` on its incident; `Nothing` when it is not tracked or the
 /// database fails (logged; the caller then notifies as before).
-pub async fn track(state: &AppState, event: &Event) -> Track {
+pub async fn track(state: &AppState, event: &Event, ticket_eligible: bool) -> Track {
     let Some((key, clears)) = incident_key(event) else {
         return Track::Nothing;
     };
-    match db::record_incident(&state.pool, &key, clears, event, REOPEN_WINDOW).await {
+    let rules = state.rules.snapshot();
+    let tickets = state
+        .ticket_routes()
+        .filter(|_| ticket_eligible && !clears)
+        .map(|routes| {
+            (
+                routes,
+                rules.templates.match_event(event).map(|t| t.id.as_str()),
+            )
+        });
+    match db::record_incident(&state.pool, &key, clears, event, REOPEN_WINDOW, tickets).await {
         Ok(track) => track,
         Err(error) => {
             tracing::warn!(error = format!("{error:#}"), event_id = %event.id, "incident tracking failed");

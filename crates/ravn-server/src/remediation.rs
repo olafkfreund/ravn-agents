@@ -874,6 +874,13 @@ async fn prepare_inner(state: &crate::state::AppState, event: &Event) {
     let Some(template) = rules.templates.match_event(event) else {
         // No template for this fault — record a gap so the catalog can grow.
         state.knowledge.record_gap(event);
+        if state.ticket_routes().is_some()
+            && crate::tickets::accelerate(&state.pool, event.id, "miss")
+                .await
+                .is_err()
+        {
+            tracing::warn!(event_id=%event.id,"could not advance incident ticket");
+        }
         return;
     };
     let params = match resolve_params(template, event) {

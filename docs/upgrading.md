@@ -6,6 +6,67 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## GitHub issues for unresolved incidents (#320)
+
+Set `RAVN_NOTIFY_FILE` and enable the commented `github_issue` sink and its
+event route in `examples/notify.toml`. Supply `repo = "owner/name"`, the
+portal origin in `portal_url`, and a mounted `token_file`. Grant the token
+Issues write access on the selected repository only. Restart each server
+replica to read a rotated file. For GitHub Enterprise Server, set `api_base`
+to the HTTPS API prefix, for example `https://git.example.com/api/v3`.
+The default API base is `https://api.github.com`.
+
+The first matching GitHub event route in file order selects the destination
+using incident severity and redacted host. Keep routing consistent across
+replicas. An unresolved occurrence becomes due after `unresolved_after_secs`
+(1–86399, default 900) from opening or reopening. A template miss or an
+accepted failed or frozen remediation can make it due immediately. Each new
+eligible occurrence can contribute to one follow-up comment per hour.
+Changing the pinned sink, repository or base suspends writes to that mapping.
+
+Each POST has a ten-second deadline. A connection failure before sending or
+a rate-limit rejection allows up to three attempts total, with delays of at
+least five and then thirty seconds. A longer Retry-After is honored within
+five minutes of the first attempt. Permission errors and exhausted attempts
+end that action. A lost response, malformed creation response, server error
+or abandoned reservation can leave an unknown create. Check the history:
+
+```sh
+ravn-server audit export --table ticket_audit --format jsonl > ticket-audit.jsonl
+ravn-server audit verify ticket-audit.jsonl
+```
+
+Connect to the application database with `psql "$DATABASE_URL"`. Find the
+incident UUID, pinned destination and attempt ID, then search that repository
+for the exact issue title `Ravn incident <incident UUID>`. Verify the existing
+issue and its number at the pinned destination. In psql, substitute the
+three observed values and require the function to return true:
+
+```sql
+SELECT incident_id, sink, api_base, repo, attempt_id FROM incident_tickets
+WHERE state = 'unknown' AND issue_number IS NULL;
+\prompt 'Incident UUID: ' incident
+\prompt 'Unknown attempt UUID: ' attempt
+\prompt 'Verified issue number: ' number
+BEGIN;
+SELECT ravn_attach_ticket(:'incident'::uuid, :'attempt'::uuid, :'number'::bigint);
+COMMIT;
+```
+
+Attachment records the number and an audit entry atomically. A stale attempt
+returns false. An unconfirmed create stays suspended, even if a title search
+returns no matches. An uncertain comment consumes its hourly slot.
+
+Before rolling back, remove the routes and sink, restart the workers and let
+in-flight requests settle. Rebuild the older server with the identical
+`0021_incident_tickets.sql` embedded before starting it. SQLx checks applied
+migration versions at startup. Preserve the ticket tables and audit history
+and revoke the token when repository access should end. Existing issues stay
+in GitHub. For a restore, keep ticket routing disabled until the restored
+mappings and audit history have been reconciled with writes after the backup.
+Run `scripts/backup-restore-check.sh` on a Docker host to exercise a full dump,
+restore, row counts, audit verification and mutation guards.
+
 ## Pinned Deployment recovery and scale bounds (#291)
 
 Upgrade the Kubernetes executors and portal first, retaining each executor's

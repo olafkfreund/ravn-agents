@@ -61,7 +61,13 @@ jobs:
       - name: Install kubectl
         uses: azure/setup-kubectl@v4
       - name: Install k3d
-        run: curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.7.4 bash
+        # Pinned release binary, checked by SHA-256 (#300).
+        run: |
+          curl -fsSL --retry 3 -o k3d https://github.com/k3d-io/k3d/releases/download/v5.7.4/k3d-linux-amd64
+          echo "1ac1da365236736a8df8c32107b54aca208384ab1d9a06771443c85ad698a5eb  k3d" | sha256sum -c -
+          sudo install -m 0755 k3d /usr/local/bin/k3d
+          rm k3d
+          k3d version
       - name: Run the Kubernetes controller e2e
         run: ./scripts/e2e-k8s.sh
 

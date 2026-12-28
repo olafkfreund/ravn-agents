@@ -3112,6 +3112,8 @@ unit = "x.service"
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        // The race this sets up did not happen: fail here, not in a later assertion (#294).
+        panic!("fewer than {n} sessions waited for a lock within 5 s");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3123,8 +3125,8 @@ unit = "x.service"
         for p in &stale {
             store.insert(p.clone(), String::new()).await.unwrap();
         }
-        // Hold every row until the sweep, then the approvals, wait on it: the sweep
-        // is first in line for one row and the approvals expire the others themselves.
+        // Hold every row until the sweep, then the approvals, wait on it: the sweep is
+        // first in line, and each row is expired once, by the sweep or an approval.
         let mut held = pool.begin().await.unwrap();
         sqlx::query("SELECT FROM remediation_records FOR UPDATE")
             .execute(&mut *held)
@@ -3146,9 +3148,10 @@ unit = "x.service"
             assert_eq!(approval.await.unwrap(), Decided::Expired);
         }
         let swept = sweep.await.unwrap();
+        // First in line, the sweep expires at least one row; on a busy host it may take all (#294).
         assert!(
-            (1..8).contains(&swept),
-            "the sweep and the approvals each expire a row: {swept}"
+            (1..=8).contains(&swept),
+            "the sweep expires 1 to 8 rows: {swept}"
         );
         for p in &stale {
             assert_eq!(count(&pool, "remediation_commands", p.id).await, 0);

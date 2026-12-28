@@ -19,7 +19,7 @@ milestone maps to one or more [epics](https://github.com/olafkfreund/ravn-agents
 | M6 | Supervised self-healing (PARR) | ✅ Shipped (hosts and Kubernetes) |
 | M6.5 | Trust-chain hardening (review P0) | ✅ Shipped; follow-ups below |
 | Wave A | Operational hardening | ✅ Shipped |
-| M7 | Alert ingest, routing, incidents, silences | ✅ Core features shipped. Email and Slack sinks and ChatOps approvals remain open. |
+| M7 | Alert ingest, routing, incidents, silences | ✅ Webhook, ntfy and Slack routing shipped. The email sink remains open. |
 
 ## ✅ M0–M3 — Skeleton, detection, portal, topology
 
@@ -144,10 +144,9 @@ See [Upgrading](upgrading.md) for settings and rollout notes.
 
 - **Ingest.** [Alertmanager and generic webhooks](alert-ingest.md) can create
   events and trigger templates when opted in ([#232](https://github.com/olafkfreund/ravn-agents/issues/232)).
-- **Routing.** Webhook and ntfy sinks use rules configured on the server via
-  `RAVN_NOTIFY_FILE` ([#231](https://github.com/olafkfreund/ravn-agents/issues/231)). Email ([#239](https://github.com/olafkfreund/ravn-agents/issues/239)) and Slack
-  ([#240](https://github.com/olafkfreund/ravn-agents/issues/240)) sinks are open. ChatOps approvals are in review
-  ([#254](https://github.com/olafkfreund/ravn-agents/issues/254), [PR #295](https://github.com/olafkfreund/ravn-agents/pull/295)).
+- **Routing.** Webhook, ntfy and Slack sinks use rules configured on the server via
+  `RAVN_NOTIFY_FILE`. Slack proposals link to the portal for review. Webhook and ntfy
+  support chat decisions. The email sink remains open. [Routing #231](https://github.com/olafkfreund/ravn-agents/issues/231), [Slack #240](https://github.com/olafkfreund/ravn-agents/issues/240), [chat decisions #254](https://github.com/olafkfreund/ravn-agents/issues/254), [email #239](https://github.com/olafkfreund/ravn-agents/issues/239).
 - **Incidents.** [Incidents](incidents.md) group warning-or-worse events for
   the same fault on the same host, deduplicate notifications, and link
   remediations in the portal ([#252](https://github.com/olafkfreund/ravn-agents/issues/252)).
@@ -190,7 +189,7 @@ whose numbers fall in the issue range.
 | [#237](https://github.com/olafkfreund/ravn-agents/issues/237) | Shipped | Workspace formatting and a CI format check |
 | [PR #238](https://github.com/olafkfreund/ravn-agents/pull/238) | Merged PR | Formatting for [#237](https://github.com/olafkfreund/ravn-agents/issues/237) |
 | [#239](https://github.com/olafkfreund/ravn-agents/issues/239) | Open | Email notification sink |
-| [#240](https://github.com/olafkfreund/ravn-agents/issues/240) | Open | Slack notification sink |
+| [#240](https://github.com/olafkfreund/ravn-agents/issues/240) | Shipped | Slack notifications with portal links for proposal review |
 | [PR #241](https://github.com/olafkfreund/ravn-agents/pull/241) | Merged PR | Event search and pagination for [#236](https://github.com/olafkfreund/ravn-agents/issues/236) |
 | [PR #242](https://github.com/olafkfreund/ravn-agents/pull/242) | Merged PR | Webhook and ntfy routing for [#231](https://github.com/olafkfreund/ravn-agents/issues/231) |
 | [#243](https://github.com/olafkfreund/ravn-agents/issues/243) | Shipped | Release workflow for SBOM, signatures, provenance, and an offline bundle ([PR #262](https://github.com/olafkfreund/ravn-agents/pull/262)). The first `v*` tag remains open. |
@@ -224,7 +223,7 @@ whose numbers fall in the issue range.
 - Remediation follow-ups: cordon and uncordon ([#288](https://github.com/olafkfreund/ravn-agents/issues/288)), drain with
   disruption budgets ([#289](https://github.com/olafkfreund/ravn-agents/issues/289)), allow-listed disk and tmp cleanup
   ([#290](https://github.com/olafkfreund/ravn-agents/issues/290)), and automatic Kubernetes rollback plus safer scaling ([#291](https://github.com/olafkfreund/ravn-agents/issues/291)).
-- Email ([#239](https://github.com/olafkfreund/ravn-agents/issues/239)) and Slack ([#240](https://github.com/olafkfreund/ravn-agents/issues/240)) notification sinks.
+- Email notification sink ([#239](https://github.com/olafkfreund/ravn-agents/issues/239)).
 - In review: deterministic fault evidence ([#251](https://github.com/olafkfreund/ravn-agents/issues/251), [PR #287](https://github.com/olafkfreund/ravn-agents/pull/287)),
   ChatOps approvals ([#254](https://github.com/olafkfreund/ravn-agents/issues/254), [PR #295](https://github.com/olafkfreund/ravn-agents/pull/295)), portal remediation and
   timeline views ([#258](https://github.com/olafkfreund/ravn-agents/issues/258), [PR #297](https://github.com/olafkfreund/ravn-agents/pull/297)), and richer template matchers

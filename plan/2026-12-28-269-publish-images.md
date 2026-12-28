@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 269
 spec: spec/2026-12-28-269-publish-images.md
 tiers:

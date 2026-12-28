@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 291
 author: olafkfreund
 predecessor: plan/2026-12-25-247-k8s-rollback.md

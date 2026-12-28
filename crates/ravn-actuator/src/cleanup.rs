@@ -412,7 +412,14 @@ mod tests {
         assert!(t.apply(1, 3).is_err());
         fs::set_permissions(&parent, Permissions::from_mode(0o1770)).unwrap();
         for mode in [0o750, 0o1700, 0o2700] {
-            fs::set_permissions(&t.leaf, Permissions::from_mode(mode)).unwrap();
+            // The Nix build sandbox and RestrictSUIDSGID= refuse setgid bits, so
+            // that state cannot exist there and needs no check.
+            match fs::set_permissions(&t.leaf, Permissions::from_mode(mode)) {
+                Err(e) if mode & 0o2000 != 0 && e.kind() == io::ErrorKind::PermissionDenied => {
+                    continue
+                }
+                result => result.unwrap(),
+            }
             assert!(t.apply(1, 3).is_err(), "{mode:o}");
         }
         fs::set_permissions(&t.leaf, Permissions::from_mode(0o700)).unwrap();

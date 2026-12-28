@@ -7,7 +7,7 @@
 #   scripts/backup-restore-check.sh FILE.dump  restore your own `pg_dump -Fc` backup into a
 #                                              throwaway Postgres 17 and print its row counts
 #
-# Both then prove on the restored copy that the audit trail's hash chain (#255)
+# Both then prove on the restored copy that each audit table's hash chain
 # verifies and that it still refuses UPDATE, DELETE and TRUNCATE. Needs docker.
 # The containers publish no port and are removed at exit; no other database is
 # touched.
@@ -16,10 +16,8 @@ dump=${1:+$(realpath -- "$1")}  # before the cd: a relative path is the caller's
 cd "$(dirname "$0")/.."
 
 image=postgres:17-alpine
-# The tables migrations 0007 and 0015 guard with ravn_append_only(), in name order.
+# The guarded and hash-chained audit tables, in name order.
 audit_tables="control_state_audit remediation_transitions silence_audit"
-# The tables the #255 hash chain covers; silence_audit (#233) joins it in #282.
-chain_tables="control_state_audit remediation_transitions"
 src=ravn-brc-$$-src dst=ravn-brc-$$-dst
 work=$(mktemp -d)
 trap 'docker rm -fv "$src" "$dst" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
@@ -123,8 +121,8 @@ SQL
   chained=$(sql "$src" -c "SELECT string_agg(DISTINCT c.relname, ' ' ORDER BY c.relname)
       FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_proc p ON p.oid = t.tgfoid
      WHERE p.proname = 'ravn_audit_chain'")
-  [ "$chained" = "$chain_tables" ] ||
-    fail "chained tables are '$chained', this script checks '$chain_tables': update chain_tables"
+  [ "$chained" = "$audit_tables" ] ||
+    fail "chained tables are '$chained', this script checks '$audit_tables': update audit_tables"
   counts "$src" > "$work/src.counts"
   if empty=$(grep '|0$' "$work/src.counts"); then
     fail "no sample rows in: $(echo "$empty" | cut -d'|' -f1 | tr '\n' ' '): add some above"
@@ -148,9 +146,9 @@ else
 fi
 
 # Recompute every row_hash and check each link to the row before.
-for t in $chain_tables; do
+for t in $audit_tables; do
   if [ -z "$(sql "$dst" -c "SELECT to_regprocedure('ravn_audit_canonical($t)')")" ]; then
-    echo "skip: the restored $t predates the audit chain (#255)"
+    echo "skip: the restored $t predates its hash-chain migration"
     continue
   fi
   n=$(sql "$dst" -c "SELECT count(*) FROM (

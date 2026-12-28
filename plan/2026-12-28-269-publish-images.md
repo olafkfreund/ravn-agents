@@ -101,6 +101,7 @@ Before the first tag, revert the workflow and chart implementation. For a partia
 ## Deviations
 
 None recorded.
+- Merging main brought chart 0.5.0 (#272), so this change bumps the chart to 0.5.1 instead of 0.4.1. Main's Monitoring section in `deploy/README.md` is kept; its stale "No workflow publishes the images yet" paragraph is removed, because this change publishes them.
 
 ## Evidence
 

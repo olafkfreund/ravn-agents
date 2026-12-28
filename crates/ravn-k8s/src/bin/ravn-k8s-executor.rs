@@ -28,6 +28,8 @@
 //! - `replicasets/get,list` in the namespaces it acts on (`rollout_undo`, #247).
 //! - `deployments/scale` `get,patch` in the namespaces it acts on
 //!   (`scale_deployment`, #247).
+//! - Optional cluster-wide `nodes/get,patch` for cordon and uncordon, including
+//!   read-back. Raw installs opt in with `k8s/rbac/optional/executor-node-cordon.yaml`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,7 +38,7 @@ use anyhow::Context;
 use kube::Client;
 use ravn_actuator::handle_command;
 use ravn_agent::{enrollment, remediation};
-use ravn_k8s::executor::KubeExecutor;
+use ravn_k8s::{executor::KubeExecutor, metrics::Metrics};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
@@ -88,6 +90,9 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("building Kubernetes client (in-cluster or kubeconfig)")?;
 
+    let (metrics, commands) = Metrics::executor()?;
+    metrics.serve_from_env().await?;
+
     tracing::info!(executor_id = %agent_id, %cluster, %endpoint, "ravn-k8s-executor pulling commands");
 
     remediation::run(
@@ -101,7 +106,9 @@ async fn main() -> anyhow::Result<()> {
         move |env, ring| {
             // One executor per command: it remembers what that command deleted.
             let executor = KubeExecutor::new(kube_client.clone());
-            async move { Ok(handle_command(&executor, &ring, &env).await) }
+            commands
+                .clone()
+                .dispatch(async move { Ok(handle_command(&executor, &ring, &env).await) })
         },
         POLL_SECS,
     )

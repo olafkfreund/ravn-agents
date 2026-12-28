@@ -36,6 +36,7 @@ async fn main() -> anyhow::Result<()> {
         .context("building Kubernetes client (in-cluster or kubeconfig)")?;
 
     let publisher = std::sync::Arc::new(Publisher::connect(&config).await?);
+    publisher.metrics().serve_from_env().await?;
 
     let logs_client = client.clone();
     let logs_publisher = publisher.clone();

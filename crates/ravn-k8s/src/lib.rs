@@ -24,6 +24,7 @@ pub mod health;
 pub mod http;
 pub mod logs;
 pub mod mapping;
+pub mod metrics;
 pub mod nats;
 pub mod node;
 pub mod publish;

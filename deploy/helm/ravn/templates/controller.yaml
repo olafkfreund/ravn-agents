@@ -51,7 +51,17 @@ spec:
           image: {{ include "ravn.image" (list . .Values.image) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["ravn-controller"]
+          {{- if .Values.metrics.agents.enabled }}
+          ports:
+            - name: metrics
+              containerPort: {{ int .Values.metrics.agents.port }}
+              protocol: TCP
+          {{- end }}
           env:
+            {{- if .Values.metrics.agents.enabled }}
+            - name: RAVN_K8S_METRICS_BIND
+              value: "0.0.0.0:{{ int .Values.metrics.agents.port }}"
+            {{- end }}
             {{- include "ravn.commonEnv" . | nindent 12 }}
             {{- if .Values.clusterAgentId }}
             - name: RAVN_CONTROLLER_ID

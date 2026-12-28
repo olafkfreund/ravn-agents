@@ -30,9 +30,19 @@ sandbox:
   journald/auth taps — nothing more.
 - The remediation actuator (`ravn-actuator`) runs as root under
   `ProtectSystem=strict` with no network. Besides its own state and runtime
-  directories it may write only `/var/log/journal` and `/run/log/journal`
+  directories its default write exceptions are `/var/log/journal` and `/run/log/journal`
   (`ReadWritePaths`), so the typed `vacuum_journal` capability can delete
   archived journal files (#247).
+
+### Host file cleanup
+
+`cleanup_tmp` requires a signed, human-approved command at guarded tier or higher, with a single step and no checks or rollback. Both dry run and apply require an enabled root. The root-managed `RAVN_CLEANUP_ROOTS` list accepts only `/tmp/ravn-cleanup` and `/var/tmp/ravn-cleanup`, separated by colons. Unset or empty disables cleanup. NixOS exposes the selection through `services.ravn.agent.remediation.cleanupRoots`. Opt-in sets `PrivateTmp=no` for the actuator and adds only the selected directories to its existing journal write exceptions under `ProtectSystem=strict`. The Kubernetes executor refuses cleanup.
+
+Create each dedicated directory as UID 0 with mode 0700 from the outset. Stop if a name is already occupied. Require root-owned ancestors with sticky protection wherever group or others can write. Keep the root's placement fixed, exclude independent cleaners, and reserve its contents for trusted producers of disposable files. Producers must hold an exclusive flock on the directory through every entry, content and metadata change and close files before unlocking. This contract protects the interval between the final identity check and unlinking the current name.
+
+Both modes take the same nonblocking directory lock. Descriptor-relative lookup excludes symlinks and mount crossings, including same-device bind mounts. Only immediate regular files with UID 0, one link, no group/other write permission and mtime strictly older than the cutoff qualify. The minimum age is seven days. Each command can select at most 128 files and 64 MiB of logical data. An empty file consumes one file and a sparse file consumes its logical length. A partial failure reports only work completed so far.
+
+Upgrade the actuator and relay before installing the example, check the tap's filesystem target and eliminate overlap with journal vacuum. A server preview shows what will be signed. An approved actuator dry run counts live candidates. Apply needs a new approval, rescans current files and deletes irreversibly. To disable, remove the server template and reload, then clear the host allowlist and restore the private-tmp sandbox. Previously deleted data requires an independent copy. [Operator procedure](examples/remediation-templates/README.md#enable-bounded-cleanup-for-disk-or-inode-pressure)
 
 ### Secret handling
 

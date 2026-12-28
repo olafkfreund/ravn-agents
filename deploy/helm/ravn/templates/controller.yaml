@@ -48,7 +48,7 @@ spec:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: controller
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: {{ include "ravn.image" (list . .Values.image) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["ravn-controller"]
           {{- if .Values.metrics.agents.enabled }}

@@ -1,6 +1,6 @@
 name: Release static binaries
 
-# Triggered by a semver tag (v*.*.*) pushed to main, or manually.
+# Publish on a v* tag push or rehearse the static artifacts on manual dispatch.
 # Produces musl-linked x86_64 and aarch64 binaries for ravnd, ravn-server and
 # ravn-actuator, attaches them to a GitHub Release, and uploads them as
 # build artefacts so downstream packaging workflows can fetch them.
@@ -8,7 +8,7 @@ name: Release static binaries
 on:
   push:
     tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v*'
   workflow_dispatch:
     inputs:
       tag:
@@ -30,6 +30,14 @@ env:
   VERSION: ${{ github.ref_type == 'tag' && github.ref_name || format('dev-{0}', github.sha) }}
 
 jobs:
+  images:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    uses: ./.github/workflows/release-images.yml
+
   build-static:
     name: Build (${{ matrix.target }})
     # Each target builds natively, so the C code (bundled SQLite, vendored
@@ -194,7 +202,11 @@ jobs:
   # "Create GitHub Release" step is tag-gated.
   publish:
     name: Publish release
-    needs: [build-static, sbom]
+    needs: [build-static, sbom, images]
+    if: >-
+      !cancelled() && needs.build-static.result == 'success' && needs.sbom.result == 'success' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted && needs.images.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && needs.images.result == 'skipped'))
     runs-on: ubuntu-latest
     permissions:
       contents: write      # needed to create a release and upload assets
@@ -265,7 +277,7 @@ jobs:
           if-no-files-found: error
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: Ravn ${{ github.ref_name }}
@@ -286,6 +298,10 @@ jobs:
             | `ravn-${{ env.VERSION }}-provenance.jsonl` | SLSA build provenance for every file in `SHA256SUMS` |
             | `ravn-${{ env.VERSION }}-offline.tar.gz` | Offline bundle: all of the above in one archive, for air-gapped hosts |
 
+            ## Container images
+
+            ${{ needs.images.outputs.images }}
+
             ## 5-minute quickstart
 
             See [docs/host-quickstart.md](https://github.com/olafkfreund/ravn-agents/blob/${{ github.ref_name }}/docs/host-quickstart.md)
@@ -299,6 +315,9 @@ jobs:
             The SBOM lists every crate in the workspace lockfile, a superset of the
             Rust crates the binaries link; it does not cover musl libc, the Rust
             standard library or the SQLite that `ravnd` bundles.
+
+            [Verify container images](https://github.com/olafkfreund/ravn-agents/blob/${{ github.ref_name }}/deploy/README.md#verify-container-images)
+            with their signatures, SPDX inventories and SLSA provenance.
           files: release-assets/*
           fail_on_unmatched_files: true
           draft: false

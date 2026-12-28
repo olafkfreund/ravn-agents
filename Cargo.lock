@@ -2682,6 +2682,7 @@ dependencies = [
  "ravn-actuator",
  "ravn-agent",
  "ravn-core",
+ "ravn-crypto",
  "rcgen",
  "reqwest",
  "serde",

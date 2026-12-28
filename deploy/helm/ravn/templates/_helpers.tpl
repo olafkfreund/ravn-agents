@@ -156,7 +156,7 @@ Usage: {{ include "ravn.image" (list . .Values.executor.image) }}
 {{- $ctx := index . 0 -}}
 {{- $override := index . 1 -}}
 {{- $repo := $override.repository | default $ctx.Values.image.repository -}}
-{{- $tag  := $override.tag        | default $ctx.Values.image.tag -}}
+{{- $tag  := $override.tag        | default $ctx.Values.image.tag | default $ctx.Chart.AppVersion -}}
 {{- printf "%s:%s" $repo $tag }}
 {{- end }}
 

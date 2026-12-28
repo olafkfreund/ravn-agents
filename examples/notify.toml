@@ -73,6 +73,22 @@ min_severity = "error"
 # support verified STARTTLS (default port 587) or implicit TLS ("implicit",
 # default port 465). Set port to override. The whole send has a 10 s deadline.
 # Mount the password file and restart ravn-server after rotating its contents.
+# GitHub issues for unresolved incidents. Uncomment the sink and its route together.
+# [[sink]]
+# name = "github-ops"
+# kind = "github_issue"
+# repo = "example-org/operations"
+# portal_url = "https://ravn.example.com"
+# token_file = "/run/credentials/ravn-server.service/github-issues"
+# unresolved_after_secs = 900
+# api_base = "https://api.github.com"
+#
+# [[route]]
+# sink = "github-ops"
+# kinds = ["event"]
+# min_severity = "error"
+# host = "prod-*"
+
 # Uncomment both tables to enable email.
 # [[sink]]
 # name = "on-call"

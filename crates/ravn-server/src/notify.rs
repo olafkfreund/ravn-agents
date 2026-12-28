@@ -72,6 +72,7 @@ enum SinkKind {
     Ntfy,
     Email,
     Slack,
+    GithubIssue,
 }
 
 /// What a notification is about.
@@ -101,6 +102,7 @@ struct Sink {
 }
 
 enum Transport {
+    GithubIssue(Arc<crate::tickets::Github>),
     Webhook(HttpSink),
     Ntfy(HttpSink),
     Email(Box<EmailSink>),
@@ -153,10 +155,22 @@ impl SinkSpec {
                 + 1;
             anyhow!("line {line}: kind: invalid value")
         })?;
-        if self.approver.is_some() && matches!(kind, SinkKind::Slack | SinkKind::Email) {
+        if self.approver.is_some() && !matches!(kind, SinkKind::Webhook | SinkKind::Ntfy) {
             bail!("approver is only supported for webhook and ntfy");
         }
         let transport = match kind {
+            SinkKind::GithubIssue => {
+                let base = self
+                    .optional::<String>("api_base")?
+                    .unwrap_or_else(|| "https://api.github.com".into());
+                Transport::GithubIssue(Arc::new(crate::tickets::Github::new(
+                    self.required("repo")?,
+                    self.required("token_file")?,
+                    &base,
+                    &self.required::<String>("portal_url")?,
+                    self.optional("unresolved_after_secs")?.unwrap_or(900),
+                )?))
+            }
             SinkKind::Email => Transport::Email(Box::new(EmailSink::load(&mut self)?)),
             SinkKind::Slack => {
                 let file: PathBuf = self.required("url_file")?;
@@ -166,19 +180,7 @@ impl SinkSpec {
                     anyhow!("url_file needs an HTTPS URL (HTTP on loopback) without userinfo")
                 })?;
                 let portal: String = self.required("portal_url")?;
-                let portal_url = slack_url(&portal)
-                    .filter(|_| {
-                        // Check the supplied path before URL normalization can discard dot segments.
-                        portal.split_once("://").is_some_and(|(_, authority)| {
-                            !authority
-                                .strip_suffix('/')
-                                .unwrap_or(authority)
-                                .contains(['/', '?', '#'])
-                        })
-                    })
-                    .ok_or_else(|| {
-                        anyhow!("portal_url needs an HTTPS origin (HTTP on loopback)")
-                    })?;
+                let portal_url = portal_origin(&portal)?;
                 Transport::Slack { url, portal_url }
             }
             SinkKind::Webhook | SinkKind::Ntfy => {
@@ -365,10 +367,13 @@ struct Route {
 }
 
 impl Route {
-    fn matches(&self, n: &Notification) -> bool {
-        self.min_severity.is_none_or(|m| n.severity >= m)
-            && (self.kinds.is_empty() || self.kinds.contains(&n.kind))
-            && self.host.as_deref().is_none_or(|h| glob_match(h, &n.host))
+    fn matches_notification(&self, n: &Notification) -> bool {
+        self.matches(n.kind, n.severity, &n.host)
+    }
+    fn matches(&self, kind: Kind, severity: Severity, host: &str) -> bool {
+        self.min_severity.is_none_or(|m| severity >= m)
+            && (self.kinds.is_empty() || self.kinds.contains(&kind))
+            && self.host.as_deref().is_none_or(|h| glob_match(h, host))
     }
 }
 
@@ -385,11 +390,24 @@ impl NotifyConfig {
     }
 }
 
+fn sink_label(i: usize, name: &str) -> String {
+    if !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        && ravn_core::redact(name) == name
+    {
+        format!("sink {name:?}")
+    } else {
+        format!("sink {}", i + 1)
+    }
+}
+
 /// Load and check the notification file. Any problem is an error that names
 /// the sink or route, never its URL or token.
 pub fn load_file(path: &Path) -> anyhow::Result<NotifyConfig> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading notification file {}", path.display()))?;
+    let text = std::fs::read_to_string(path).map_err(|_| anyhow!("reading notification file"))?;
     let file: NotifyFile = toml::from_str(&text).map_err(|e| {
         let line = e
             .span()
@@ -404,7 +422,7 @@ pub fn load_file(path: &Path) -> anyhow::Result<NotifyConfig> {
                 Some(field_diagnostic(prefix, rest.split_once('`')?.0))
             })
             .unwrap_or_else(|| "invalid value".into());
-        anyhow!("parsing {} line {line}: {message}", path.display())
+        anyhow!("parsing notification file line {line}: {message}")
     })?;
 
     let chat_url = file
@@ -418,20 +436,25 @@ pub fn load_file(path: &Path) -> anyhow::Result<NotifyConfig> {
             valid.ok_or_else(|| {
                 let message =
                     "chat_callback_url needs https or loopback http and no comma or semicolon";
-                match file.sinks.iter().find(|sink| sink.approver.is_some()) {
-                    Some(sink) => anyhow!("sink {:?}: {message}", sink.name),
+                match file
+                    .sinks
+                    .iter()
+                    .enumerate()
+                    .find(|(_, sink)| sink.approver.is_some())
+                {
+                    Some((i, sink)) => anyhow!("{}: {message}", sink_label(i, &sink.name)),
                     None => anyhow!("{message}"),
                 }
             })
         })
         .transpose()?;
     let mut sinks: Vec<Sink> = Vec::new();
-    for s in file.sinks {
+    for (i, s) in file.sinks.into_iter().enumerate() {
         let name = &s.name;
+        let context = sink_label(i, name);
         if sinks.iter().any(|k| &k.name == name) {
-            bail!("sink {name:?}: duplicate name");
+            bail!("{context}: duplicate name");
         }
-        let context = format!("sink {name:?}");
         sinks.push(s.load(chat_url.as_ref(), &text).context(context)?);
     }
 
@@ -457,7 +480,11 @@ pub fn load_file(path: &Path) -> anyhow::Result<NotifyConfig> {
     if routes.is_empty() {
         tracing::warn!("notification file has no [[route]]; nothing will be sent");
     }
-    let names: Vec<&str> = sinks.iter().map(|s| s.name.as_str()).collect();
+    let names: Vec<_> = sinks
+        .iter()
+        .enumerate()
+        .map(|(i, s)| sink_label(i, &s.name))
+        .collect();
     tracing::info!(sinks = ?names, routes = routes.len(), "loaded notification routing");
     Ok(NotifyConfig {
         chat_url,
@@ -478,7 +505,20 @@ fn is_loopback(url: &reqwest::Url) -> bool {
     }
 }
 
-fn slack_url(raw: &str) -> Option<reqwest::Url> {
+pub(crate) fn portal_origin(raw: &str) -> anyhow::Result<reqwest::Url> {
+    slack_url(raw)
+        .filter(|_| {
+            raw.split_once("://").is_some_and(|(_, authority)| {
+                !authority
+                    .strip_suffix('/')
+                    .unwrap_or(authority)
+                    .contains(['/', '?', '#', '@', '\\'])
+            })
+        })
+        .ok_or_else(|| anyhow!("portal_url needs an HTTPS origin (HTTP on loopback)"))
+}
+
+pub(crate) fn slack_url(raw: &str) -> Option<reqwest::Url> {
     // The default parser repairs malformed URLs and accepts embedded credentials.
     let invalid = std::cell::Cell::new(false);
     let url = reqwest::Url::options()
@@ -541,6 +581,7 @@ impl Notification {
 
 /// The caller side: routes and the queue's sender.
 pub struct Notifier {
+    tickets: Vec<(Route, crate::tickets::Destination)>,
     routes: Vec<Route>,
     tx: mpsc::Sender<(usize, Notification)>,
 }
@@ -561,9 +602,28 @@ pub fn channel(config: NotifyConfig, pool: Option<sqlx::PgPool>) -> (Notifier, D
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("building HTTP client");
+    let mut tickets = Vec::new();
+    let mut ordinary = Vec::new();
+    for route in config.routes {
+        let sink = &config.sinks[route.sink];
+        if let Transport::GithubIssue(github) = &sink.transport {
+            if route.kinds.is_empty() || route.kinds.contains(&Kind::Event) {
+                tickets.push((
+                    route,
+                    crate::tickets::Destination {
+                        name: sink.name.clone(),
+                        github: github.clone(),
+                    },
+                ));
+            }
+        } else {
+            ordinary.push(route);
+        }
+    }
     (
         Notifier {
-            routes: config.routes,
+            routes: ordinary,
+            tickets,
             tx,
         },
         Delivery {
@@ -577,11 +637,26 @@ pub fn channel(config: NotifyConfig, pool: Option<sqlx::PgPool>) -> (Notifier, D
 }
 
 impl Notifier {
+    pub fn tickets_enabled(&self) -> bool {
+        !self.tickets.is_empty()
+    }
+
+    pub fn destination(
+        &self,
+        host: &str,
+        severity: Severity,
+    ) -> Option<&crate::tickets::Destination> {
+        self.tickets
+            .iter()
+            .find(|(r, _)| r.matches(Kind::Event, severity, host))
+            .map(|(_, d)| d)
+    }
+
     /// Queue one copy per matching sink. Never waits: this runs on the
     /// ingest and remediation paths.
     pub fn notify(&self, n: Notification, metrics: &Metrics) {
         let mut queued: Vec<usize> = Vec::new();
-        for route in self.routes.iter().filter(|r| r.matches(&n)) {
+        for route in self.routes.iter().filter(|r| r.matches_notification(&n)) {
             if queued.contains(&route.sink) {
                 continue;
             }
@@ -601,6 +676,7 @@ async fn deliver(
     callback: Option<(&reqwest::Url, &str, &str)>,
 ) -> Result<(), String> {
     let req = match &sink.transport {
+        Transport::GithubIssue(_) => return Err("ticket delivery requires a durable claim".into()),
         Transport::Email(mail) => return mail.submit(&mail.smtp, n).await,
         Transport::Slack { url, portal_url } => {
             let origin = portal_url.as_str().trim_end_matches('/');
@@ -700,7 +776,9 @@ pub async fn run(delivery: Arc<Mutex<Delivery>>, metrics: Arc<Metrics>) {
                     callback = Some((url, tokens.0.as_str(), tokens.1.as_str()));
                 }
                 Ok(None) => {}
-                Err(error) => tracing::warn!(sink = %sink.name, %error, "chat tokens not minted"),
+                Err(error) => {
+                    tracing::warn!(sink = %sink_label(i, &sink.name), %error, "chat tokens not minted")
+                }
             }
         }
         match deliver(http, sink, &n, callback).await {
@@ -708,12 +786,13 @@ pub async fn run(delivery: Arc<Mutex<Delivery>>, metrics: Arc<Metrics>) {
             Err(error) => {
                 metrics.notifications.with_label_values(&["failed"]).inc();
                 let kind = match sink.transport {
+                    Transport::GithubIssue(_) => SinkKind::GithubIssue,
                     Transport::Webhook(_) => SinkKind::Webhook,
                     Transport::Ntfy(_) => SinkKind::Ntfy,
                     Transport::Email(_) => SinkKind::Email,
                     Transport::Slack { .. } => SinkKind::Slack,
                 };
-                tracing::warn!(sink = %sink.name, ?kind, %error, "notification not delivered");
+                tracing::warn!(sink = %sink_label(i, &sink.name), ?kind, %error, "notification not delivered");
             }
         }
     }
@@ -734,6 +813,66 @@ pub(crate) mod tests {
         let path = dir.join("notify.toml");
         std::fs::write(&path, config.replace("{dir}", dir.to_str().unwrap())).unwrap();
         load_file(&path)
+    }
+
+    #[test]
+    fn github_issue_transport_startup_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(log.reopen().unwrap())
+                .finish(),
+        );
+        std::fs::write(dir.path().join("private-file-marker"), token()).unwrap();
+        load_fixture(dir.path(), "[[sink]]\nname='/private-sink-marker'\nkind='github_issue'\nrepo='acme/ops'\nportal_url='https://portal.example'\ntoken_file='{dir}/private-file-marker'\n").unwrap();
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        assert!(output.contains("sink 1") && output.contains("loaded notification routing"));
+        for forbidden in [
+            token().as_str(),
+            dir.path().to_str().unwrap(),
+            "private-sink-marker",
+            "private-file-marker",
+        ] {
+            assert!(!output.contains(forbidden));
+        }
+    }
+
+    #[test]
+    fn github_issue_transport_loader() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("credential"), format!(" {}\n", token())).unwrap();
+        let fixture = "[[sink]]\nname='issues'\nkind='github_issue'\nrepo='acme/ops'\nportal_url='https://portal.example'\ntoken_file='{dir}/credential'\n";
+        load_fixture(dir.path(), fixture).unwrap();
+        for field in [
+            "approver='a'",
+            "url='https://wrong'",
+            "url_file='wrong'",
+            "smtp_host='wrong'",
+            "token='inline'",
+            "unresolved_after_secs=0",
+            "unresolved_after_secs=86400",
+        ] {
+            let err = load_fixture(dir.path(), &format!("{fixture}{field}"))
+                .err()
+                .unwrap();
+            let text = format!("{err:#}");
+            assert!(text.contains(field.split_once('=').unwrap().0), "{text}");
+            assert!(!text.contains(dir.path().to_str().unwrap()));
+        }
+        let unsafe_name = fixture
+            .replace("name='issues'", "name='https://unsafe/private-name'")
+            .replace("{dir}/credential", "{dir}/private-file");
+        let text = format!(
+            "{:#}",
+            load_fixture(dir.path(), &unsafe_name).err().unwrap()
+        );
+        assert!(
+            text.contains("sink 1") && text.contains("token_file"),
+            "{text}"
+        );
+        assert!(!text.contains("private") && !text.contains(dir.path().to_str().unwrap()));
     }
 
     fn load(toml: &str) -> (anyhow::Result<NotifyConfig>, tempfile::TempDir) {
@@ -1112,7 +1251,9 @@ to=['ops@example.org','oncall@example.org']
                 match kind {
                     SinkKind::Webhook => Transport::Webhook(target),
                     SinkKind::Ntfy => Transport::Ntfy(target),
-                    SinkKind::Email | SinkKind::Slack => panic!("expected webhook or ntfy"),
+                    SinkKind::Email | SinkKind::Slack | SinkKind::GithubIssue => {
+                        panic!("expected webhook or ntfy")
+                    }
                 }
             },
         }
@@ -1444,6 +1585,30 @@ to=['ops@example.org','oncall@example.org']
         assert!(!config.routes.is_empty());
 
         let example = std::fs::read_to_string(path).unwrap();
+        let (_, github) = example.split_once("# GitHub issues for unresolved incidents. Uncomment the sink and its route together.\n").unwrap();
+        let (github, _) = github
+            .split_once("# Uncomment both tables to enable email.")
+            .unwrap();
+        let github = github
+            .lines()
+            .map(|line| line.strip_prefix("# ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace(
+                "/run/credentials/ravn-server.service/github-issues",
+                "{dir}/credential",
+            );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("credential"), token()).unwrap();
+        let (enabled, _) = channel(load_fixture(dir.path(), &github).unwrap(), None);
+        assert_eq!(
+            enabled
+                .destination("prod-db", Severity::Error)
+                .unwrap()
+                .name,
+            "github-ops"
+        );
+        assert!(enabled.destination("prod-db", Severity::Warning).is_none());
         let (active, email) = example
             .split_once("# Uncomment both tables to enable email.\n")
             .expect("commented email sink");
@@ -1606,23 +1771,23 @@ to=['ops@example.org','oncall@example.org']
     #[test]
     fn route_min_severity() {
         let r = route(Some(Severity::Error), vec![], None);
-        assert!(r.matches(&Notification::event(&event(Severity::Error, "web-01"))));
-        assert!(r.matches(&Notification::event(&event(Severity::Critical, "web-01"))));
-        assert!(!r.matches(&Notification::event(&event(Severity::Warning, "web-01"))));
+        assert!(r.matches_notification(&Notification::event(&event(Severity::Error, "web-01"))));
+        assert!(r.matches_notification(&Notification::event(&event(Severity::Critical, "web-01"))));
+        assert!(!r.matches_notification(&Notification::event(&event(Severity::Warning, "web-01"))));
     }
 
     #[test]
     fn route_kinds() {
         let e = event(Severity::Info, "web-01");
         let r = route(None, vec![Kind::Proposal, Kind::Auto], None);
-        assert!(!r.matches(&Notification::event(&e)));
-        assert!(r.matches(&Notification::remediation(
+        assert!(!r.matches_notification(&Notification::event(&e)));
+        assert!(r.matches_notification(&Notification::remediation(
             Kind::Proposal,
             &e,
             Uuid::now_v7(),
             "t"
         )));
-        assert!(r.matches(&Notification::remediation(
+        assert!(r.matches_notification(&Notification::remediation(
             Kind::Auto,
             &e,
             Uuid::now_v7(),
@@ -1633,8 +1798,8 @@ to=['ops@example.org','oncall@example.org']
     #[test]
     fn route_host_glob() {
         let r = route(None, vec![], Some("web-*"));
-        assert!(r.matches(&Notification::event(&event(Severity::Info, "web-01"))));
-        assert!(!r.matches(&Notification::event(&event(Severity::Info, "db-01"))));
+        assert!(r.matches_notification(&Notification::event(&event(Severity::Info, "web-01"))));
+        assert!(!r.matches_notification(&Notification::event(&event(Severity::Info, "db-01"))));
     }
 
     fn notifier(routes: Vec<Route>, sinks: usize) -> (Notifier, Delivery) {

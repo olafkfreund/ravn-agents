@@ -17,7 +17,7 @@ cd "$(dirname "$0")/.."
 
 image=postgres:17-alpine
 # The guarded and hash-chained audit tables, in name order.
-audit_tables="control_state_audit remediation_transitions silence_audit"
+audit_tables="control_state_audit remediation_transitions silence_audit ticket_audit"
 src=ravn-brc-$$-src dst=ravn-brc-$$-dst
 work=$(mktemp -d)
 trap 'docker rm -fv "$src" "$dst" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
@@ -48,11 +48,13 @@ SELECT format('SELECT %L, count(*) FROM %I', tablename, tablename)
 SQL
 }
 
-audit_content() {  # audit_content <container>: one "table|md5 of its rows" line per audit table
+preserved_content() {  # digest the histories and durable ticket mappings in stable key order
   local t
   for t in $audit_tables; do
     sql "$1" -c "SELECT '$t', md5(coalesce(string_agg(t::text, ',' ORDER BY id), '')) FROM $t t"
   done
+  sql "$1" -c "SELECT 'incident_tickets', md5(string_agg(t::text, ',' ORDER BY incident_id)) FROM incident_tickets t"
+  sql "$1" -c "SELECT 'ticket_occurrences', md5(string_agg(t::text, ',' ORDER BY incident_id,seq)) FROM ticket_occurrences t"
 }
 
 if [ $# -eq 0 ]; then
@@ -111,6 +113,23 @@ SELECT gen_random_uuid(), 'host-1|FailedUnit:demo-' || n || ':failed', 'host-1',
 INSERT INTO incident_events (incident_id, event_id, occurred_at)
 SELECT i.id, e.id, e.occurred_at
   FROM incidents i, LATERAL (SELECT id, occurred_at FROM events ORDER BY id LIMIT 2) e;
+INSERT INTO incident_tickets (incident_id,sink,api_base,repo,episode_at,due_at,issue_number,state,
+                              eligible_seq,consumed_seq,claimed_seq,attempt_id,attempt_count,first_attempt_at,attempt_trigger)
+SELECT id,'ops','https://repo.example','org/repo',opened_at,opened_at,
+       CASE WHEN status='open' THEN 17 END, CASE WHEN status='open' THEN 'ready' ELSE 'unknown' END,
+       1,1,1,gen_random_uuid(),1,opened_at,'age'
+  FROM incidents WHERE status IN ('open','acknowledged');
+INSERT INTO ticket_occurrences(incident_id,seq,episode,event_id,source,agent_id)
+SELECT t.incident_id,1,1,e.id,e.source,e.agent_id FROM incident_tickets t
+ CROSS JOIN LATERAL (
+    SELECT e.* FROM events e JOIN incident_events l ON l.event_id=e.id AND l.occurred_at=e.occurred_at
+     WHERE l.incident_id=t.incident_id ORDER BY CASE WHEN t.state='ready' THEN e.id END, e.id DESC LIMIT 1
+ ) e;
+INSERT INTO ticket_audit(incident_id,attempt_id,trigger,operation,outcome)
+SELECT incident_id,attempt_id,'age','create','claimed' FROM incident_tickets;
+INSERT INTO ticket_audit(incident_id,attempt_id,trigger,operation,outcome,issue_number)
+SELECT incident_id,attempt_id,'age','create',CASE WHEN state='ready' THEN 'sent' ELSE 'unknown' END,issue_number
+  FROM incident_tickets;
 SQL
   # A later migration that adds a table or an append-only table must extend this script.
   guarded=$(sql "$src" -c "SELECT string_agg(DISTINCT c.relname, ' ' ORDER BY c.relname)
@@ -127,7 +146,7 @@ SQL
   if empty=$(grep '|0$' "$work/src.counts"); then
     fail "no sample rows in: $(echo "$empty" | cut -d'|' -f1 | tr '\n' ' '): add some above"
   fi
-  audit_content "$src" > "$work/src.audit"
+  preserved_content "$src" > "$work/src.audit"
   docker exec "$src" pg_dump -U ravn -Fc ravn > "$dump"
 else
   [ -r "$dump" ] || fail "cannot read $dump"
@@ -138,11 +157,19 @@ docker exec -i "$dst" pg_restore -U ravn -d ravn --no-owner --no-privileges --ex
 counts "$dst" > "$work/dst.counts"
 if [ $# -eq 0 ]; then
   diff "$work/src.counts" "$work/dst.counts" || fail "row counts differ after the restore"
-  audit_content "$dst" | diff "$work/src.audit" - || fail "audit rows differ after the restore"
+  preserved_content "$dst" | diff "$work/src.audit" - || fail "history or ticket mappings differ after the restore"
   echo "ok: $(wc -l < "$work/dst.counts") tables restored, row counts and audit rows match"
 else
   echo "restored $dump; rows per table:"
   cat "$work/dst.counts"
+fi
+
+# A supplied backup taken before 0021 has no ticket table.
+if [ -z "$(sql "$dst" -c "SELECT to_regclass('ticket_audit')")" ]; then
+  audit_tables=${audit_tables% ticket_audit}
+else
+  sql "$dst" -c "INSERT INTO ticket_audit(incident_id,attempt_id,trigger,operation,outcome)
+    VALUES(gen_random_uuid(),gen_random_uuid(),'age','create','claimed')"
 fi
 
 # Recompute every row_hash and check each link to the row before.
@@ -174,7 +201,7 @@ INSERT INTO silence_audit (actor, silence_id, new) VALUES ('backup-restore-check
 SQL
 for t in $audit_tables; do
   rows=$(sql "$dst" -c "SELECT count(*) FROM $t")
-  for change in "UPDATE $t SET actor = 'tampered'" "DELETE FROM $t" "TRUNCATE $t"; do
+  for change in "UPDATE $t SET id = id" "DELETE FROM $t" "TRUNCATE $t"; do
     if out=$(sql "$dst" -c "$change" 2>&1); then
       fail "the restored $t accepted: $change"
     fi

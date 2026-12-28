@@ -11,7 +11,7 @@ tiers:
   5: "light — install guide and generated copy, checked by rendering the documented example"
 coders:
   1: codex # independent Ingress template and values section with its own render check
-  2: codex # independent policy template and values section with its own render check
+  2: codex # policy template has its own render check once step 1 supplies ingress values
 reviewers:
   - agy (plan) # review public routes and the peer/port matrix
   - agy (diff) # verify the resulting manifests and live acceptance evidence
@@ -35,7 +35,7 @@ dependencies: []
 
 # Plan: TLS Ingress and release-scoped NetworkPolicies (#271)
 
-Carries forward the [draft spec](../spec/2026-12-28-271-helm-ingress-netpol.md). At base `03179ae` there are two ClusterIP Services on TCP 8080, an optional loopback NATS sidecar, and zero chart-managed network boundaries. The chart already puts chart name, instance and component on its workload pods. The raw agent manifests and the current k3d harness use different labels.
+Carries forward the [approved spec](../spec/2026-12-28-271-helm-ingress-netpol.md). At base `03179ae` there are two ClusterIP Services on TCP 8080, an optional loopback NATS sidecar, and zero chart-managed network boundaries. The chart already puts chart name, instance and component on its workload pods. The raw agent manifests and the current k3d harness use different labels.
 
 ## Done when
 
@@ -50,6 +50,7 @@ Carries forward the [draft spec](../spec/2026-12-28-271-helm-ingress-netpol.md).
 ## Steps
 
 1. Add the opt-in Ingress in `deploy/helm/ravn/templates/ingress.yaml` and its own `ingress` section in `values.yaml`. Bump `Chart.yaml` from 0.3.0 to 0.4.0. Default `enabled` to false, `ingressClassName` and `tls.secretName` to empty strings and `hosts` to an empty list. When enabled, require the portal, explicit class, concrete hostnames and an existing Secret name. Emit one v1 Ingress in the release namespace, using the same hosts for rules and TLS. Route Prefix `/` to `ravn-portal:http`. Route Prefix `/api` to `ravn-server:http` only with the local server and default `portal.upstream=http://ravn-server:8080`. Otherwise send it to the portal proxy. Preserve the request paths. The portal still proxies `/auth/config`, `/openapi.json` and `/ws/`. → verify by rendering the full stack with two hosts, class `traefik` and Secret `portal-tls`; inspect both backends and TLS hosts, repeat with an external upstream, then omit each required input and expect Helm to fail.
+   Pre-change red: `set -o pipefail; helm template check deploy/helm/ravn --set 'portal.enabled=true,portal.upstream=http://external:8080,ingress.enabled=true,ingress.ingressClassName=traefik,ingress.hosts[0]=portal.example.test,ingress.tls.secretName=portal-tls' | awk '/^kind: Ingress$/ {n++} END {print n+0; exit (n != 1)}'` must report 0 and fail before step 1.
    Deps: none
    Traps: Use the Service port name `http`. No server catch-all, rewrite annotation, generated certificate, change to CORS, or public routing for metrics, health, ingest or enrollment. Protect WebSocket query tokens at the controller log too.
    Skills: none
@@ -61,7 +62,7 @@ Carries forward the [draft spec](../spec/2026-12-28-271-helm-ingress-netpol.md).
    | Ingress controller peers | Enabled portal, plus server when the chart's Ingress routes API directly | TCP 8080 |
    | Portal | Local upstream server, or explicit external upstream | TCP 8080 or configured |
    | Controller and node agent | In-release server ingest, or configured external ingest/broker according to transport | TCP 8080, HTTPS usually 443, NATS usually 4222 |
-   | Executor | In-release server for enroll/poll/result, or its configured external control plane | TCP 8080 or configured |
+   | Executor | In-release server for enroll/poll/result only under the URL condition below, or external control plane via `executorExtraEgress` | TCP 8080 or configured |
    | Extra agent peers and selected Prometheus pods | Enabled server for agent API or scrape | TCP 8080 |
    | Each enabled Kubernetes agent and executor, also server when `ravn.inClusterIngest` is true | Kubernetes API for watches/actions/TokenReview | Service TCP 443 and/or actual endpoint such as TCP 6443 |
    | Server | Operator's Postgres, plus external NATS only when used | TCP 5432, TCP 4222 or actual port |
@@ -70,13 +71,25 @@ Carries forward the [draft spec](../spec/2026-12-28-271-helm-ingress-netpol.md).
 
    For fixed ports take lists of peers in `ingressControllerPeers`, `prometheusPeers`, `extraAgentPeers`, and `dnsPeers` under `networkPolicy`. Only DNS gets a shipped peer (namespace `kube-system` and pod label `k8s-app=kube-dns` together). Require controller peers when both switches are on. Support a user-managed Ingress reaching the portal when the chart's Ingress is off. For variable destinations take native `to` + `ports` rules in `kubeApiEgress`, `postgresEgress`, and component-specific `serverExtraEgress`, `controllerExtraEgress`, `nodeAgentExtraEgress`, `executorExtraEgress`, `portalExtraEgress`, all initially empty. Require the Kubernetes API list for every API consumer and the DB list for a policy-isolated server. Omit optional empty lists. Reject empty/unrestricted peers, unbounded CIDRs and rules lacking explicit destinations, protocols/ports as applicable, or a numeric port. A narrower pod or namespace selector in the same peer can bound an otherwise empty selector. Cross-namespace examples must match both namespace and pod. Emit only the specific enabled internal flows, and keep optional external destinations with their named consumers.
 
-   Deps: none (the policy can be rendered with Ingress disabled)
+   With NetworkPolicy on, emit executor egress to the server and matching server ingress from the executor on TCP 8080 only when both workloads are enabled and `executor.controlPlaneUrl` equals `http://ravn-server:8080` or `http://ravn-server.<release-namespace>.svc:8080` (substitute `.Release.Namespace`). Other URLs require explicit `executorExtraEgress`; document the two supported internal forms in step 5. When `networkPolicy.enabled=true`, `server.enabled=true` and `nats.enabled=false`, fail the render unless `networkPolicy.serverExtraEgress` is non-empty. Operators must include the external broker peer and port in this list.
+
+   Pre-change red: `set -o pipefail; helm template check deploy/helm/ravn --set 'networkPolicy.enabled=true,controller.enabled=false,nodeAgent.enabled=false,portal.enabled=true,portal.upstream=http://external:8080' | awk '/^kind: NetworkPolicy$/ {n++} END {print n+0; exit (n == 0)}'` must report 0 and fail before step 2.
+   Deps: 1
    Traps: NATS in the server pod binds 127.0.0.1:4222. Give it no inbound exception. The chart sets HTTP ingest by default. Permit only configured NATS publishers to reach the external broker. The executor uses HTTP. Postgres never initiates a connection to the server. The API server may have a host endpoint, independent of pod labels. Preserve RBAC and Secret handling. A scraper admitted to TCP 8080 can reach other paths on that port.
    Skills: none
 
 3. Add repeatable structured assertions in `scripts/test-helm-networking.sh` using `helm template` and a YAML reader. Check default, both switches off on a full stack, Ingress only, policy only (including agents-only), both on, external upstream/NATS, executor enabled, and alternate release/namespace. Use the full-stack fixture values `server.enabled=true,server.database.existingSecret=db,server.auth.existingSecret=auth,portal.enabled=true`. Supply scoped API/DB rules for policy cases. Cover two hosts and malformed Ingress inputs, the exact backends, and every rule in step 2. Check the ordinary HTTP/sidecar case has zero broker permissions. Override DNS, add a second controller/agent peer, a cross-namespace scraper, distinct JWKS, webhook and SMTP destinations, and a nonstandard DB port. Assert port and peer in the same rule, ANDed pod/namespace selectors in one peer, both directions for chart-to-chart links, and absence of all-peer or all-port grants. Render with every component disabled in turn to catch dangling exceptions. → verify by running `helm lint deploy/helm/ravn` and `bash scripts/test-helm-networking.sh`; compare default and disabled whole-product renders with the base revision after removing only the chart-version label.
+   With both executor and server enabled and a valid `clusterAgentId`, render each supported internal URL and require both TCP 8080 rules. Switch only the URL and its scoped `executorExtraEgress` to an external HTTPS endpoint. Require both internal rules to be absent and only the executor to receive that endpoint/port grant.
+
+   From otherwise valid fixtures, change one input per render and require Helm to fail for each:
+   - An empty peer `{}`, an unrestricted `podSelector: {}` or `namespaceSelector: {}` alone, or both empty in the same peer.
+   - An `ipBlock.cidr` of `0.0.0.0/0` or `::/0`.
+   - An egress rule with missing or empty `to` or `ports`, or a port entry with missing protocol, missing port or a named port instead of a number.
+   - Empty `kubeApiEgress` with an API consumer, empty `postgresEgress` with an isolated server, or empty `ingressControllerPeers` with both switches on.
+   - Empty `serverExtraEgress` with policy and server enabled, sidecar disabled and a valid `nats.url`. Restore the scoped broker rule and require the render to pass with the broker peer and port in the same server egress rule.
+
    Deps: 1, 2
-   Traps: Pre-change red check for steps 1 and 2 is an enabled render requiring one Ingress and release deny policy, which yields zero of each on this base. Record the actual red outputs at implementation. If #270's Helm/kubeconform job is present on the implementation base, add the enabled fixture to its existing strict validation and run its command. It is absent here. Do not create a parallel schema job or treat schema acceptance as enforcement.
+   Traps: Record each heavy step's actual red output before implementing it. If #270's Helm/kubeconform job is present on the implementation base, add the enabled fixture to its existing strict validation and run its command. It is absent here. Do not create a parallel schema job or treat schema acceptance as enforcement.
    Skills: none
 
 4. Extend `scripts/e2e-k8s.sh` with a chart acceptance phase using its disposable k3d cluster and a separate namespace/release. Reuse the already built server and agent images, build/import the portal image, and provision a labelled test Postgres and throwaway DB/auth/TLS Secrets. Use distinct release-scoped RBAC names. Read the test API Service IP and endpoint address/port and actual CoreDNS/Traefik pod labels. Configure only those peers and the test DB. Start with the chart installed and both switches off to prove a probe pod can reach the server, then enable both with the test hostname, scoped scraper and TLS Secret. → verify by running `bash scripts/e2e-k8s.sh` and recording the following results from the chart namespace.
@@ -85,6 +98,7 @@ Carries forward the [draft spec](../spec/2026-12-28-271-helm-ingress-netpol.md).
    - Wait for portal/server readiness, then generate a uniquely named workload event after policy enablement and find it in the chart server's API. This exercises the Kubernetes watch, agent HTTP publish, server TokenReview and database path on fresh traffic. Check `/metrics` returns metric text from the selected scraper. Check portal-to-server TCP 8080 from the portal network namespace, e.g. by requesting its proxied `/auth/config`.
    - From the original unrelated pod, open a **new** connection to the same healthy server IP:8080. Require connection failure after policy convergence, including a same-namespace probe. Any HTTP status (even 401) is a failed denial check. For egress, use an independently reachable test listener on an unlisted destination/port and require a fresh connection from a chart-selected test pod to fail. Bound retries and pair each negative with a contemporaneous positive control. Never use port-forward to a target pod as evidence of NetworkPolicy enforcement.
 
+   Pre-change red: `rg -n 'helm (install|upgrade) .*deploy/helm/ravn' scripts/e2e-k8s.sh` must exit 1 before step 4 because the harness never installs the chart. The completed phase must pass the live checks above.
    Deps: 1, 2, 3
    Traps: The existing e2e deploys raw manifests and routes its controller through Compose NATS. Keep those assertions intact. k3s's embedded kube-router network policy controller and Traefik are on in the current cluster creation command. If enforcement is disabled, accepted objects alone cannot pass this check. Use the cluster's temporary credentials and cleanup path. [K3s networking services](https://docs.k3s.io/networking/networking-services/)
    Skills: none
@@ -116,4 +130,10 @@ Baseline at `03179ae`: default render 9 objects, whole-product render 16, each w
 
 ## Review triage
 
-Planned reviews are agy (plan) and agy (diff). No findings recorded.
+- agy-plan r1: 6 findings
+- agy-plan r1 F1 Executor/server rule condition and internal/external assertions => fixed (plan step 2)
+- agy-plan r1 F2 Pre-change red commands for heavy steps 1, 2 and 4 => fixed (plan step 4)
+- agy-plan r1 F3 Policy work depends on Ingress values => fixed (plan step 2)
+- agy-plan r1 F4 Concrete failing NetworkPolicy renders => fixed (plan step 3)
+- agy-plan r1 F5 Required server egress for external NATS => fixed (plan step 2)
+- agy-plan r1 F6 Approved spec wording in the introduction => fixed (plan step 1)

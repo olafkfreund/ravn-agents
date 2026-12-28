@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 291
 author: olafkfreund
 intent: intent/2026-12-28-291-previous-revision.md

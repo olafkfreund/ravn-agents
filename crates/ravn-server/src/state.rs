@@ -97,6 +97,7 @@ fn restart_delay(backoff: Duration, ran: Duration) -> (Duration, Duration) {
 pub struct AppState {
     /// PostgreSQL connection pool.
     pub pool: PgPool,
+    pub promotion: crate::config::PromotionConfig,
     /// NATS client (cloneable; shares the underlying connection).
     pub nats: async_nats::Client,
     /// Fan-out of freshly ingested events to live WebSocket subscribers (#29).

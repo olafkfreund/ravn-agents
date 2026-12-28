@@ -6,6 +6,56 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Reviewing promotion suggestions (#319)
+
+Open **Remediations → Promotion suggestions** or read
+`GET /api/remediations/promotion-suggestions` with a human read role.
+The server counts distinct commands completed in the displayed UTC interval,
+including its start and excluding its end. Set the thresholds on each replica.
+
+| Setting | Default | Inclusive range |
+| --- | --- | --- |
+| `RAVN_PROMOTION_MIN_SUCCESSES` | 10 commands | 1–1000 |
+| `RAVN_PROMOTION_WINDOW_DAYS` | 30 days | 1–90 |
+
+An invalid explicit setting fails startup. A vote requires an approved proposal
+under the approval policy, the same named human on the signed command, a
+successful result matching the issued verify check, and a recorded fault whose
+soak ended before the observation time. Follow a command ID to its proposal
+and transition timeline. Each group shares a template ID and version, safe
+tier, literal host and, for workload events, the triggering namespace.
+
+Failed, frozen, precondition-failed, rejected or unverifiable completions,
+direct rollback steps, and recurrence suppress advice across versions and
+approvers in that scope. A recurrence recorded in the window can veto an older
+completion. Ambiguous adverse history suppresses all possibly affected scopes.
+Fleet freeze suppresses all suggestions. The active template must still match
+the issued instructions. An earlier forbid, existing auto decision, or a
+possibly matching label selector also prevents a suggestion.
+
+A policy rule selects every parameter combination of the named template in
+scope. Its selectors cannot pin the evidenced version or fault signature.
+Review future template changes with that authority in mind. The global auto
+switch and runtime controls still apply.
+
+1. Refresh the evidence and review the entire versioned template, including
+   checks and recovery. Compare the displayed placement against the current
+   policy. Rules use first match. Insert the exact fragment in a local copy
+   immediately before the indicated one-based rule, or append when indicated.
+2. Inspect the full policy diff. Dry-run representative matching and neighboring
+   events with `ravn-server templates test <dir> <event.json> --policy policy.toml --auto`.
+   Check the intended auto decision and the neighboring decisions.
+3. Have the policy owner sign the complete reviewed file offline with
+   `ravn-server templates sign-policy offline.key policy.toml`. Template
+   signatures use `templates sign` and a separate signing domain. Keep the
+   offline private key separate from the command-signing key.
+4. Recheck the signed templates and policy for the same events with
+   `ravn-server templates test <dir> <event.json> --policy policy.toml --auto --keys <trusted-public-dir>`.
+   Deliver the full policy and adjacent `policy.toml.sig` through the normal
+   configuration workflow. Enable signature verification with
+   `RAVN_TEMPLATE_KEYS_DIR` pointing at the trusted public keys, and reload
+   according to the deployment. Confirm that the audited reload succeeded.
+
 ## GitHub issues for unresolved incidents (#320)
 
 Set `RAVN_NOTIFY_FILE` and enable the commented `github_issue` sink and its

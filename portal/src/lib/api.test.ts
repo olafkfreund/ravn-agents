@@ -7,6 +7,7 @@ import {
   getHostTimeline,
   getKnowledge,
   getOutcomes,
+  getPromotionSuggestions,
   getRemediation,
   incidentErrorMessage,
   listIncidents,
@@ -157,6 +158,13 @@ test("getKnowledge preserves literal Markdown and reports a missing ID", async t
   mockRead(t, "/api/knowledge/x%2Fy", detail, 404);
   assert.deepEqual(await getKnowledge("x/y"), detail);
   await assert.rejects(getKnowledge("x/y"), /not found/);
+});
+
+test("getPromotionSuggestions reads an empty window and reports read failures", async t => {
+  const result = { start: "2026-11-28T00:00:00Z", end: "2026-12-28T00:00:00Z", min_successes: 10, window_days: 30, suggestions: [] };
+  mockRead(t, "/api/remediations/promotion-suggestions", result);
+  assert.deepEqual(await getPromotionSuggestions(), result);
+  await assert.rejects(getPromotionSuggestions(), /Could not load promotion suggestions/);
 });
 
 test("getOutcomes requests a proposal cohort and reports errors", async t => {

@@ -171,6 +171,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/remediations/promotion-suggestions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_promotion_suggestions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/remediations/{id}": {
         parameters: {
             query?: never;
@@ -370,6 +386,36 @@ export interface components {
             template_version: number;
             /** Format: date-time */
             updated_at: string;
+        };
+        PromotionCommand: {
+            /** Format: uuid */
+            command_id: string;
+            /** Format: uuid */
+            proposal_id: string;
+        };
+        PromotionSuggestion: {
+            /** @description One-based position in the loaded policy. A null position means append. */
+            before_rule: number | null;
+            evidence: components["schemas"]["PromotionCommand"][];
+            host: string;
+            namespace: string | null;
+            rule_toml: string;
+            successes: number;
+            template_id: string;
+            /** Format: int32 */
+            template_version: number;
+            tier: string;
+        };
+        PromotionSuggestions: {
+            /** Format: date-time */
+            end: string;
+            /** Format: int64 */
+            min_successes: number;
+            /** Format: date-time */
+            start: string;
+            suggestions: components["schemas"]["PromotionSuggestion"][];
+            /** Format: int64 */
+            window_days: number;
         };
         /** @description Readiness response. */
         Readiness: {
@@ -843,6 +889,46 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Human role required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Read failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_promotion_suggestions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromotionSuggestions"];
+                };
             };
             /** @description Authentication required */
             401: {

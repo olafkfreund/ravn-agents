@@ -185,6 +185,61 @@ impl Policy {
         }
     }
 
+    /// Locate the raw first match without guessing historical labels or applying runtime controls.
+    pub fn promotion_rule(
+        &self,
+        host: &str,
+        template: &str,
+        namespace: Option<&str>,
+    ) -> Option<(String, Option<usize>)> {
+        if [Some(host), Some(template), namespace]
+            .into_iter()
+            .flatten()
+            .any(|s| s.trim().is_empty() || s.contains(['*', '?']))
+        {
+            return None;
+        }
+        let mut before = None;
+        for (index, rule) in self.rules.iter().enumerate() {
+            // Satisfy this rule's labels hypothetically to ask if its other selectors overlap.
+            let target = Target {
+                host,
+                template_id: template,
+                namespace,
+                labels: &rule.labels,
+            };
+            if rule.matches(&target, RiskTier::Safe) {
+                if !rule.labels.is_empty() || rule.decision != PolicyDecision::Approve {
+                    return None;
+                }
+                before = Some(index + 1);
+                break;
+            }
+        }
+        #[derive(Serialize)]
+        struct LiteralRule<'a> {
+            host: &'a str,
+            template: &'a str,
+            namespace: Option<&'a str>,
+            tier: RiskTier,
+            decision: PolicyDecision,
+        }
+        #[derive(Serialize)]
+        struct Fragment<'a> {
+            rule: [LiteralRule<'a>; 1],
+        }
+        let fragment = Fragment {
+            rule: [LiteralRule {
+                host,
+                template,
+                namespace,
+                tier: RiskTier::Safe,
+                decision: PolicyDecision::Auto,
+            }],
+        };
+        Some((toml::to_string(&fragment).ok()?, before))
+    }
+
     /// The raw rule decision for `(target, tier)` before any guardrail is applied.
     /// First matching rule wins; no match → `approve` (default-deny).
     fn decide(&self, t: &Target<'_>, tier: RiskTier) -> PolicyDecision {
@@ -389,6 +444,112 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn promotion_rule_rejects_nonliteral_scope() {
+        let policy = Policy::default();
+        for (host, template, ns) in [
+            ("web-*", "t", None),
+            ("web", "t?", None),
+            ("web", "t", Some("ns*")),
+            ("", "t", None),
+            ("web", "", None),
+            ("web", "t", Some("")),
+        ] {
+            assert!(
+                policy.promotion_rule(host, template, ns).is_none(),
+                "unsafe scope {host}/{template}/{ns:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn promotion_rule_places_literal_before_first_provable_approve() {
+        let rules = r#"
+            [[rule]]
+            host = "other-*"
+            labels = { env = "prod" }
+            tier = "safe"
+            decision = "forbid"
+            [[rule]]
+            namespace = "ops"
+            tier = "safe"
+            decision = "forbid"
+            [[rule]]
+            host = "web*"
+            tier = "safe"
+            decision = "approve"
+        "#;
+        let mut policy: Policy = toml::from_str(rules).unwrap();
+        let host = "web\"01";
+        let (fragment, before) = policy
+            .promotion_rule(host, "restart", Some("blue"))
+            .unwrap();
+        assert_eq!(before, Some(3));
+        assert!(!fragment.contains("labels"));
+        let rendered: Policy = toml::from_str(&fragment).unwrap();
+        policy
+            .rules
+            .insert(before.unwrap() - 1, rendered.rules[0].clone());
+        let labels = BTreeMap::new();
+        let target = Target {
+            host,
+            template_id: "restart",
+            namespace: Some("blue"),
+            labels: &labels,
+        };
+        assert_eq!(policy.decide(&target, RiskTier::Safe), PolicyDecision::Auto);
+        let disabled = PolicyEngine::new(false, BlastLimits::default());
+        assert_eq!(
+            disabled.evaluate(&policy, &target, RiskTier::Safe),
+            PolicyDecision::Approve
+        );
+        for other in [
+            Target {
+                host: "web02",
+                ..target
+            },
+            Target {
+                template_id: "other",
+                ..target
+            },
+            Target {
+                namespace: Some("green"),
+                ..target
+            },
+            Target {
+                namespace: None,
+                ..target
+            },
+        ] {
+            assert_eq!(
+                policy.decide(&other, RiskTier::Safe),
+                PolicyDecision::Approve
+            );
+        }
+        assert_eq!(
+            policy.decide(
+                &Target {
+                    namespace: Some("ops"),
+                    ..target
+                },
+                RiskTier::Safe
+            ),
+            PolicyDecision::Forbid
+        );
+        assert!(policy
+            .promotion_rule(host, "restart", Some("ops"))
+            .is_none());
+        assert!(policy.promotion_rule("other-01", "restart", None).is_none());
+        assert!(policy
+            .promotion_rule(host, "restart", Some("blue"))
+            .is_none());
+        let (append, before) = policy
+            .promotion_rule("standalone", "restart", None)
+            .unwrap();
+        assert_eq!(before, None);
+        assert!(!append.contains("namespace"));
+    }
 
     /// #244: a signed policy loads as before; a changed one fails.
     #[test]

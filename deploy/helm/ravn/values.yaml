@@ -256,6 +256,10 @@ server:
   # explains but proposes no remediation.
   templatesConfigMap: ""
 
+  # Dedicated ConfigMap of trusted template-signing public keys, one base64
+  # Ed25519 key per entry. Set to require signatures on templates and policy.
+  templateKeysConfigMap: ""
+
   # The server saves the portal's Settings page (inference and knowledge
   # settings, including their tokens) to settings.json in /var/lib/ravn.
   # Unset: an emptyDir, so the settings are lost when the pod is replaced

@@ -6986,7 +6986,18 @@ pub(crate) mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        for table in ["remediation_transitions", "control_state_audit"] {
+        sqlx::query(
+            "INSERT INTO silence_audit (actor, silence_id, new)
+             VALUES ('audit-export-test', gen_random_uuid(), '{}')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for table in [
+            "remediation_transitions",
+            "control_state_audit",
+            "silence_audit",
+        ] {
             for (format, content_type) in [("jsonl", "application/x-ndjson"), ("csv", "text/csv")] {
                 let (status, headers, body) = audit_get(
                     &app,
@@ -7042,18 +7053,17 @@ pub(crate) mod tests {
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
     async fn audit_export_is_admin_only() {
         let mut state = test_state(live_pool().await).await;
-        let query = "table=remediation_transitions";
-        assert_eq!(
-            audit_get(&router(state.clone()), query, "test-viewer")
-                .await
-                .0,
-            StatusCode::FORBIDDEN
-        );
         state.agent_lookup = |_, _| Box::pin(async { Ok(Some((Uuid::nil(), "h".into()))) });
-        assert_eq!(
-            audit_get(&router(state), query, "an-agent").await.0,
-            StatusCode::FORBIDDEN
-        );
+        let app = router(state);
+        for query in ["table=remediation_transitions", "table=silence_audit"] {
+            for token in ["test-viewer", "an-agent"] {
+                assert_eq!(
+                    audit_get(&app, query, token).await.0,
+                    StatusCode::FORBIDDEN,
+                    "{query} {token}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

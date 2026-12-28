@@ -259,6 +259,49 @@ The portal's Settings page is saved to `settings.json` in `/var/lib/ravn`.
 By default that is an `emptyDir`, lost whenever the pod is replaced; set
 `server.persistence.existingClaim` to a PersistentVolumeClaim to keep it.
 
+#### Verify signed remediation templates
+
+Use a server image that supports `RAVN_TEMPLATE_KEYS_DIR` (#244) and the
+matching `ravn-server` CLI. On the offline signing host, sign the final bytes
+of `templates/failed-unit-restart.toml`. For a new signer, run these commands
+in a directory containing a copy of that file:
+
+```sh
+ravn-server templates keygen offline.key > release.pub
+ravn-server templates sign offline.key failed-unit-restart.toml
+```
+
+Keep `offline.key` on the signing host. Transfer only the public key, the
+TOML file and its signature. From the directory containing those three files,
+create the ConfigMaps in the release namespace:
+
+```sh
+kubectl -n ravn-system create configmap ravn-template-keys --from-file=release.pub
+kubectl -n ravn-system create configmap ravn-templates \
+  --from-file=failed-unit-restart.toml --from-file=failed-unit-restart.toml.sig
+```
+
+Grant template publishers write access only to `ravn-templates`. Anyone who
+can change `ravn-template-keys` can authorize a signer. If you keep keys in
+a mixed Secret, export only its base64 Ed25519 public keys to the dedicated
+ConfigMap, one per entry.
+
+Add the two names to the enabled server's Helm values:
+
+```yaml
+server:
+  templatesConfigMap: ravn-templates
+  templateKeysConfigMap: ravn-template-keys
+```
+
+The chart sets `RAVN_TEMPLATE_KEYS_DIR` for the server. Remove any duplicate
+entry from `server.extraEnv`. If you configure a policy file, sign it with
+`ravn-server templates sign-policy offline.key <policy-file>` and mount
+`<policy-file>.sig` beside it. A missing or invalid signature stops startup.
+After changing the trusted keys, run
+`kubectl -n ravn-system rollout restart deployment/ravn-server` so the
+server loads the new keyring.
+
 ## Security posture
 
 - **Read-only RBAC** — `get/list/watch` only. The controller touches `events`,

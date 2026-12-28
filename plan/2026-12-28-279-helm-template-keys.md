@@ -65,14 +65,27 @@ For a failed rollout, restore the last correctly signed templates ConfigMap and 
 
 ## Deviations
 
-None.
+O3 was closed by the manager on a disposable k3d cluster (see Evidence).
 
 ## Evidence
 
-Pending implementation.
+- 1 red: `bash scripts/test-helm-template-keys.sh` → exit 1 on the enabled render: expected one template-keys volume, found 0
+- 1: `helm lint deploy/helm/ravn` → 1 chart linted, 0 failed
+- 1: `scripts/techdocs-sync.sh && cmp docs/kubernetes-install.md docs-techdocs/kubernetes-install.md` → 23 generated files copied, installation pages identical
+- 1: `nix build --no-link --print-out-paths --max-jobs 1 --cores 4 .#ravn-server .#ravn-server-image` → checkout CLI and server image built successfully.
+- O1: `bash scripts/test-helm-template-keys.sh` → chart defaults omit the server. The templates-only server keeps its read-only templates mount. Both renders omit the key volume, mount and env.
+- O2: `bash scripts/test-helm-template-keys.sh` → both key-enabled renders pass the required whole-ConfigMap projection, mode 0440, fsGroup 65532, server-only read-only mount and env assertions.
+- O3: `ravn-server templates test signed "$event" --keys keys` → partial offline check matched failed-unit-restart. The client-side ConfigMap renders preserved the key, TOML and signature bytes.
+- O3: `ravn-server templates test unsigned "$event" --keys keys` → partial offline check exited 1 with `no signature file unsigned/failed-unit-restart.toml.sig`. Kubernetes startup and readiness remain unverified.
+
+- O3: manager, disposable k3d `ravn279-e2e`, image `nix build .#ravn-server-image` from this checkout, signed `failed-unit-restart.toml` + `.sig`, `server.templateKeysConfigMap=ravn-template-keys` → `rollout status deployment/ravn-server` succeeded; log `templates and the policy file must be signed keys=1` and `loaded remediation templates count=1`
+- O3: same release, `helm upgrade --set server.templatesConfigMap=ravn-templates-unsigned` → server container CrashLoopBackOff, exit 1, `no signature file /etc/ravn/templates/failed-unit-restart.toml.sig`
+- O3 cleanup: `k3d cluster delete ravn279-e2e`, image `ravn-server:e2e279` removed, scratch removed
 
 ## Review triage
 
 - agy-plan r1: 2 findings
 - agy-plan r1 F1 Assert whole-directory key projection and the default server pod fsGroup in both enabled renders => fixed (plan step 1)
 - agy-plan r1 F2 Write and run the render test before editing the chart to capture the missing key volume failure => fixed (plan step 1)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 [blocker] O3 k3d signed/unsigned startup check not run => fixed (manager ran it on a disposable k3d cluster; see Evidence O3)

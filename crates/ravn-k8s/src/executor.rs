@@ -882,6 +882,7 @@ impl CapabilityExecutor for KubeExecutor {
                 | Capability::RestartUnit { .. }
                 | Capability::UnitState { .. }
                 | Capability::ReloadUnit { .. }
+                | Capability::CleanupTmp { .. }
                 | Capability::VacuumJournal { .. }
                 | Capability::NixRollback => Err(ExecError(
                     "host systemd capability is not supported by the K8s executor; \
@@ -896,6 +897,77 @@ impl CapabilityExecutor for KubeExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn signed_host_cleanup_never_contacts_kubernetes() {
+        use ravn_core::{
+            ActionStatus, AgentId, ApprovalRef, CleanupRoot, CommandEnvelope, RiskTier, Rollback,
+        };
+        use ravn_crypto::{generate_signing_key, sign_envelope, Keyring};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use uuid::Uuid;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let svc = tower::service_fn(move |_: http::Request<kube::client::Body>| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async {
+                Ok::<_, std::convert::Infallible>(http::Response::new(kube::client::Body::empty()))
+            }
+        });
+        let exec = KubeExecutor::new(Client::new(svc, "default"));
+        let key = generate_signing_key();
+        let ring = Keyring::single(key.verifying_key());
+        let now = chrono::Utc::now();
+        let mut env = CommandEnvelope {
+            command_id: Uuid::now_v7(),
+            agent_id: AgentId(Uuid::now_v7()),
+            template_id: "cleanup".into(),
+            template_version: 1,
+            risk_tier: RiskTier::Guarded,
+            preconditions: vec![],
+            steps: vec![Capability::CleanupTmp {
+                root: CleanupRoot::Tmp,
+                min_age_secs: 604800,
+                max_files: 1,
+                max_bytes: 1,
+                dry_run: false,
+            }],
+            verify: None,
+            rollback: Rollback::None,
+            approval_ref: ApprovalRef::Human {
+                user: "operator".into(),
+                approved_at: now,
+            },
+            nonce: "test".into(),
+            issued_at: now,
+            expires_at: now + chrono::Duration::minutes(5),
+            kid: None,
+            sig: None,
+        };
+        for mixed in [false, true] {
+            if mixed {
+                env.steps.insert(
+                    0,
+                    Capability::DeletePod {
+                        namespace: "default".into(),
+                        pod: "web".into(),
+                    },
+                );
+            }
+            sign_envelope(&key, &mut env);
+            assert_eq!(
+                ravn_actuator::handle_command(&exec, &ring, &env)
+                    .await
+                    .status,
+                ActionStatus::Rejected
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+    }
 
     use http::{Method, Request, Response};
     use kube::client::Body;

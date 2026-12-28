@@ -151,6 +151,7 @@ The expected red reaches approval and reports the step 1 rejection before failin
 - 6 red: `(cd target/291-step1-red && E2E_CLUSTER=ravn291-red E2E_PROJECT=ravn291red E2E_IMAGE=ravn291-k8s:red bash scripts/e2e-k8s.sh)` → exit 1, `{"result_status":"rejected","detail":"previous_revision unsupported"}` then `FAIL: ... expected failed with restore applied` (manager, k3d)
 - 6: `E2E_CLUSTER=ravn291-e2e E2E_PROJECT=ravn291 E2E_IMAGE=ravn291-k8s:e2e bash scripts/e2e-k8s.sh` → exit 0. recovery-applied: `failed`, verify failed and the final template hash equals the pinned original (`1e2dd0af…`). recovery-competing: `frozen`, the competing rollout is kept (final `3d0530fd…`, not the original `8047041f…`). relative-scale: `requested 5 replicas exceeds per-step limit 4 from 2`. Chart acceptance PASS (manager, k3d)
 - 5: `DATABASE_URL=<disposable Postgres 17> cargo test --locked -p ravn-server transitions_keep_the_first_result -- --ignored` → 1 passed; `cargo test -p ravn-server -- --ignored` → 113 passed (manager)
+- 6: after merging main (#290 cleanup_tmp; `cleanup_root` now takes `&Rollback` because #291 made `Rollback` non-Copy), `cargo test --workspace` → 753 passed, 0 failed; `cargo test -p ravn-server -- --ignored` on Postgres 17 → 113 passed (manager)
 
 ## Review triage
 

@@ -49,7 +49,7 @@ spec:
       {{- end }}
       containers:
         - name: node-agent
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: {{ include "ravn.image" (list . .Values.image) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["ravn-node-agent"]
           {{- if .Values.metrics.agents.enabled }}

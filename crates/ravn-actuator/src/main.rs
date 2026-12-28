@@ -13,6 +13,8 @@
 //! - `RAVN_ALLOWED_UID`     — the only uid permitted to connect (ravnd's uid)
 //! - `RAVN_AGENT_ID`        — required: this host's agent UUID, the same value
 //!   `ravnd` has; commands for any other agent are rejected (#180)
+//! - `RAVN_CLEANUP_ROOTS`    — colon-separated, root-managed selection of compiled
+//!   cleanup directories, read once at startup. Unset or empty disables cleanup.
 //! - `STATE_DIRECTORY`      — set by systemd; holds the replay ledger (default
 //!   `/var/lib/ravn-actuator`)
 
@@ -30,6 +32,7 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 
+    let executor = SystemctlExecutor::from_cleanup_roots(std::env::var_os("RAVN_CLEANUP_ROOTS"))?;
     let socket =
         std::env::var("RAVN_ACTUATOR_SOCKET").unwrap_or_else(|_| "/run/ravn/actuator.sock".into());
     let allowed_uid = parse_allowed_uid(std::env::var_os("RAVN_ALLOWED_UID"))?;
@@ -57,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
         Path::new(&socket),
         initial,
         keyring_path.as_deref(),
-        SystemctlExecutor,
+        executor,
         allowed_uid,
         agent_id,
         ledger,

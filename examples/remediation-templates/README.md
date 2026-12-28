@@ -42,6 +42,7 @@ There is no arbitrary-shell capability by design.
 | `uncordon_node` | mutate | `node` | restore scheduling on the named node, minimum tier `guarded` |
 | `node_unschedulable` | read | `node` | return the scheduling flag as `"true"` or `"false"` |
 | `reload_unit` | mutate | `unit` | `systemctl reload`; tier at least `guarded` |
+| `cleanup_tmp` | mutate | `root`, `min_age_secs`, `max_files`, `max_bytes`, `dry_run` | host-only, standalone, human approval in both modes |
 | `vacuum_journal` | mutate | `max_size_mb` (≥ 256) | `journalctl --vacuum-size`; tier `dangerous` |
 
 A template whose `risk_tier` is below the floor of one of its steps fails to
@@ -90,7 +91,7 @@ string fields, including `payload.recovered` as `"true"` or `"false"`.
 ## Risk tiers control automation
 
 - `safe` — idempotent, no data loss. **Eligible for auto** where policy allows.
-- `guarded` — service-affecting but reversible. Use to **force manual approval**
+- `guarded` — requires human approval, including for bounded file deletion. Use to **force manual approval**
   per-service even where Safe-tier is auto-approved.
 - `dangerous` — wide blast radius. **Never auto-executes** — always manual.
 
@@ -137,6 +138,18 @@ kill switch and the blast-radius limits (#229: breaker, fleet and group caps)
 are not simulated, and rules scoped by host labels (#230) see no labels. Sample events for
 the shipped templates are in `templates/fixtures/`.
 
+## Enable bounded cleanup for disk or inode pressure
+
+1. Upgrade the actuator and the host relay first. Verify with `findmnt -T /var/tmp` that the example targets the filesystem under pressure. The disk tap reports the first configured path for each device. Put `/var/tmp` first for its device, or adjust the exact target match after checking the reported event and cleanup filesystem.
+2. Reserve a new directory for disposable files. As root, run `mkdir -m 0700 -- /var/tmp/ravn-cleanup` and stop if the name already exists. Provision the directory outside the actuator. Its ancestors must belong to root and any group- or other-writable ancestor must have the sticky bit. Keep the root and its mounts fixed during use. Exclude the directory from independent tmp cleaners.
+3. Give write access only to trusted root producers. Every producer must take an exclusive `flock` on the directory itself before changing entries, contents or metadata, finish and close the files, then release the lock. The actuator takes the same lock without waiting. A busy root fails the command. Live cleanup permanently unlinks files. Restore from an independent copy if recovery is needed.
+4. Set `services.ravn.agent.remediation.cleanupRoots = [ "/var/tmp/ravn-cleanup" ];` and apply the NixOS configuration. The only other compiled choice is `/tmp/ravn-cleanup`. On a distribution install use the documented unit drop-in, reload systemd and restart the actuator. Its root-managed `RAVN_CLEANUP_ROOTS` is a colon-separated list of exact paths. Opt-in gives the actuator host tmp visibility and adds only selected roots to its journal write paths under `ProtectSystem=strict`.
+5. Install `host-tmp-cleanup.toml` in the server registry. Exclude overlapping disk events from the journal vacuum matcher or remove that template first. The registry picks the first matching filename in sorted order. Sign templates where required and reload the server.
+6. The server CLI previews the steps that approval will sign. Approve the example with `dry_run = true` to inspect the live directory. It counts immediate root-owned, single-link regular files without group/other write permission, skipping links, subdirectories and mount points. Files must be strictly older than `min_age_secs` (at least 604800). Both modes stop at `max_files` (1–128), skip files larger than the remaining `max_bytes` (1–67108864), and charge sparse files their logical length. Empty files consume one file. The result reports mode, files and logical bytes, including completed work on failure.
+7. To apply, change the literal to `dry_run = false`, bump the template version, re-sign if required and reload. Review and approve a **new** proposal. It rescans current contents and may find a different eligible set. The disk tap reports recovery independently.
+
+To disable cleanup, remove the template and reload the server, then clear `cleanupRoots` and apply the configuration. For a distribution install, remove the drop-in, reload systemd and restart the actuator. The default uses private tmp and an empty allowlist.
+
 ## Sign templates and the policy
 
 With `RAVN_TEMPLATE_KEYS_DIR` set on the control plane (#244), every template
@@ -171,6 +184,7 @@ old public key and restart.
 | `k8s-oomkilled-pod-restart.toml` | kube_workload (OOMKilled) | safe | delete pod, verify Running |
 | `critical-config-drift-rollback.toml` | config_drift | dangerous | nix_rollback, **manual** |
 | `alert-deployment-scale-up.toml` | alert (DeploymentSaturated) | guarded | scale up to 4, verify Available, **manual** |
+| `host-tmp-cleanup.toml` | host_check (active disk/inodes on /var/tmp) | guarded | count eligible disposable files in a signed dry run |
 | `alert-unit-reload.toml` | alert (UnitConfigChanged) | guarded | reload the named unit, verify active, **manual** |
 | `alert-node-cordon.toml` | alert (NodeCordonRequested) | guarded | cordon the named node and verify the flag is true |
 | `alert-node-uncordon.toml` | alert (NodeUncordonRequested) | guarded | restore scheduling and verify the flag is false |

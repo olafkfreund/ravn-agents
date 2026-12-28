@@ -64,6 +64,14 @@ Environment=RAVN_ACTUATOR_SOCKET=/run/ravn/actuator.sock
 # Generate it once (uuidgen) and give ravnd.service the same value:
 #   Environment=RAVN_AGENT_ID=<uuid>
 
+# Optional /etc/systemd/system/ravn-actuator.service.d/cleanup.conf
+# Provision the selected host root as root:root, mode 0700 from creation.
+# Copy the following four lines without the comment prefixes.
+# [Service]
+# Environment=RAVN_CLEANUP_ROOTS=/var/tmp/ravn-cleanup
+# PrivateTmp=no
+# ReadWritePaths=/var/tmp/ravn-cleanup
+
 # ---- Hardening (mirrors nixos/modules/agent.nix ravn-actuator block) ----
 # No network at all; only AF_UNIX to systemd D-Bus and its own socket.
 NoNewPrivileges=yes

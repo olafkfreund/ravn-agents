@@ -29,7 +29,7 @@ use crate::event::{AgentId, Source};
 pub enum RiskTier {
     /// Idempotent, no data loss (e.g. `reset_failed`, `restart_unit`).
     Safe,
-    /// Service-affecting but reversible (e.g. `nix_rollback`, `kill_process`).
+    /// Requires human approval (e.g. a service reload or bounded file cleanup).
     Guarded,
     /// Potential data loss or wide blast radius. Never auto-executes.
     Dangerous,
@@ -123,6 +123,31 @@ pub enum Capability {
     /// Vacuum archived journal files down to `max_size_mb` (at least
     /// [`MIN_JOURNAL_VACUUM_MB`]).
     VacuumJournal { max_size_mb: u32 },
+    /// Inspect or delete bounded, old disposable files under one compiled root.
+    CleanupTmp {
+        root: CleanupRoot,
+        min_age_secs: u32,
+        max_files: u32,
+        max_bytes: u32,
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum CleanupRoot {
+    #[serde(rename = "/tmp/ravn-cleanup")]
+    Tmp,
+    #[serde(rename = "/var/tmp/ravn-cleanup")]
+    VarTmp,
+}
+
+impl CleanupRoot {
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Tmp => "/tmp/ravn-cleanup",
+            Self::VarTmp => "/var/tmp/ravn-cleanup",
+        }
+    }
 }
 
 /// The most replicas `scale_deployment` may ask for (#247).
@@ -130,6 +155,35 @@ pub const MAX_SCALE_REPLICAS: u32 = 20;
 
 /// The smallest journal size `vacuum_journal` may shrink to, in MB (#247).
 pub const MIN_JOURNAL_VACUUM_MB: u32 = 256;
+
+pub const MIN_CLEANUP_AGE_SECS: u32 = 604800;
+pub const MAX_CLEANUP_FILES: u32 = 128;
+pub const MAX_CLEANUP_BYTES: u32 = 67108864;
+
+/// A cleanup budget covers the entire command. Checks and rollback cannot
+/// accompany it. Return its root for the executor's local admission decision.
+pub fn cleanup_root(
+    preconditions: &[Condition],
+    steps: &[Capability],
+    verify: Option<&Verify>,
+    rollback: &Rollback,
+) -> Result<Option<CleanupRoot>, TemplateError> {
+    if let ([], [Capability::CleanupTmp { root, .. }], None, Rollback::None) =
+        (preconditions, steps, verify, rollback)
+    {
+        return Ok(Some(*root));
+    }
+    if preconditions
+        .iter()
+        .map(|p| &p.check)
+        .chain(steps)
+        .chain(verify.map(|v| &v.check))
+        .any(|c| matches!(c, Capability::CleanupTmp { .. }))
+    {
+        return Err(TemplateError::CleanupShape);
+    }
+    Ok(None)
+}
 
 impl Capability {
     /// Whether this capability only observes (never mutates) host state. Used to
@@ -162,6 +216,19 @@ impl Capability {
             Capability::VacuumJournal { max_size_mb } if *max_size_mb < MIN_JOURNAL_VACUUM_MB => {
                 out("max_size_mb", *max_size_mb)
             }
+            Capability::CleanupTmp { min_age_secs, .. } if *min_age_secs < MIN_CLEANUP_AGE_SECS => {
+                out("min_age_secs", *min_age_secs)
+            }
+            Capability::CleanupTmp { max_files, .. }
+                if !(1..=MAX_CLEANUP_FILES).contains(max_files) =>
+            {
+                out("max_files", *max_files)
+            }
+            Capability::CleanupTmp { max_bytes, .. }
+                if !(1..=MAX_CLEANUP_BYTES).contains(max_bytes) =>
+            {
+                out("max_bytes", *max_bytes)
+            }
             _ => Ok(()),
         }
     }
@@ -181,6 +248,7 @@ impl Capability {
             | Capability::NodeUnschedulable { .. } => RiskTier::Safe,
             Capability::RolloutUndo { .. }
             | Capability::ScaleDeployment { .. }
+            | Capability::CleanupTmp { .. }
             | Capability::ReloadUnit { .. }
             | Capability::CordonNode { .. }
             | Capability::UncordonNode { .. } => RiskTier::Guarded,
@@ -219,7 +287,7 @@ impl Capability {
                 unit: resolve_str(unit, values)?,
             },
             // No string fields to resolve.
-            Capability::NixRollback => Capability::NixRollback,
+            Capability::NixRollback | Capability::CleanupTmp { .. } => self.clone(),
             // K8s identifiers are validated at resolve time (#145): a hostile or
             // malformed template parameter is rejected before any envelope is built.
             Capability::DeletePod { namespace, pod } => {
@@ -603,6 +671,12 @@ impl Template {
     /// preconditions, steps, or verify must be a declared parameter, and every
     /// check capability must be read-only.
     pub fn validate(&self) -> Result<(), TemplateError> {
+        cleanup_root(
+            &self.preconditions,
+            &self.steps,
+            self.verify.as_ref(),
+            &self.rollback,
+        )?;
         for (path, matcher) in &self.match_.conditions {
             matcher.validate(path)?;
         }
@@ -694,6 +768,7 @@ impl Template {
 pub enum TemplateError {
     InvalidRollback,
     BadMatcher(String),
+    CleanupShape,
     /// A `{{name}}` placeholder referenced a parameter the template didn't declare.
     UndeclaredParameter(String),
     /// A precondition or verify used a capability that mutates host state.
@@ -713,6 +788,9 @@ impl std::fmt::Display for TemplateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TemplateError::InvalidRollback => RenderError::InvalidRollback.fmt(f),
+            TemplateError::CleanupShape => {
+                f.write_str("cleanup_tmp requires one step, no checks and no rollback")
+            }
             TemplateError::BadMatcher(reason) => f.write_str(reason),
             TemplateError::UndeclaredParameter(p) => {
                 write!(f, "template uses undeclared parameter {{{{{p}}}}}")
@@ -843,7 +921,8 @@ impl std::fmt::Display for RenderError {
             RenderError::OutOfBounds { field, value } => write!(
                 f,
                 "{field} = {value} is out of bounds (replicas 1..={MAX_SCALE_REPLICAS}, \
-                 max_size_mb >= {MIN_JOURNAL_VACUUM_MB})"
+                 max_size_mb >= {MIN_JOURNAL_VACUUM_MB}, min_age_secs >= {MIN_CLEANUP_AGE_SECS}, \
+                 max_files 1..={MAX_CLEANUP_FILES}, max_bytes 1..={MAX_CLEANUP_BYTES})"
             ),
             RenderError::InvalidUnit(unit) => write!(f, "invalid systemd unit name: {unit:?}"),
         }
@@ -884,7 +963,9 @@ fn placeholders_in_capability(cap: &Capability) -> Vec<String> {
         | Capability::UnitState { unit }
         | Capability::ReloadUnit { unit } => placeholders_in_str(unit),
         // No string fields, so no placeholders.
-        Capability::NixRollback | Capability::VacuumJournal { .. } => Vec::new(),
+        Capability::NixRollback
+        | Capability::VacuumJournal { .. }
+        | Capability::CleanupTmp { .. } => Vec::new(),
         Capability::CordonNode { node }
         | Capability::UncordonNode { node }
         | Capability::NodeUnschedulable { node } => placeholders_in_str(node),
@@ -1646,6 +1727,60 @@ mod tests {
         "#
         );
         toml::from_str(&src).expect("parse")
+    }
+
+    #[test]
+    fn cleanup_template_bounds_and_shape() {
+        let step = r#"capability = "cleanup_tmp"
+            root = "/var/tmp/ravn-cleanup"
+            min_age_secs = 604800
+            max_files = 128
+            max_bytes = 67108864
+            dry_run = true"#;
+        for dry in ["true", "false"] {
+            let literal = step.replace("true", dry);
+            let mut t = floor_template("guarded", &literal);
+            t.validate().unwrap();
+            assert_eq!(t.steps[0].resolve(&BTreeMap::new()).unwrap(), t.steps[0]);
+            assert!(floor_template("safe", &literal).validate().is_err());
+            t.steps.push(Capability::NixRollback);
+            assert!(t.validate().is_err());
+        }
+        for (from, to) in [
+            ("604800", "604799"),
+            ("128", "129"),
+            ("128", "0"),
+            ("67108864", "67108865"),
+            ("67108864", "0"),
+        ] {
+            let t = floor_template("guarded", &step.replace(from, to));
+            assert!(t.validate().is_err());
+            assert!(t.steps[0].resolve(&BTreeMap::new()).is_err());
+        }
+        floor_template(
+            "guarded",
+            &step.replace("128", "1").replace("67108864", "1"),
+        )
+        .validate()
+        .unwrap();
+        let cap: serde_json::Value =
+            serde_json::to_value(&floor_template("guarded", step).steps[0]).unwrap();
+        for field in ["root", "min_age_secs", "max_files", "max_bytes", "dry_run"] {
+            let mut missing = cap.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<Capability>(missing).is_err());
+        }
+        for root in [
+            "/other",
+            "../tmp/ravn-cleanup",
+            "/tmp/ravn-cleanup.bak",
+            "{{root}}",
+            "/tmp/ravn-cleanup/",
+        ] {
+            let mut invalid = cap.clone();
+            invalid["root"] = root.into();
+            assert!(serde_json::from_value::<Capability>(invalid).is_err());
+        }
     }
 
     #[test]

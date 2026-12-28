@@ -229,6 +229,73 @@ mod tests {
     }
 
     #[test]
+    fn dryrun_cleanup_matches_only_active_pressure_on_its_target() {
+        use crate::command::CommandSigner;
+        use crate::remediation::{build_command, build_proposal};
+        use ravn_core::ApprovalRef;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tpl = repo("examples/remediation-templates/host-tmp-cleanup.toml");
+        std::fs::copy(tpl, dir.path().join("cleanup.toml")).unwrap();
+        let registry = TemplateRegistry::load_dir(dir.path(), None).unwrap();
+        let source: Value =
+            serde_json::from_slice(&std::fs::read(fixture("disk-high")).unwrap()).unwrap();
+        let path = dir.path().join("event.json");
+        let expected = json!([{
+            "capability": "cleanup_tmp", "root": "/var/tmp/ravn-cleanup", "min_age_secs": 604800,
+            "max_files": 128, "max_bytes": 67108864, "dry_run": true
+        }]);
+        let signer = CommandSigner::load_or_generate(None).unwrap();
+        for (check, target, recovered, matches) in [
+            ("disk", "/var/tmp", false, true),
+            ("inodes", "/var/tmp", false, true),
+            ("disk", "/var/tmp", true, false),
+            ("inodes", "/var/tmp", true, false),
+            ("disk", "/var", false, false),
+            ("inodes", "/var/tmp/other", false, false),
+            ("load", "/var/tmp", false, false),
+        ] {
+            let mut event = source.clone();
+            event["payload"]["check"] = json!(check);
+            event["payload"]["target"] = json!(target);
+            event["payload"]["recovered"] = json!(recovered);
+            std::fs::write(&path, event.to_string()).unwrap();
+            let preview = run(dir.path(), &path, None, true, None).unwrap();
+            let shipped = test(&path, None, true);
+            if check == "disk" && !recovered {
+                assert_eq!(shipped["template"]["id"], "journal-vacuum-disk-high");
+            } else {
+                assert!(shipped["template"].is_null());
+            }
+            if !matches {
+                assert_eq!(preview, json!({"template": null}));
+                continue;
+            }
+            assert_eq!(preview["template"]["id"], "host-tmp-cleanup");
+            assert_eq!(preview["template"]["risk_tier"], "guarded");
+            assert_eq!(preview["policy"], "approve");
+            assert_eq!(preview["steps"], expected);
+            let event = serde_json::from_value(event).unwrap();
+            let tpl = registry.match_event(&event).unwrap();
+            let proposal = build_proposal(tpl, &event, resolve_params(tpl, &event).unwrap());
+            let signed = build_command(
+                &proposal,
+                tpl,
+                &signer,
+                ApprovalRef::Human {
+                    user: "operator".into(),
+                    approved_at: chrono::Utc::now(),
+                },
+                60,
+            )
+            .unwrap();
+            let ring = ravn_crypto::Keyring::from_json(signer.keyring_json()).unwrap();
+            ravn_crypto::verify_envelope_with(&ring, &signed, chrono::Utc::now()).unwrap();
+            assert_eq!(serde_json::to_value(signed.steps).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn dryrun_node_actions_require_approval_in_examples_only() {
         let node = "worker-1.eu.example";
         for (id, action, expected) in [

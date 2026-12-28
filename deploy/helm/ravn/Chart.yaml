@@ -10,7 +10,7 @@ description: >-
 type: application
 
 # Chart version — bump on every chart change (semver).
-version: 0.5.0
+version: 0.5.1
 
 # Version of the ravn-k8s binaries this chart ships by default.
 # Override with --set image.tag=<sha> for a specific build.

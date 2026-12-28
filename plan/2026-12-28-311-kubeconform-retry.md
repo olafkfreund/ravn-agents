@@ -62,3 +62,4 @@ None yet.
 - O1: `kubeconform -strict` on a ConfigMap with an unknown field → output has no `failed downloading schema` (count 0), so it fails without a retry; download retries are proven by the PR's helm-ci job
 
 ## Review triage
+- agy-diff r1: 0 findings

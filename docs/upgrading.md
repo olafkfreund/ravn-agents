@@ -35,7 +35,7 @@ database is writable.
 
 Migration `0019_chat_tokens.sql` runs at server startup. Notifications keep their
 existing format until the file named by `RAVN_NOTIFY_FILE` sets a top-level
-`chat_callback_url` and at least one sink sets `approver`. Expose
+`chat_callback_url` and at least one webhook or ntfy sink sets `approver`. Email delivers proposals for review in the portal. Expose
 `POST /chat/callback` through your proxy only when using chat decisions. Use
 HTTPS for both the sink and callback, or HTTP on loopback.
 
@@ -400,28 +400,42 @@ changes.
 ## Outbound notifications ([#231](https://github.com/olafkfreund/ravn-agents/issues/231))
 
 Nothing changes unless you set `RAVN_NOTIFY_FILE`. Set, it names a TOML file
-of `[[sink]]` and `[[route]]` tables that routes notifications to webhook, ntfy and
-Slack sinks. See [`examples/notify.toml`](https://github.com/olafkfreund/ravn-agents/blob/main/examples/notify.toml).
+of `[[sink]]` and `[[route]]` tables that routes notifications to webhook, ntfy, email
+and Slack sinks. See [`examples/notify.toml`](https://github.com/olafkfreund/ravn-agents/blob/main/examples/notify.toml).
 
-- Three kinds: `event` (every newly stored event; not a replay or a late
-  explanation), `proposal` (a remediation waiting for approval) and `auto` (a
+- Routes can select `event` (a new event that opens an incident or has no
+  tracked incident), `proposal` (a remediation waiting for approval) and `auto` (a
   remediation that was auto-executed). A route matches by `min_severity`,
   `kinds` and a `host` glob; an absent field matches everything. Every
   matching route counts, one copy per sink.
 - A webhook gets one JSON POST (`source`, `kind`, `severity`, `host`, `title`,
-  `event_id`, `proposal_id`, `occurred_at`); ntfy gets `<host>: <title>` with a
+  `event_id`, `proposal_id`, `incident_id`, `occurred_at`). Ntfy gets `<host>: <title>` with a
   `Title` header and `Priority` 1-5 for `info`..`critical`. Host and title are
   redacted before they leave.
-- Delivery is at most once: no retry and no outbox. A full queue (256) or a
-  sink that fails or takes over 10 s drops the notification; ingestion never
-  waits. `ravn_notifications_total{outcome="sent|failed|dropped"}` counts them.
+- Email (`kind = "email"`) sends one plain-text message with the redacted
+  host and title, event ID, occurrence time, and any proposal or incident ID.
+  All recipients can see the full `to` list.
+- Set `smtp_host` to the bare relay host and `tls` to `starttls` (port 587)
+  or `implicit` (port 465). Both verify the relay name and certificate chain
+  against the server’s OS trust store. An optional `port` overrides the default.
+- Set `username` and mount a UTF-8 password file. For example,
+  `LoadCredential=smtp-password:/run/agenix/smtp-password` exposes
+  `/run/credentials/ravn-server.service/smtp-password` to the service.
+  Set `password_file` to that path or to a file mounted from a secret volume.
+  One final LF or CRLF is stripped. Restart the server after rotating the file.
+- Delivery is at most once. The ten-second deadline covers the whole SMTP send,
+  including DNS, TLS and the relay response. In `ravn_notifications_total`,
+  `sent` counts successful handoffs, `failed` counts submission errors or
+  timeouts, and `dropped` counts items rejected by a full (256) or closed
+  queue. SMTP failures log the sink and a fixed reason, such as
+  `SMTP submission failed` or `timed out`.
 - Tokens come only from `token_file`, sent as `Authorization: Bearer`. With
   systemd, `LoadCredential=notify-ops:/run/agenix/notify-ops` makes it
   `/run/credentials/ravn-server.service/notify-ops`. A token needs an `https`
   URL unless the host is `localhost` or a loopback address. URLs and tokens
   are never logged.
-- A set but missing, unreadable or invalid file stops the start with a reason
-  that names the sink or route. Email (#239) remains open.
+- A missing, unreadable or invalid routing file stops startup. Configuration
+  errors identify the relevant sink, route or line.
 
 ### Slack incoming webhooks (#240)
 

@@ -426,12 +426,10 @@ export function Settings() {
           </div>
           <p className="text-xs text-fg-mute">
             Use <code className="font-mono">RAVN_NOTIFY_FILE</code> on the server to route alerts to
-            webhook, ntfy and Slack sinks by severity, kind and host. For Slack, set{" "}
+            webhook, ntfy, email and Slack sinks by severity, kind and host. For Slack, set{" "}
             <code className="font-mono">url_file</code> and <code className="font-mono">portal_url</code>.
             Follow the link in a Slack proposal to approve or reject it in the portal. See{" "}
             <a href="https://github.com/olafkfreund/ravn-agents/blob/main/examples/notify.toml" className="text-accent hover:underline">examples/notify.toml</a>.
-            Email is tracked in{" "}
-            <a href="https://github.com/olafkfreund/ravn-agents/issues/239" className="text-accent hover:underline">#239</a>.
           </p>
         </div>
 

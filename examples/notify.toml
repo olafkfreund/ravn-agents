@@ -68,3 +68,22 @@ min_severity = "error"
 # [[route]]
 # sink = "ops-slack"
 # min_severity = "error"
+
+# Email submits one message with all recipients visible in To. The relay must
+# support verified STARTTLS (default port 587) or implicit TLS ("implicit",
+# default port 465). Set port to override. The whole send has a 10 s deadline.
+# Mount the password file and restart ravn-server after rotating its contents.
+# Uncomment both tables to enable email.
+# [[sink]]
+# name = "on-call"
+# kind = "email"
+# smtp_host = "smtp.example.org"
+# tls = "starttls"
+# username = "ravn"
+# password_file = "/run/credentials/ravn-server.service/smtp-password"
+# from = "ravn@example.org"
+# to = ["oncall@example.org", "ops@example.org"]
+
+# [[route]]
+# sink = "on-call"
+# min_severity = "error"

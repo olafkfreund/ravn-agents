@@ -1,4 +1,4 @@
-//! Outbound notifications: webhook, ntfy and Slack sinks with routing rules.
+//! Outbound notifications (#231): webhook, ntfy, email and Slack sinks with routing rules.
 //!
 //! `RAVN_NOTIFY_FILE` names a TOML file of `[[sink]]` and `[[route]]` tables
 //! (see `examples/notify.toml`). Three kinds are sent: a newly stored event
@@ -10,15 +10,22 @@
 //!
 //! The host and title sent to sinks pass through
 //! `ravn_core::redact`. Never logged: a sink's URL (a webhook URL or ntfy
-//! topic can be the secret), its token, or a request body. That is why
-//! `Sink` has no `Debug`, transport errors go through
-//! `reqwest::Error::without_url`, and TOML errors print only the parser's
-//! message (its `Display` quotes the source line).
+//! topic can be the secret), credentials, request bodies or SMTP replies.
 
-use std::{net::IpAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    net::IpAddr,
+    num::NonZeroU16,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{anyhow, bail, Context};
 use chrono::{DateTime, Utc};
+use lettre::{
+    message::header::ContentType, transport::smtp::authentication::Credentials, Address,
+    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+};
 use ravn_core::{Event, Severity};
 use serde::Deserialize;
 use tokio::sync::{mpsc, Mutex};
@@ -28,6 +35,7 @@ use crate::{db, metrics::Metrics, policy::glob_match, remediation::severity_str}
 
 /// Queue capacity between the callers and the delivery worker.
 pub const QUEUE: usize = 256;
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,15 +48,12 @@ struct NotifyFile {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct SinkSpec {
     approver: Option<String>,
     name: String,
-    kind: SinkKind,
-    url: Option<String>,
-    url_file: Option<std::path::PathBuf>,
-    portal_url: Option<String>,
-    token_file: Option<std::path::PathBuf>,
+    kind: toml::Spanned<toml::Value>,
+    #[serde(flatten)]
+    fields: toml::Table,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +70,7 @@ struct RouteSpec {
 enum SinkKind {
     Webhook,
     Ntfy,
+    Email,
     Slack,
 }
 
@@ -87,15 +93,267 @@ impl Kind {
     }
 }
 
-/// A delivery target. No `Debug` or `Display`: the URL and token must never
-/// reach a log line.
+/// Credential-bearing delivery targets have no Debug or Display implementation.
 struct Sink {
     approver: Option<String>,
     name: String,
-    kind: SinkKind,
+    transport: Transport,
+}
+
+enum Transport {
+    Webhook(HttpSink),
+    Ntfy(HttpSink),
+    Email(Box<EmailSink>),
+    Slack {
+        url: reqwest::Url,
+        portal_url: reqwest::Url,
+    },
+}
+
+struct HttpSink {
     url: reqwest::Url,
-    portal_url: Option<reqwest::Url>,
     token: Option<String>,
+}
+
+impl HttpSink {
+    fn post(&self, client: &reqwest::Client) -> reqwest::RequestBuilder {
+        let request = client.post(self.url.clone());
+        match &self.token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
+    }
+}
+
+struct EmailSink {
+    smtp: AsyncSmtpTransport<Tokio1Executor>,
+    from: Address,
+    to: Vec<Address>,
+}
+
+impl SinkSpec {
+    fn optional<T: serde::de::DeserializeOwned>(&mut self, key: &str) -> anyhow::Result<Option<T>> {
+        self.fields
+            .remove(key)
+            .map(|v| v.try_into().map_err(|_| anyhow!("{key}: invalid value")))
+            .transpose()
+    }
+
+    fn required<T: serde::de::DeserializeOwned>(&mut self, key: &str) -> anyhow::Result<T> {
+        self.optional(key)?
+            .ok_or_else(|| anyhow!("missing field `{key}`"))
+    }
+
+    fn load(mut self, chat_url: Option<&reqwest::Url>, source: &str) -> anyhow::Result<Sink> {
+        let kind: SinkKind = self.kind.get_ref().clone().try_into().map_err(|_| {
+            let line = source[..self.kind.span().start]
+                .bytes()
+                .filter(|&c| c == b'\n')
+                .count()
+                + 1;
+            anyhow!("line {line}: kind: invalid value")
+        })?;
+        if self.approver.is_some() && matches!(kind, SinkKind::Slack | SinkKind::Email) {
+            bail!("approver is only supported for webhook and ntfy");
+        }
+        let transport = match kind {
+            SinkKind::Email => Transport::Email(Box::new(EmailSink::load(&mut self)?)),
+            SinkKind::Slack => {
+                let file: PathBuf = self.required("url_file")?;
+                let raw =
+                    std::fs::read_to_string(file).map_err(|e| anyhow!("reading url_file: {e}"))?;
+                let url = slack_url(raw.trim()).ok_or_else(|| {
+                    anyhow!("url_file needs an HTTPS URL (HTTP on loopback) without userinfo")
+                })?;
+                let portal: String = self.required("portal_url")?;
+                let portal_url = slack_url(&portal)
+                    .filter(|_| {
+                        // Check the supplied path before URL normalization can discard dot segments.
+                        portal.split_once("://").is_some_and(|(_, authority)| {
+                            !authority
+                                .strip_suffix('/')
+                                .unwrap_or(authority)
+                                .contains(['/', '?', '#'])
+                        })
+                    })
+                    .ok_or_else(|| {
+                        anyhow!("portal_url needs an HTTPS origin (HTTP on loopback)")
+                    })?;
+                Transport::Slack { url, portal_url }
+            }
+            SinkKind::Webhook | SinkKind::Ntfy => {
+                let raw: String = self.required("url")?;
+                let url =
+                    reqwest::Url::parse(&raw).map_err(|_| anyhow!("url is not a valid URL"))?;
+                if !matches!(url.scheme(), "http" | "https") {
+                    bail!("url scheme must be http or https");
+                }
+                if let Some(approver) = &self.approver {
+                    if approver.trim().is_empty() {
+                        bail!("approver is empty");
+                    }
+                    if chat_url.is_none() {
+                        bail!("approver needs a chat_callback_url");
+                    }
+                }
+                let token_file: Option<PathBuf> = self.optional("token_file")?;
+                if (self.approver.is_some() || token_file.is_some())
+                    && url.scheme() == "http"
+                    && !is_loopback(&url)
+                {
+                    bail!("a token needs an https url unless the host is loopback");
+                }
+                let token = match token_file {
+                    None => None,
+                    Some(file) => {
+                        let raw = std::fs::read_to_string(file)
+                            .map_err(|e| anyhow!("reading token_file: {e}"))?;
+                        let token = raw.trim().to_owned();
+                        if token.is_empty() {
+                            bail!("token_file is empty");
+                        }
+                        if reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+                            .is_err()
+                        {
+                            bail!("the token is not a valid HTTP header value");
+                        }
+                        Some(token)
+                    }
+                };
+                let http = HttpSink { url, token };
+                if kind == SinkKind::Webhook {
+                    Transport::Webhook(http)
+                } else {
+                    Transport::Ntfy(http)
+                }
+            }
+        };
+        if let Some(key) = self.fields.keys().next() {
+            bail!("{}", field_diagnostic("unknown field", key));
+        }
+        Ok(Sink {
+            name: self.name,
+            approver: self.approver,
+            transport,
+        })
+    }
+}
+
+fn field_diagnostic(reason: &str, key: &str) -> String {
+    if !key.is_empty() && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        format!("{reason} `{key}`")
+    } else {
+        reason.to_owned()
+    }
+}
+
+impl EmailSink {
+    fn load(spec: &mut SinkSpec) -> anyhow::Result<Self> {
+        let host: String = spec.required("smtp_host")?;
+        let dns = host.strip_suffix('.').unwrap_or(&host);
+        if host.parse::<IpAddr>().is_err()
+            && !(dns.len() <= 253
+                && dns.split('.').all(|label| {
+                    (1..=63).contains(&label.len())
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }))
+        {
+            bail!("smtp_host must be a bare DNS name or IP address");
+        }
+        let tls: String = spec.required("tls")?;
+        let mut builder = match tls.as_str() {
+            "starttls" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host),
+            "implicit" => AsyncSmtpTransport::<Tokio1Executor>::relay(&host),
+            _ => bail!("tls must be starttls or implicit"),
+        }
+        .map_err(|_| anyhow!("tls setup failed"))?;
+        if let Some(port) = spec.optional::<NonZeroU16>("port")? {
+            builder = builder.port(port.get());
+        }
+        let username: String = spec.required("username")?;
+        if username.trim().is_empty() || username.contains(char::is_control) {
+            bail!("username must be nonblank and free of control characters");
+        }
+        let address = |raw: String, field: &str| {
+            if raw.contains(char::is_control) {
+                bail!("{field}: invalid address");
+            }
+            raw.parse::<Address>()
+                .map_err(|_| anyhow!("{field}: invalid address"))
+        };
+        let from = address(spec.required("from")?, "from")?;
+        let to = spec
+            .required::<Vec<String>>("to")?
+            .into_iter()
+            .map(|s| address(s, "to"))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if to.is_empty() {
+            bail!("to needs at least one address");
+        }
+        let file: PathBuf = spec.required("password_file")?;
+        let password = read_smtp_password(&file)?;
+        let smtp = builder
+            .credentials(Credentials::new(username, password))
+            .build();
+        Ok(Self { smtp, from, to })
+    }
+
+    async fn submit(
+        &self,
+        transport: &(impl AsyncTransport + Sync),
+        n: &Notification,
+    ) -> Result<(), String> {
+        let mut message = Message::builder().from(self.from.clone().into());
+        for to in &self.to {
+            message = message.to(to.clone().into());
+        }
+        let mut body = format!(
+            "Host: {}\nTitle: {}\nEvent: {}\nOccurred at: {}",
+            n.host,
+            n.title,
+            n.event_id,
+            n.occurred_at.to_rfc3339()
+        );
+        if let Some(id) = n.proposal_id {
+            body.push_str(&format!("\nProposal: {id}"));
+        }
+        if let Some(id) = n.incident_id {
+            body.push_str(&format!("\nIncident: {id}"));
+        }
+        let message = message
+            .subject(format!(
+                "Ravn {} {}",
+                n.kind.as_str(),
+                severity_str(n.severity)
+            ))
+            .header(ContentType::TEXT_PLAIN)
+            .body(body)
+            .map_err(|_| "SMTP message construction failed")?;
+        tokio::time::timeout(DELIVERY_TIMEOUT, transport.send(message))
+            .await
+            .map_err(|_| "timed out")?
+            .map(|_| ())
+            .map_err(|_| "SMTP submission failed".into())
+    }
+}
+
+fn read_smtp_password(file: &Path) -> anyhow::Result<String> {
+    let mut password =
+        std::fs::read_to_string(file).map_err(|_| anyhow!("cannot read password_file as UTF-8"))?;
+    if password.ends_with('\n') {
+        password.pop();
+        if password.ends_with('\r') {
+            password.pop();
+        }
+    }
+    if password.is_empty() || password.contains(['\r', '\n']) {
+        bail!("password_file must contain one nonempty line");
+    }
+    Ok(password)
 }
 
 /// One routing rule; an absent field matches everything.
@@ -137,12 +395,15 @@ pub fn load_file(path: &Path) -> anyhow::Result<NotifyConfig> {
             .span()
             .and_then(|s| text.get(..s.start))
             .map_or(0, |before| before.matches('\n').count() + 1);
-        // Never `e.to_string()`: it quotes the source line, which can hold a URL.
-        // serde's message quotes a bad value too, so hide it when it holds one.
-        let message = match e.message() {
-            m if m.contains("://") => "invalid value (not shown: it holds a URL)",
-            m => m,
-        };
+        // The parser can quote rejected values even in message(), without its source snippet.
+        let message = ["unknown field", "missing field"]
+            .into_iter()
+            .filter(|_| !e.message().contains("://"))
+            .find_map(|prefix| {
+                let rest = e.message().strip_prefix(prefix)?.strip_prefix(" `")?;
+                Some(field_diagnostic(prefix, rest.split_once('`')?.0))
+            })
+            .unwrap_or_else(|| "invalid value".into());
         anyhow!("parsing {} line {line}: {message}", path.display())
     })?;
 
@@ -170,44 +431,8 @@ pub fn load_file(path: &Path) -> anyhow::Result<NotifyConfig> {
         if sinks.iter().any(|k| &k.name == name) {
             bail!("sink {name:?}: duplicate name");
         }
-        let (url, portal_url) = s.urls()?;
-        if let Some(approver) = &s.approver {
-            if approver.trim().is_empty() {
-                bail!("sink {name:?}: approver is empty");
-            }
-            if chat_url.is_none() {
-                bail!("sink {name:?}: approver needs a chat_callback_url");
-            }
-        }
-        if (s.approver.is_some() || s.token_file.is_some())
-            && url.scheme() == "http"
-            && !is_loopback(&url)
-        {
-            bail!("sink {name:?}: a token needs an https url unless the host is loopback");
-        }
-        let token = match s.token_file {
-            None => None,
-            Some(file) => {
-                let raw = std::fs::read_to_string(&file)
-                    .map_err(|e| anyhow!("sink {name:?}: reading token_file: {e}"))?;
-                let token = raw.trim().to_string();
-                if token.is_empty() {
-                    bail!("sink {name:?}: token_file is empty");
-                }
-                if reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).is_err() {
-                    bail!("sink {name:?}: the token is not a valid HTTP header value");
-                }
-                Some(token)
-            }
-        };
-        sinks.push(Sink {
-            approver: s.approver,
-            name: s.name,
-            kind: s.kind,
-            url,
-            portal_url,
-            token,
-        });
+        let context = format!("sink {name:?}");
+        sinks.push(s.load(chat_url.as_ref(), &text).context(context)?);
     }
 
     let mut routes = Vec::new();
@@ -250,60 +475,6 @@ fn is_loopback(url: &reqwest::Url) -> bool {
             .parse::<IpAddr>()
             .is_ok_and(|ip| ip.is_loopback()),
         None => false,
-    }
-}
-
-impl SinkSpec {
-    fn urls(&self) -> anyhow::Result<(reqwest::Url, Option<reqwest::Url>)> {
-        let name = &self.name;
-        if self.kind != SinkKind::Slack {
-            if self.url_file.is_some() || self.portal_url.is_some() {
-                bail!("sink {name:?}: url_file and portal_url are only supported for Slack");
-            }
-            let raw = self
-                .url
-                .as_deref()
-                .ok_or_else(|| anyhow!("sink {name:?}: missing url"))?;
-            let url = reqwest::Url::parse(raw)
-                .map_err(|_| anyhow!("sink {name:?}: url is not a valid URL"))?;
-            if !matches!(url.scheme(), "http" | "https") {
-                bail!("sink {name:?}: url scheme must be http or https");
-            }
-            return Ok((url, None));
-        }
-
-        if self.url.is_some() || self.token_file.is_some() || self.approver.is_some() {
-            bail!("sink {name:?}: Slack does not accept url, token_file or approver");
-        }
-        let file = self
-            .url_file
-            .as_ref()
-            .ok_or_else(|| anyhow!("sink {name:?}: missing url_file"))?;
-        let raw = std::fs::read_to_string(file)
-            .map_err(|e| anyhow!("sink {name:?}: reading url_file: {e}"))?;
-        let url = slack_url(raw.trim()).ok_or_else(|| {
-            anyhow!(
-                "sink {name:?}: url_file needs an HTTPS URL (HTTP on loopback) without userinfo"
-            )
-        })?;
-        let portal = self
-            .portal_url
-            .as_deref()
-            .ok_or_else(|| anyhow!("sink {name:?}: missing portal_url"))?;
-        let origin = slack_url(portal)
-            .filter(|_| {
-                // Check the supplied path before URL normalization can discard dot segments.
-                portal.split_once("://").is_some_and(|(_, authority)| {
-                    !authority
-                        .strip_suffix('/')
-                        .unwrap_or(authority)
-                        .contains(['/', '?', '#'])
-                })
-            })
-            .ok_or_else(|| {
-                anyhow!("sink {name:?}: portal_url needs an HTTPS origin (HTTP on loopback)")
-            })?;
-        Ok((url, Some(origin)))
     }
 }
 
@@ -386,7 +557,7 @@ pub struct Delivery {
 pub fn channel(config: NotifyConfig, pool: Option<sqlx::PgPool>) -> (Notifier, Delivery) {
     let (tx, rx) = mpsc::channel(QUEUE);
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(DELIVERY_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("building HTTP client");
@@ -429,15 +600,10 @@ async fn deliver(
     n: &Notification,
     callback: Option<(&reqwest::Url, &str, &str)>,
 ) -> Result<(), String> {
-    let req = http.post(sink.url.clone());
-    let req = match sink.kind {
-        SinkKind::Slack => {
-            let origin = sink
-                .portal_url
-                .as_ref()
-                .ok_or("missing portal_url")?
-                .as_str()
-                .trim_end_matches('/');
+    let req = match &sink.transport {
+        Transport::Email(mail) => return mail.submit(&mail.smtp, n).await,
+        Transport::Slack { url, portal_url } => {
+            let origin = portal_url.as_str().trim_end_matches('/');
             let link = match (n.kind, n.proposal_id) {
                 (Kind::Event, _) => format!("{origin}/events"),
                 (_, Some(id)) => format!("{origin}/remediations/{id}"),
@@ -455,9 +621,10 @@ async fn deliver(
                 escape(&n.host),
                 escape(&n.title)
             );
-            req.json(&serde_json::json!({ "text": text }))
+            http.post(url.clone())
+                .json(&serde_json::json!({ "text": text }))
         }
-        SinkKind::Webhook => {
+        Transport::Webhook(target) => {
             let mut body = serde_json::json!({
                 "source": "ravn",
                 "kind": n.kind.as_str(),
@@ -473,10 +640,11 @@ async fn deliver(
                 body["callback"] =
                     serde_json::json!({"url": url.as_str(), "approve": approve, "reject": reject});
             }
-            req.json(&body)
+            target.post(http).json(&body)
         }
         // Header values must be ASCII without newlines, so the host goes in the body.
-        SinkKind::Ntfy => {
+        Transport::Ntfy(target) => {
+            let req = target.post(http);
             let req = if let Some((url, approve, reject)) = callback {
                 req.header("Actions", format!(
                     "http, Approve, {url}, method=POST, body={approve}, clear=true; http, Reject, {url}, method=POST, body={reject}, clear=true"
@@ -492,10 +660,6 @@ async fn deliver(
             .header("Tags", format!("ravn,{}", n.kind.as_str()))
             .body(format!("{}: {}", n.host, n.title))
         }
-    };
-    let req = match &sink.token {
-        Some(token) => req.bearer_auth(token),
-        None => req,
     };
     match req.send().await {
         Ok(resp) if resp.status().is_success() => Ok(()),
@@ -543,7 +707,13 @@ pub async fn run(delivery: Arc<Mutex<Delivery>>, metrics: Arc<Metrics>) {
             Ok(()) => metrics.notifications.with_label_values(&["sent"]).inc(),
             Err(error) => {
                 metrics.notifications.with_label_values(&["failed"]).inc();
-                tracing::warn!(sink = %sink.name, kind = ?sink.kind, %error, "notification not delivered");
+                let kind = match sink.transport {
+                    Transport::Webhook(_) => SinkKind::Webhook,
+                    Transport::Ntfy(_) => SinkKind::Ntfy,
+                    Transport::Email(_) => SinkKind::Email,
+                    Transport::Slack { .. } => SinkKind::Slack,
+                };
+                tracing::warn!(sink = %sink.name, ?kind, %error, "notification not delivered");
             }
         }
     }
@@ -559,16 +729,16 @@ pub(crate) mod tests {
         format!("ravn231-{}", "Tk9".repeat(4))
     }
 
-    /// Write `toml` (with `{dir}` replaced by the scratch directory) and load it.
+    /// Load a fixture, replacing `{dir}` with the directory containing its credentials.
+    fn load_fixture(dir: &Path, config: &str) -> anyhow::Result<NotifyConfig> {
+        let path = dir.join("notify.toml");
+        std::fs::write(&path, config.replace("{dir}", dir.to_str().unwrap())).unwrap();
+        load_file(&path)
+    }
+
     fn load(toml: &str) -> (anyhow::Result<NotifyConfig>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("notify.toml");
-        std::fs::write(
-            &path,
-            toml.replace("{dir}", &dir.path().display().to_string()),
-        )
-        .unwrap();
-        (load_file(&path), dir)
+        (load_fixture(dir.path(), toml), dir)
     }
 
     /// The load error's text; also asserts it leaks neither URL nor token (O5).
@@ -592,13 +762,327 @@ pub(crate) mod tests {
     fn load_with_token(url: &str, tok: &str) -> anyhow::Result<NotifyConfig> {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("token"), tok).unwrap();
-        let path = dir.path().join("notify.toml");
-        std::fs::write(
-            &path,
-            with_token(url).replace("{dir}", &dir.path().display().to_string()),
-        )
-        .unwrap();
-        load_file(&path)
+        load_fixture(dir.path(), &with_token(url))
+    }
+
+    const EMAIL: &str = "[[sink]]
+name='mail'
+kind='email'
+smtp_host='127.0.0.1'
+tls='starttls'
+username='ravn'
+password_file='{dir}/password'
+from='ravn@example.org'
+to=['ops@example.org','oncall@example.org']
+";
+
+    fn mail_config(config: &str, password: Option<&[u8]>) -> anyhow::Result<NotifyConfig> {
+        let dir = tempfile::tempdir().unwrap();
+        let credential = dir.path().join("password");
+        if let Some(contents) = password {
+            std::fs::write(&credential, contents).unwrap();
+        }
+        load_fixture(dir.path(), config)
+    }
+
+    #[test]
+    fn email_valid_configuration_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pw");
+        for ending in ["", "\n", "\r\n"] {
+            std::fs::write(&path, format!("  pass  {ending}")).unwrap();
+            assert_eq!(read_smtp_password(&path).unwrap(), "  pass  ");
+        }
+        for tls in ["starttls", "implicit"] {
+            let config = mail_config(
+                &EMAIL.replace("starttls", tls),
+                Some(b" password with spaces \r\n"),
+            )
+            .expect("valid email sink");
+            assert_eq!(config.sinks.len(), 1);
+            assert!(!config.chat_enabled());
+        }
+    }
+
+    #[test]
+    fn email_rejects_invalid_configuration() {
+        let secret = token();
+        let reject = |input: String, password: Option<&[u8]>, field: &str| {
+            let err = mail_config(&input, password)
+                .err()
+                .expect("expected load failure");
+            let message = format!("{err:#}");
+            assert!(!message.contains(&secret));
+            assert!(message.contains(field), "expected {field}: {message}");
+        };
+        let pw = Some(secret.as_bytes());
+        for field in [
+            "smtp_host",
+            "tls",
+            "username",
+            "password_file",
+            "from",
+            "to",
+        ] {
+            let input = EMAIL
+                .lines()
+                .filter(|line| !line.starts_with(&format!("{field}=")))
+                .collect::<Vec<_>>()
+                .join("\n");
+            reject(input, pw, field);
+        }
+        for (old, new, field) in [
+            ("'starttls'", "'plaintext'", "tls"),
+            ("'starttls'", "'opportunistic'", "tls"),
+            ("'ravn'", "'  '", "username"),
+            ("'ravn@example.org'", "'bad'", "from"),
+            ("'ravn@example.org'", "'a@b.org,c@d.org'", "from"),
+            ("'oncall@example.org'", "'bad'", "to"),
+            ("'oncall@example.org'", "\"bad\\n@example.org\"", "to"),
+            ("['ops@example.org','oncall@example.org']", "[]", "to"),
+        ] {
+            reject(EMAIL.replace(old, new), pw, field);
+        }
+        for host in ["", "a b", "smtp://host", "host/path", "a@b", "host:587"] {
+            reject(EMAIL.replace("127.0.0.1", host), pw, "smtp_host");
+        }
+        for (key, val) in [
+            ("url", "'https://h'"),
+            ("token_file", "'unused'"),
+            ("approver", "'alice'"),
+            ("port", "0"),
+            ("port", "65536"),
+            ("port", "-1"),
+        ] {
+            reject(format!("{EMAIL}{key}={val}"), pw, key);
+        }
+        reject(format!("{EMAIL}password='{secret}'"), pw, "password");
+        for contents in [
+            None,
+            Some(&b""[..]),
+            Some(b"\n"),
+            Some(b"a\nb"),
+            Some(b"a\n\n"),
+            Some(b"a\r"),
+            Some(b"\xff"),
+        ] {
+            reject(EMAIL.to_owned(), contents, "password_file");
+        }
+        for (field, value) in [
+            ("kind", "'email'"),
+            ("tls", "'starttls'"),
+            ("to", "['ops@example.org','oncall@example.org']"),
+        ] {
+            reject(EMAIL.replace(value, &format!("'{secret}'")), pw, field);
+        }
+        reject(format!("{EMAIL}port='{secret}'"), pw, "port");
+        for line in EMAIL.lines().skip(3) {
+            let key = line.split_once('=').unwrap().0;
+            reject(
+                format!("[[sink]]\nname='ops'\nkind='ntfy'\nurl='https://h'\n{line}"),
+                pw,
+                key,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn email_submits_one_redacted_message_per_kind() {
+        let config = mail_config(EMAIL, Some(token().as_bytes())).unwrap();
+        let Transport::Email(mail) = &config.sinks[0].transport else {
+            panic!("expected email")
+        };
+        let stub = lettre::transport::stub::AsyncStubTransport::new_ok();
+        let mut e = event(Severity::Error, &format!("psk={}", token()));
+        e.title = format!("token={}", token());
+        let incident = Uuid::now_v7();
+        let proposal = Uuid::now_v7();
+        for kind in [Kind::Event, Kind::Proposal, Kind::Auto] {
+            let n = match kind {
+                Kind::Event => Notification::event(&e).incident(incident),
+                _ => Notification::remediation(kind, &e, proposal, "t"),
+            };
+            mail.submit(&stub, &n).await.unwrap();
+        }
+        let messages = stub.messages().await;
+        assert_eq!(messages.len(), 3);
+        for ((envelope, text), kind) in
+            messages
+                .iter()
+                .zip([Kind::Event, Kind::Proposal, Kind::Auto])
+        {
+            assert_eq!(envelope.from().unwrap().to_string(), "ravn@example.org");
+            assert_eq!(
+                envelope
+                    .to()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                ["ops@example.org", "oncall@example.org"]
+            );
+            let (headers, body) = text.split_once("\r\n\r\n").unwrap();
+            assert!(headers.contains("From: ravn@example.org"));
+            assert!(headers.contains("To: ops@example.org, oncall@example.org"));
+            assert!(headers.contains(&format!("Subject: Ravn {} error", kind.as_str())));
+            assert!(headers.contains("Content-Type: text/plain"));
+            assert!(body.contains("Host: psk=[REDACTED]") && body.contains("token=[REDACTED]"));
+            assert!(body.contains(&e.id.to_string()) && body.contains(&e.occurred_at.to_rfc3339()));
+            assert_eq!(body.contains(&incident.to_string()), kind == Kind::Event);
+            assert_eq!(body.contains(&proposal.to_string()), kind != Kind::Event);
+            for excluded in [token().as_str(), "callback", "approve=", "nginx.service"] {
+                assert!(!text.contains(excluded));
+            }
+        }
+    }
+
+    async fn relay(tls: &str, tables: &str) -> (tokio::net::TcpListener, NotifyConfig) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = format!("{}port={port}\n{tables}", EMAIL.replace("starttls", tls));
+        let config = mail_config(&config, Some(token().as_bytes())).unwrap();
+        (listener, config)
+    }
+
+    #[tokio::test]
+    async fn email_starttls_required_before_auth_or_mail() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (listener, config) = relay("starttls", "").await;
+        let peer = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            stream
+                .get_mut()
+                .write_all(b"220 fixture ready\r\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("EHLO "));
+            stream
+                .get_mut()
+                .write_all(b"250-fixture\r\n250 AUTH PLAIN LOGIN\r\n")
+                .await
+                .unwrap();
+            line.clear();
+            if stream.read_line(&mut line).await.unwrap() > 0 {
+                assert_eq!(line, "QUIT\r\n");
+                stream.get_mut().write_all(b"221 bye\r\n").await.unwrap();
+            }
+        };
+        let n = Notification::event(&event(Severity::Error, "web"));
+        let http = client();
+        let ((), result) = tokio::join!(peer, deliver(&http, &config.sinks[0], &n, None));
+        assert_eq!(result.unwrap_err(), "SMTP submission failed");
+    }
+
+    #[tokio::test]
+    async fn email_implicit_starts_with_tls_handshake() {
+        use tokio::io::AsyncReadExt;
+        let (listener, config) = relay("implicit", "").await;
+        let peer = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0; 6];
+            stream.read_exact(&mut header).await.unwrap();
+            assert_eq!((header[0], header[1], header[5]), (22, 3, 1)); // TLS handshake, ClientHello
+        };
+        let n = Notification::event(&event(Severity::Error, "web"));
+        let http = client();
+        let ((), result) = tokio::join!(peer, deliver(&http, &config.sinks[0], &n, None));
+        assert_eq!(result.unwrap_err(), "SMTP submission failed");
+    }
+
+    #[tokio::test]
+    async fn email_relay_reply_is_hidden_from_error_and_warning() {
+        use tokio::io::AsyncWriteExt;
+        let (listener, config) = relay("starttls", "[[route]]\nsink='mail'").await;
+        let reject = || async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream
+                .write_all(format!("554 {}\r\n", token()).as_bytes())
+                .await
+                .unwrap();
+        };
+        let n = Notification::event(&event(Severity::Error, "web"));
+        let http = client();
+        let ((), result) = tokio::join!(reject(), deliver(&http, &config.sinks[0], &n, None));
+        assert_eq!(result.unwrap_err(), "SMTP submission failed");
+
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(log.reopen().unwrap())
+                .finish(),
+        );
+        let (notifier, delivery) = channel(config, None);
+        let metrics = Arc::new(Metrics::new());
+        notifier.notify(n, &metrics);
+        drop(notifier);
+        tokio::join!(
+            reject(),
+            run(Arc::new(Mutex::new(delivery)), metrics.clone())
+        );
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        assert!(
+            output.contains("notification not delivered")
+                && output.contains("SMTP submission failed")
+        );
+        assert!(!output.contains(&token()));
+        assert_eq!(
+            metrics.notifications.with_label_values(&["failed"]).get(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn email_stall_times_out_once_and_worker_drains_next_item() {
+        let (url, mut captured) = capture(StatusCode::OK).await;
+        let tables = format!("[[sink]]\nkind='webhook'\nname='web'\nurl='{url}'\n\
+            [[route]]\nsink='mail'\nmin_severity='error'\n[[route]]\nsink='mail'\nmin_severity='error'\n\
+            [[route]]\nsink='web'\nmin_severity='error'");
+        let (listener, config) = relay("starttls", &tables).await;
+        let (notifier, delivery) = channel(config, None);
+        let metrics = Arc::new(Metrics::new());
+        for level in [Severity::Info, Severity::Error] {
+            notifier.notify(Notification::event(&event(level, "web")), &metrics);
+        }
+        drop(notifier);
+        let start = tokio::time::Instant::now();
+        let worker = run(Arc::new(Mutex::new(delivery)), metrics.clone());
+        let slow_relay = async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            stream
+                .get_mut()
+                .write_all(b"220 fixture ready\r\n")
+                .await
+                .unwrap();
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("EHLO "));
+            line.clear();
+            assert_eq!(stream.read_line(&mut line).await.unwrap(), 0);
+        };
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(worker, slow_relay)
+        })
+        .await
+        .expect("worker deadline and queue drain");
+        assert!(start.elapsed() >= Duration::from_secs(10));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        assert!(captured.try_recv().is_ok());
+        assert!(captured.try_recv().is_err());
+        assert_eq!(
+            metrics.notifications.with_label_values(&["failed"]).get(),
+            1
+        );
+        assert_eq!(metrics.notifications.with_label_values(&["sent"]).get(), 1);
     }
 
     fn event(severity: Severity, host: &str) -> Event {
@@ -620,10 +1104,17 @@ pub(crate) mod tests {
         Sink {
             approver: None,
             name: "s".into(),
-            kind,
-            url: reqwest::Url::parse(url).unwrap(),
-            portal_url: None,
-            token,
+            transport: {
+                let target = HttpSink {
+                    url: reqwest::Url::parse(url).unwrap(),
+                    token,
+                };
+                match kind {
+                    SinkKind::Webhook => Transport::Webhook(target),
+                    SinkKind::Ntfy => Transport::Ntfy(target),
+                    SinkKind::Email | SinkKind::Slack => panic!("expected webhook or ntfy"),
+                }
+            },
         }
     }
 
@@ -657,9 +1148,7 @@ pub(crate) mod tests {
     fn load_slack(config: &str, credential: &str) -> anyhow::Result<NotifyConfig> {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("hook"), credential).unwrap();
-        let path = dir.path().join("notify.toml");
-        std::fs::write(&path, config.replace("{dir}", dir.path().to_str().unwrap())).unwrap();
-        load_file(&path)
+        load_fixture(dir.path(), config)
     }
 
     #[tokio::test]
@@ -953,6 +1442,32 @@ pub(crate) mod tests {
         let config = load_file(&path).expect("example loads as is");
         assert_eq!(config.sinks.len(), 2);
         assert!(!config.routes.is_empty());
+
+        let example = std::fs::read_to_string(path).unwrap();
+        let (active, email) = example
+            .split_once("# Uncomment both tables to enable email.\n")
+            .expect("commented email sink");
+        let email = email
+            .lines()
+            .map(|line| line.strip_prefix("# ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let enabled = format!("{active}{email}").replace(
+            "/run/credentials/ravn-server.service/smtp-password",
+            "{dir}/password",
+        );
+        let enabled =
+            mail_config(&enabled, Some(token().as_bytes())).expect("enabled email example");
+        let mail = enabled
+            .sinks
+            .iter()
+            .position(|s| matches!(s.transport, Transport::Email(_)))
+            .unwrap();
+        assert_eq!(enabled.sinks.len(), 3);
+        assert!(enabled
+            .routes
+            .iter()
+            .any(|r| r.sink == mail && r.min_severity == Some(Severity::Error)));
     }
 
     #[test]
@@ -1023,11 +1538,10 @@ pub(crate) mod tests {
             "https://relay.example/x",
         ] {
             let config = load_with_token(ok, &format!("{}\n", token())).expect(ok);
-            assert_eq!(
-                config.sinks[0].token.as_deref(),
-                Some(token().as_str()),
-                "{ok}"
-            );
+            let Transport::Webhook(target) = &config.sinks[0].transport else {
+                panic!("expected webhook")
+            };
+            assert_eq!(target.token.as_deref(), Some(token().as_str()), "{ok}");
         }
     }
 

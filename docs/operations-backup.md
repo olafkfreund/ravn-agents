@@ -19,7 +19,7 @@ prints a private key. The key ids and hashes that the checks print are public.
 
 | State | Where | Back up? | If lost |
 | --- | --- | --- | --- |
-| Database `ravn`: the events, the agents and the hashes of their tokens, the remediation records, the queued signed commands, and the append-only history in `remediation_transitions` and `control_state_audit` | The compose volume `pgdata`, the local PostgreSQL of the systemd unit or the NixOS module, or the server in `DATABASE_URL` | Yes, at least daily | The history and the agent registry are gone, and every agent must enroll again |
+| Database `ravn`: the events, the agents and the hashes of their tokens, the remediation records, the queued signed commands, and the append-only history in `remediation_transitions`, `control_state_audit` and `silence_audit` | The compose volume `pgdata`, the local PostgreSQL of the systemd unit or the NixOS module, or the server in `DATABASE_URL` | Yes, at least daily | The history and the agent registry are gone, and every agent must enroll again |
 | Command-signing key | The file named by `RAVN_COMMAND_KEY` | Yes, once and after every rotation | Every agent, actuator and Kubernetes executor must be re-pinned by hand |
 | Previous public keys | The directory in `RAVN_COMMAND_PREVIOUS_KEYS_DIR` | They are public: keep them with the configuration | Read them again from `GET /command-keys` before the restart |
 | Enrollment CA key and certificate | `RAVN_CA_KEY` and `RAVN_CA_CERT` (quickstart: `dist/docker-compose/secrets/ca.key` and `ca.crt`; NixOS: `enrollment.caKeyFile` and `caCertFile`) | Yes, once | The server does not start until a new CA is set |
@@ -108,10 +108,11 @@ is not covered here.
 
 ## Export and check the audit history
 
-The two history tables, `remediation_transitions` (every proposal, approval,
-rejection and result) and `control_state_audit` (every change of the
-auto-remediation and freeze controls), are hash-chained: each row stores the
-hash of the row before it and its own hash over that and its content. The
+Each of the three history tables has its own hash chain. `remediation_transitions`
+records proposals and their transitions, `control_state_audit` records changes
+to the auto-remediation and freeze controls, and `silence_audit` records creates,
+edits and deletions of silences and maintenance windows. Each row stores the
+preceding row's hash and its own hash over that value and its content. The
 database computes both on every insert, whoever writes the row. A row that is
 changed, removed, added or moved breaks the chain at that row.
 
@@ -163,6 +164,17 @@ first row are not checked, so export from the start of the table to check the
 whole history. A range with no rows gives an empty export, and `audit verify`
 fails it with `FAIL: no records`.
 
+Before starting a live dump, verify a silence export and save its head off-host.
+This ensures the saved head is in the backup even if more silence changes
+arrive during the dump. Keep it with the backup, identified as the head for
+`silence_audit`. After restoring, set `SILENCE_HEAD` to that value and check
+a fresh export from the restored database.
+
+```bash
+ravn-server audit export --table silence_audit --format csv > silence.csv
+ravn-server audit verify silence.csv --expect "$SILENCE_HEAD"
+```
+
 ## Back up the keys
 
 ```bash
@@ -200,10 +212,11 @@ scripts/backup-restore-check.sh ravn-<date>.dump    # ends with: PASS: backup-re
 The script needs docker and a checkout of the repository. It restores the dump
 into a throwaway Postgres 17, prints the row count of every table and removes
 the container at exit. `PASS` means that the dump restored without an error and
-that in the restored `control_state_audit` and `remediation_transitions` the
-hash chain checks and the tables still refuse UPDATE, DELETE and TRUNCATE. A
-dump taken before the chain existed skips the chain check. It touches no other
-database.
+that `control_state_audit`, `remediation_transitions` and `silence_audit`
+refuse UPDATE, DELETE and TRUNCATE. It also verifies the stored hashes and
+links for each chain present in the dump. A backup from migration 0019 has
+the first two chains. The drill skips the silence hash check for that backup
+and still tests its append-only guards.
 
 `PASS` says nothing about the rows: a dump without data passes too. Compare
 the printed row counts with the live database. A dump made by a `pg_dump`

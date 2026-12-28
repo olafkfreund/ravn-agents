@@ -159,3 +159,46 @@ Usage: {{ include "ravn.image" (list . .Values.executor.image) }}
 {{- $tag  := $override.tag        | default $ctx.Values.image.tag -}}
 {{- printf "%s:%s" $repo $tag }}
 {{- end }}
+
+{{/* The API backend and its policy exceptions must follow the same upstream. */}}
+{{- define "ravn.localPortalUpstream" -}}
+{{- if and .Values.portal.enabled .Values.server.enabled (eq .Values.portal.upstream "http://ravn-server:8080") -}}true{{- end -}}
+{{- end -}}
+
+{{/* An empty selector is safe only when another selector bounds the same peer. */}}
+{{- define "ravn.validatePeers" -}}
+{{- $field := index . 0 }}
+{{- $peers := index . 1 }}
+{{- if not (kindIs "slice" $peers) }}{{ fail (printf "%s requires a peer list" $field) }}{{ end }}
+{{- range $peer := $peers }}
+{{- $bounded := false }}
+{{- if hasKey $peer "ipBlock" }}
+{{- $cidr := $peer.ipBlock.cidr | default "" }}
+{{- $bounded = and (eq (len $peer) 1) (regexMatch "^[^/]+/[1-9][0-9]*$" $cidr) }}
+{{- else }}
+{{- range $name, $selector := $peer }}
+{{- if not (and (has $name (list "namespaceSelector" "podSelector")) (kindIs "map" $selector)) }}
+{{- fail (printf "%s contains an invalid peer selector" $field) }}
+{{- end }}
+{{- if or $selector.matchLabels $selector.matchExpressions }}{{ $bounded = true }}{{ end }}
+{{- end }}
+{{- end }}
+{{- if not $bounded }}{{ fail (printf "%s requires scoped peers" $field) }}{{ end }}
+{{- end }}
+{{- end }}
+
+{{/* Native egress rules need explicit destinations and numeric destination ports. */}}
+{{- define "ravn.validateEgress" -}}
+{{- $field := index . 0 }}
+{{- $rules := index . 1 }}
+{{- if not (kindIs "slice" $rules) }}{{ fail (printf "%s requires a rule list" $field) }}{{ end }}
+{{- range $rules }}
+{{- if not (and .to .ports (kindIs "slice" .ports)) }}{{ fail (printf "%s requires to and ports lists" $field) }}{{ end }}
+{{- include "ravn.validatePeers" (list $field .to) }}
+{{- range .ports }}
+{{- if not (and (has .protocol (list "TCP" "UDP" "SCTP")) (regexMatch "^[1-9][0-9]*$" (toJson .port)) (le (int .port) 65535)) }}
+{{- fail (printf "%s requires an explicit protocol and a numeric port (1-65535)" $field) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

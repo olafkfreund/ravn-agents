@@ -179,6 +179,10 @@ spec:
             - name: RAVN_TEMPLATES_DIR
               value: /etc/ravn/templates
             {{- end }}
+            {{- with .Values.server.templateKeysConfigMap }}
+            - name: RAVN_TEMPLATE_KEYS_DIR
+              value: /etc/ravn/template-keys
+            {{- end }}
             {{- with .Values.server.corsOrigins }}
             - name: RAVN_CORS_ORIGINS
               value: {{ . | quote }}
@@ -237,6 +241,11 @@ spec:
               mountPath: /etc/ravn/templates
               readOnly: true
             {{- end }}
+            {{- if .Values.server.templateKeysConfigMap }}
+            - name: template-keys
+              mountPath: /etc/ravn/template-keys
+              readOnly: true
+            {{- end }}
             {{- if and (not .Values.nats.enabled) .Values.nats.auth.existingSecret }}
             - name: nats-auth
               mountPath: /etc/ravn/nats
@@ -288,6 +297,12 @@ spec:
         - name: templates
           configMap:
             name: {{ . }}
+        {{- end }}
+        {{- with .Values.server.templateKeysConfigMap }}
+        - name: template-keys
+          configMap:
+            name: {{ . | quote }}
+            defaultMode: 0440
         {{- end }}
         {{- if and (not .Values.nats.enabled) .Values.nats.auth.existingSecret }}
         - name: nats-auth

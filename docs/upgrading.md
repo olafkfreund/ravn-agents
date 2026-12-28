@@ -6,6 +6,38 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Silence and maintenance audit history (#282)
+
+At startup, migration `0020_silence_audit_chain.sql` gives `silence_audit` its
+own hash chain. Take a full backup before upgrading. The backfill preserves
+the existing IDs and snapshots and chains them in ID order under an exclusive
+table lock. Its duration depends on the number of audit rows. A silence or
+maintenance change that hits the writer's five-second lock timeout rolls back.
+Retry the change after the migration commits.
+
+The chain records the history present at upgrade time. New IDs can have gaps.
+A custom writer using a stale `REPEATABLE READ` or `SERIALIZABLE` snapshot can
+conflict with a concurrent append. Retry the whole transaction with a fresh
+snapshot.
+
+With `DATABASE_URL` pointing at the upgraded database, export the history and
+verify it offline. Keep the verified head off-host with the backup.
+
+```bash
+ravn-server audit export --table silence_audit --format jsonl > silence.jsonl
+ravn-server audit verify silence.jsonl
+```
+
+For a restore, check the full dump with `scripts/backup-restore-check.sh FILE.dump`,
+stop every replica, retain the old database and restore with
+`pg_restore --exit-on-error` into a new, empty database. This preserves IDs
+and hashes. A data-only load into a migrated schema fires the insert trigger
+and assigns new IDs and hashes. Freeze the fleet before starting a compatible
+server. If restoring a 0019 backup, let 0020 build its first silence chain.
+For a chained backup, export the restored history and compare it with the
+off-host head before resuming operations. The backup guide includes the
+[full restore commands](operations-backup.md#restore-the-database).
+
 ## Template matchers and rule reloads ([#260](https://github.com/olafkfreund/ravn-agents/issues/260))
 
 Upgrade every server replica before adding a `one_of` list, a `glob` pattern

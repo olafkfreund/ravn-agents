@@ -37,7 +37,7 @@ Use one opt-in string, `server.templateKeysConfigMap`, to reference a dedicated,
 
 ## Steps
 
-1. In `deploy/helm/ravn/values.yaml`, add `server.templateKeysConfigMap: ""` next to `templatesConfigMap`. In `templates/server.yaml` inside that chart, guard the env, mount and volume with the new value alone. Set `RAVN_TEMPLATE_KEYS_DIR=/etc/ravn/template-keys` in container `server`, and mount volume `template-keys` there with `readOnly: true`. Set `configMap.name` to the supplied name and `configMap.defaultMode: 0440`. Keep the ConfigMap required, project all entries and retain the existing pod fsGroup. Bump `Chart.yaml` from 0.3.0 to 0.4.0 for the new value. Add the render assertions to `scripts/test-helm-template-keys.sh`. In the in-cluster section of `docs/kubernetes-install.md`, show the two ConfigMap creation commands from the signed fixture below, the Helm values, and the image prerequisite. Explain offline signing, separate write access, adjacent policy signatures when a policy file is used, and the restart needed after a key change. Regenerate the TechDocs copy with `scripts/techdocs-sync.sh` → verify by `helm lint deploy/helm/ravn`, `bash scripts/test-helm-template-keys.sh`, and the signed/unsigned k3d check below.
+1. Write the render assertions below in `scripts/test-helm-template-keys.sh` first. Run `bash scripts/test-helm-template-keys.sh` against the unmodified chart and record the enabled render’s missing `template-keys` volume failure under `- 1 red:` in Evidence. In `deploy/helm/ravn/values.yaml`, add `server.templateKeysConfigMap: ""` next to `templatesConfigMap`. In `templates/server.yaml` inside that chart, guard the env, mount and volume with the new value alone. Set `RAVN_TEMPLATE_KEYS_DIR=/etc/ravn/template-keys` in container `server`, and mount volume `template-keys` there with `readOnly: true`. Set `configMap.name` to the supplied name and `configMap.defaultMode: 0440`. Keep the ConfigMap required, project all entries and retain the existing pod fsGroup. Bump `Chart.yaml` from 0.3.0 to 0.4.0 for the new value. In the in-cluster section of `docs/kubernetes-install.md`, show the two ConfigMap creation commands from the signed fixture below, the Helm values, and the image prerequisite. Explain offline signing, separate write access, adjacent policy signatures when a policy file is used, and the restart needed after a key change. Regenerate the TechDocs copy with `scripts/techdocs-sync.sh` → verify by `helm lint deploy/helm/ravn`, `bash scripts/test-helm-template-keys.sh`, and the signed/unsigned k3d check below.
    Deps: none.
    Traps: A whole-directory mount makes every entry visible. Keep private material out of both objects. The templates volume must continue to project all filenames including `.toml.sig`. Avoid a duplicate `RAVN_TEMPLATE_KEYS_DIR` in `server.extraEnv`.
    Skills: none.
@@ -50,10 +50,8 @@ Use one opt-in string, `server.templateKeysConfigMap`, to reference a dedicated,
 |---|---|
 | Chart defaults | No server Deployment. No workload has the signing env, key volume or mount. |
 | Server on, `server.templatesConfigMap=ravn-templates`, keys at default | Templates still mount read-only at `/etc/ravn/templates` with the matching `RAVN_TEMPLATES_DIR`. No signing env, volume or mount. |
-| Same, plus `server.templateKeysConfigMap=ravn-template-keys` | Exactly one `template-keys` volume references the named required ConfigMap with numeric mode 288 (0440). Only the server gets the mount and env, each exactly once at `/etc/ravn/template-keys`. The mount is read-only. The templates volume still projects the entire templates ConfigMap. |
-| Keys set, templates value empty | Same key volume, mount and env. No chart-provided templates volume, mount or env. |
-
-Record the enabled assertion failing against the pre-change chart (key volume absent) before changing the template, then passing on the new chart.
+| Same, plus `server.templateKeysConfigMap=ravn-template-keys` | Exactly one `template-keys` volume references the named required ConfigMap with numeric mode 288 (0440) and no `configMap.items` field. The server Deployment has `spec.template.spec.securityContext.fsGroup` equal to the chart default of 65532. Only the server gets the mount and env, each exactly once at `/etc/ravn/template-keys`. The key mount is read-only and has no `subPath` field. The templates volume still projects the entire templates ConfigMap. |
+| Keys set, templates value empty | Apply all key volume, mount, env and fsGroup assertions from the preceding row. No chart-provided templates volume, mount or env. |
 
 **Server startup (O3).** Reuse the [#259 disposable k3d procedure, step 5](2026-12-25-259-helm-grafana.md) with its isolated kubeconfig, a chart-compatible server image built from this checkout, healthy Postgres and the DB/auth Secrets. Use the default NATS sidecar. Disable the controller and node agent for this test. The existing `scripts/e2e-k8s.sh` deploys a controller against Compose and is outside this check.
 
@@ -75,4 +73,6 @@ Pending implementation.
 
 ## Review triage
 
-Pending review.
+- agy-plan r1: 2 findings
+- agy-plan r1 F1 Assert whole-directory key projection and the default server pod fsGroup in both enabled renders => fixed (plan step 1)
+- agy-plan r1 F2 Write and run the render test before editing the chart to capture the missing key volume failure => fixed (plan step 1)

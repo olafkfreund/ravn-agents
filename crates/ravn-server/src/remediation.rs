@@ -616,6 +616,57 @@ pub fn preview_steps(
     })
 }
 
+/// Compare the current template with every instruction that authorized this historical execution.
+pub fn promotion_template_matches(template: &Template, row: &db::PromotionEvidence) -> bool {
+    use ravn_core::{Capability, Source};
+    use serde::Deserialize;
+
+    if template.id != row.template_id
+        || i64::from(template.version) != row.template_version
+        || template.risk_tier != RiskTier::Safe
+        || row.tier != "safe"
+        || db::enum_str(&template.match_.source) != row.source
+        || (template.match_.source == Source::KubeWorkload) != row.namespace.is_some()
+        || template.validate().is_err()
+    {
+        return false;
+    }
+    let Ok(env) = CommandEnvelope::deserialize(&row.envelope) else {
+        return false;
+    };
+    let Ok(params) = BTreeMap::<String, String>::deserialize(&row.params) else {
+        return false;
+    };
+    if env.template_id != template.id
+        || env.template_version != template.version
+        || env.risk_tier != template.risk_tier
+        || env.command_id != row.command_id
+        || env.verify.is_none()
+        || params.keys().ne(template.parameters.keys())
+    {
+        return false;
+    }
+    let Ok(preview) = preview_steps(template, &params) else {
+        return false;
+    };
+    preview.steps == env.steps
+        && preview.preconditions == env.preconditions
+        && preview.verify == env.verify
+        && preview.rollback == env.rollback
+        && !preview.steps.iter().any(|step| {
+            matches!(
+                step,
+                Capability::NixRollback | Capability::RolloutUndo { .. }
+            )
+        })
+        && preview
+            .steps
+            .iter()
+            .chain(preview.preconditions.iter().map(|c| &c.check))
+            .chain(preview.verify.iter().map(|v| &v.check))
+            .all(|cap| cap.min_risk_tier() == RiskTier::Safe)
+}
+
 // ── Dedup key ────────────────────────────────────────────────────────────────
 
 /// Dedup identity of a pending proposal: `template_id|agent_id|params JSON`
@@ -2275,6 +2326,497 @@ unit = "x.service"
             created_at: Utc::now(),
             ..proposal(&[("unit", "test.service")])
         }
+    }
+
+    async fn promotion_fixture(
+        pool: &PgPool,
+        p: &RemediationProposal,
+        template: &Template,
+        event: Option<Event>,
+        by: ApprovalRef,
+        status: ActionStatus,
+        completed: chrono::DateTime<Utc>,
+    ) -> (CommandEnvelope, ActionResult) {
+        if let Some(event) = event {
+            let message = ravn_core::Message {
+                event: Event {
+                    id: p.event_id,
+                    agent_id: p.agent_id,
+                    host: p.host.clone(),
+                    ..event
+                },
+                explanation: None,
+            };
+            db::insert_message(pool, &message, None).await.unwrap();
+        }
+        let store = RemediationStore::new(pool.clone());
+        let cmd = build_command(p, template, &signer(), by, 600).unwrap();
+        if cmd.approval_ref == ApprovalRef::PolicyAuto {
+            assert_eq!(
+                store
+                    .insert_auto_approved(
+                        p.clone(),
+                        &cmd,
+                        p.id.to_string(),
+                        &no_limits(),
+                        &no_silence()
+                    )
+                    .await,
+                AutoOutcome::Queued(p.id)
+            );
+        } else {
+            assert!(store.insert(p.clone(), p.id.to_string()).await.is_some());
+            assert_eq!(store.approve(p.id, &cmd).await.unwrap(), Decided::Done);
+        }
+        let result = ActionResult {
+            command_id: cmd.command_id,
+            status,
+            detail: None,
+            observed_state: Some(
+                template
+                    .verify
+                    .as_ref()
+                    .map_or("active", |v| &v.equals)
+                    .into(),
+            ),
+            finished_at: completed - Duration::hours(1),
+        };
+        store
+            .record_result(p.agent_id.0, "agent", &result)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE remediation_commands SET completed_at = $2 WHERE command_id = $1")
+            .bind(cmd.command_id)
+            .bind(completed)
+            .execute(pool)
+            .await
+            .unwrap();
+        (cmd, result)
+    }
+
+    pub(crate) async fn promotion_success(
+        pool: &PgPool,
+        host: &str,
+        verify: bool,
+        completed: chrono::DateTime<Utc>,
+    ) -> (Uuid, Uuid) {
+        let p = RemediationProposal {
+            policy_decision: Some("approve".into()),
+            host: host.into(),
+            ..fault()
+        };
+        let mut template = registry().get(&p.template_id).unwrap().clone();
+        if !verify {
+            template.verify = None;
+        }
+        let (cmd, _) = promotion_fixture(
+            pool,
+            &p,
+            &template,
+            Some(failed_unit_event("test.service")),
+            ApprovalRef::Human {
+                user: "user:operator".into(),
+                approved_at: Utc::now(),
+            },
+            ActionStatus::Succeeded,
+            completed,
+        )
+        .await;
+        (cmd.command_id, p.id)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres"]
+    async fn promotion_evidence_requires_issued_verify() {
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let end = at(30);
+        for i in 0..10 {
+            promotion_success(&pool, "web", i != 9, at(10)).await;
+        }
+        let rows = db::promotion_between(&mut pool.acquire().await.unwrap(), at(0), end, 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 0, "one of ten commands lacked verify");
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres"]
+    async fn promotion_evidence_threshold_boundaries_and_provenance() {
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let mut expected = Vec::new();
+        for i in 0..11 {
+            expected.push(promotion_success(&pool, "web", true, at(i)).await);
+        }
+        for completed in [at(30), at(0) - Duration::microseconds(1)] {
+            promotion_success(&pool, "web", true, completed).await;
+        }
+        let (cmd, proposal) = expected[0];
+        let mut conn = pool.acquire().await.unwrap();
+        for min in [9, 10, 11, 12] {
+            let rows = db::promotion_between(&mut conn, at(0), at(30), min)
+                .await
+                .unwrap();
+            let ids: Vec<_> = rows.iter().map(|r| (r.command_id, r.proposal_id)).collect();
+            assert_eq!(ids, if min <= 11 { expected.clone() } else { vec![] });
+        }
+        // Each alteration independently removes exactly one vote.
+        for edit in [
+            "UPDATE remediation_records SET soak_until = '2026-01-01 00:00:30Z'",
+            "UPDATE remediation_records SET fault_signature = ''",
+            "UPDATE remediation_records SET result_json = result_json || '{\"observed_state\":\"wrong\"}'",
+            "UPDATE remediation_records SET result_json = result_json - 'observed_state'",
+            "UPDATE remediation_records SET decision_json = jsonb_set(decision_json,'{by,user}','\"user:other\"')",
+            "UPDATE remediation_records SET proposal = proposal || '{\"policy_decision\":\"auto\"}'",
+            "UPDATE remediation_records SET event_id = gen_random_uuid()",
+        ] {
+            use sqlx::Connection;
+            let mut tx = conn.begin().await.unwrap();
+            sqlx::query(&format!("{edit} WHERE proposal_id = $1")).bind(proposal).execute(&mut *tx).await.unwrap();
+            let rows = db::promotion_between(&mut tx, at(0), at(30), 10).await.unwrap();
+            assert_eq!(rows.iter().map(|r| (r.command_id, r.proposal_id)).collect::<Vec<_>>(), expected[1..], "{edit}");
+            tx.rollback().await.unwrap();
+        }
+        let result: sqlx::types::Json<ActionResult> =
+            sqlx::query_scalar("SELECT result_json FROM remediation_records WHERE command_id=$1")
+                .bind(cmd)
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        let row = db::portal_record(&pool, proposal).await.unwrap().unwrap();
+        db::record_remediation_result(&pool, row.agent_id, "repeat", &result, DEFAULT_SOAK_SECS)
+            .await
+            .unwrap();
+        assert_eq!(
+            db::promotion_between(&mut conn, at(0), at(30), 11)
+                .await
+                .unwrap()
+                .len(),
+            11
+        );
+        drop(conn);
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres"]
+    async fn promotion_evidence_scoped_vetoes_and_late_recurrence() {
+        use sqlx::Connection;
+        let (admin, pool, name) = migrated_scratch_db().await;
+        // Use one fixed database time for the cohort; the actual recurrence transition
+        // below is timestamped by the server after the older completion.
+        let now: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let start = now - Duration::days(1);
+        let end = now + Duration::minutes(1);
+        let mut expected = Vec::new();
+        let mut prior = None;
+        for (host, ns, version, by) in [
+            ("a", "blue", 2, "user:one"),
+            ("a", "green", 2, "user:one"),
+            ("b", "blue", 2, "user:two"),
+            ("a", "blue", 1, "auto"),
+            ("a", "blue", 1, "shared"),
+            ("a", "blue", 1, "user:"),
+        ] {
+            let event = kube_workload_event(ns, "web");
+            let mut tpl: Template = toml::from_str(
+                &include_str!("../../../templates/k8s-pod-restart.toml")
+                    .replace("{{namespace}}", "{{ns}}")
+                    .replace("namespace = { type", "ns = { type"),
+            )
+            .unwrap();
+            tpl.version = version;
+            let p = RemediationProposal {
+                host: host.into(),
+                template_id: tpl.id.clone(),
+                template_version: version,
+                params: resolve_params(&tpl, &event).unwrap(),
+                policy_decision: Some(if by == "auto" { "auto" } else { "approve" }.into()),
+                ..fault()
+            };
+            let actor = if by == "auto" {
+                ApprovalRef::PolicyAuto
+            } else {
+                ApprovalRef::Human {
+                    user: by.into(),
+                    approved_at: now,
+                }
+            };
+            let (cmd, result) = promotion_fixture(
+                &pool,
+                &p,
+                &tpl,
+                Some(event),
+                actor,
+                ActionStatus::Succeeded,
+                now,
+            )
+            .await;
+            if by == "auto" {
+                prior = Some((p, cmd, result));
+            } else if version == 2 {
+                expected.push(cmd.command_id);
+            }
+        }
+        let (p, prior, result) = prior.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let ids = |rows: Vec<db::PromotionEvidence>| {
+            rows.into_iter().map(|r| r.command_id).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(db::promotion_between(&mut conn, start, end, 1)
+                .await
+                .unwrap()),
+            expected
+        );
+        for status in [
+            ActionStatus::Failed,
+            ActionStatus::Frozen,
+            ActionStatus::PreconditionFailed,
+            ActionStatus::Rejected,
+        ] {
+            let mut negative = again(&p);
+            let tpl = registry().get(&p.template_id).unwrap().clone();
+            let event = kube_workload_event("blue", "web");
+            negative.params = resolve_params(&tpl, &event).unwrap();
+            let (cmd, _) = promotion_fixture(
+                &pool,
+                &negative,
+                &tpl,
+                Some(event),
+                ApprovalRef::PolicyAuto,
+                status,
+                now,
+            )
+            .await;
+            assert_eq!(
+                ids(db::promotion_between(&mut conn, start, end, 1)
+                    .await
+                    .unwrap()),
+                expected[1..],
+                "{status:?}"
+            );
+            sqlx::query("UPDATE remediation_commands SET completed_at = $1 WHERE command_id = $2")
+                .bind(start - Duration::seconds(1))
+                .bind(cmd.command_id)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+        for edit in [
+            "outcome='unverifiable'",
+            "outcome=NULL",
+            r#"envelope=jsonb_set(envelope,'{steps}','[{"capability":"nix_rollback"}]')"#,
+            r#"envelope=jsonb_set(envelope,'{steps}','[{"capability":"rollout_undo","namespace":"blue","deployment":"web"}]')"#,
+        ] {
+            let mut tx = conn.begin().await.unwrap();
+            sqlx::query(&format!(
+                "UPDATE remediation_commands SET {edit} WHERE command_id=$1"
+            ))
+            .bind(prior.command_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(
+                ids(db::promotion_between(&mut tx, start, end, 1).await.unwrap()),
+                expected[1..],
+                "{edit}"
+            );
+            // Without the triggering event, either namespace on host a might be affected.
+            sqlx::query("DELETE FROM events WHERE id=$1")
+                .bind(p.event_id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            assert_eq!(
+                ids(db::promotion_between(&mut tx, start, end, 1).await.unwrap()),
+                expected[2..]
+            );
+            tx.rollback().await.unwrap();
+        }
+        assert_eq!(
+            db::mark_recurrence(
+                &pool,
+                "a",
+                &p.id.to_string(),
+                Uuid::now_v7(),
+                result.finished_at + Duration::seconds(DEFAULT_SOAK_SECS)
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            ids(db::promotion_between(&mut conn, start, end, 1)
+                .await
+                .unwrap()),
+            expected[1..]
+        );
+        sqlx::query("UPDATE remediation_commands SET completed_at=$1 WHERE command_id=$2")
+            .bind(start - Duration::seconds(1))
+            .bind(prior.command_id)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            ids(db::promotion_between(&mut conn, start, end, 1)
+                .await
+                .unwrap()),
+            expected[1..]
+        );
+        drop(conn);
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live Postgres"]
+    async fn promotion_evidence_counts_only_final_approval_and_separates_versions() {
+        let (admin, pool, name) = migrated_scratch_db().await;
+        let store = RemediationStore::new(pool.clone()).with_second_approver(Some(RiskTier::Safe));
+        let p = RemediationProposal {
+            policy_decision: Some("approve".into()),
+            ..fault()
+        };
+        let mut message = crate::ingest::tests::message(p.agent_id.0, &p.host);
+        message.event.id = p.event_id;
+        db::insert_message(&pool, &message, None).await.unwrap();
+        store.insert(p.clone(), p.id.to_string()).await.unwrap();
+        let cmd = approval(&p, RiskTier::Safe, "user:b");
+        let start = Utc::now() - Duration::hours(1);
+        let end = start + Duration::days(1);
+        let mut conn = pool.acquire().await.unwrap();
+        assert_eq!(
+            store
+                .approve(p.id, &approval(&p, RiskTier::Safe, "user:a"))
+                .await
+                .unwrap(),
+            Decided::AwaitingSecond
+        );
+        assert!(db::promotion_between(&mut conn, start, end, 1)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(store.approve(p.id, &cmd).await.unwrap(), Decided::Done);
+        store
+            .record_result(
+                p.agent_id.0,
+                "agent",
+                &ActionResult {
+                    command_id: cmd.command_id,
+                    status: ActionStatus::Succeeded,
+                    observed_state: Some("active".into()),
+                    detail: None,
+                    finished_at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let mut v2 = again(&p);
+        v2.template_version = 2;
+        let mut tpl = registry().get(&p.template_id).unwrap().clone();
+        tpl.version = 2;
+        let (other, _) = promotion_fixture(
+            &pool,
+            &v2,
+            &tpl,
+            Some(failed_unit_event("test.service")),
+            cmd.approval_ref.clone(),
+            ActionStatus::Succeeded,
+            Utc::now(),
+        )
+        .await;
+        let rows = db::promotion_between(&mut conn, start, end, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.command_id).collect::<Vec<_>>(),
+            [cmd.command_id, other.command_id]
+        );
+        assert!(db::promotion_between(&mut conn, start, end, 2)
+            .await
+            .unwrap()
+            .is_empty());
+        message.event.occurred_at += Duration::seconds(1);
+        db::insert_message(&pool, &message, None).await.unwrap();
+        let rows = db::promotion_between(&mut conn, start, end, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.command_id).collect::<Vec<_>>(),
+            [other.command_id]
+        );
+        drop(conn);
+        drop_scratch_db(admin, pool, name).await;
+    }
+
+    #[test]
+    fn promotion_rule_requires_safe_current_template_and_exact_issued_instructions() {
+        let p = fault();
+        let tpl = registry().get(&p.template_id).unwrap().clone();
+        let env = approval(&p, RiskTier::Safe, "user:one");
+        let mut row = db::PromotionEvidence {
+            template_id: p.template_id,
+            template_version: 1,
+            tier: "safe".into(),
+            host: p.host,
+            namespace: None,
+            source: "failed_unit".into(),
+            command_id: env.command_id,
+            proposal_id: p.id,
+            params: serde_json::to_value(&p.params).unwrap(),
+            envelope: serde_json::to_value(env).unwrap(),
+        };
+        assert!(promotion_template_matches(&tpl, &row));
+        for change in [
+            "version",
+            "guarded",
+            "dangerous",
+            "capability",
+            "rollback",
+            "step",
+            "precondition",
+            "verify",
+            "source",
+        ] {
+            let mut changed = tpl.clone();
+            match change {
+                "version" => changed.version += 1,
+                "guarded" => changed.risk_tier = RiskTier::Guarded,
+                "dangerous" => changed.risk_tier = RiskTier::Dangerous,
+                "capability" => {
+                    changed.steps = vec![ravn_core::Capability::DrainNode {
+                        node: "node".into(),
+                        allow_empty_dir: false,
+                    }]
+                }
+                "rollback" => changed.rollback = ravn_core::Rollback::NixGeneration,
+                "step" => changed.steps.reverse(),
+                "precondition" => changed.preconditions.clear(),
+                "verify" => changed.verify.as_mut().unwrap().timeout_s += 1,
+                _ => changed.match_.source = ravn_core::Source::KubeWorkload,
+            }
+            assert!(!promotion_template_matches(&changed, &row), "{change}");
+        }
+        // Even matching historical instructions cannot license direct rollback or a mis-tiered action.
+        for step in [
+            Capability::NixRollback,
+            Capability::DrainNode {
+                node: "node".into(),
+                allow_empty_dir: false,
+            },
+        ] {
+            let mut unsafe_template = tpl.clone();
+            unsafe_template.steps = vec![step];
+            row.envelope["steps"] = serde_json::to_value(&unsafe_template.steps).unwrap();
+            assert!(!promotion_template_matches(&unsafe_template, &row));
+        }
+        row.envelope["steps"] =
+            serde_json::to_value(preview_steps(&tpl, &p.params).unwrap().steps).unwrap();
+        row.params = serde_json::json!({});
+        assert!(!promotion_template_matches(&tpl, &row));
     }
 
     /// The same fault detected again, by a new event.

@@ -1,0 +1,21 @@
+id = "host-tmp-cleanup"
+version = 1
+title = "Inspect disposable files on the filesystem under pressure"
+risk_tier = "guarded"
+rollback = "none"
+
+[match]
+source = "host_check"
+
+[match.conditions]
+"payload.check" = { one_of = ["disk", "inodes"] }
+"payload.recovered" = "false"
+"payload.target" = "/var/tmp"
+
+[[steps]]
+capability = "cleanup_tmp"
+root = "/var/tmp/ravn-cleanup"
+min_age_secs = 604800
+max_files = 128
+max_bytes = 67108864
+dry_run = true

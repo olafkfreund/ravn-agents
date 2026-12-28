@@ -62,6 +62,7 @@ lru = "0.12"
 x509-parser = "0.16"
 
 [dev-dependencies]
+ravn-crypto.workspace = true
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 # Mock API server for the paged health list test (#248); both already in the tree via kube.
 http = "1"

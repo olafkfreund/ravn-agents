@@ -26,6 +26,8 @@
 //! blocking `std::process::Command` calls to the dedicated blocking-thread pool,
 //! eliminating any `block_in_place` hazard on a shared runtime.
 
+mod cleanup;
+
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -56,13 +58,18 @@ const VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub type ExecFuture<'a> =
     Pin<Box<dyn std::future::Future<Output = Result<Option<String>, ExecError>> + Send + 'a>>;
 
-/// Executes a single capability asynchronously. Mutating capabilities return
-/// `Ok(None)`; read-only checks return the observed value.
+/// Executes a single capability asynchronously. Read-only checks return their
+/// observation. Cleanup returns its totals. Other mutations return `Ok(None)`.
 ///
 /// Implementors that call blocking system APIs (e.g. `systemctl`) must
 /// offload the blocking work to [`tokio::task::spawn_blocking`] rather than
 /// calling it directly on the async runtime thread.
 pub trait CapabilityExecutor: Send + Sync {
+    /// Locally enabled cleanup roots. Executors must opt in individually.
+    fn cleanup_enabled(&self, _root: ravn_core::CleanupRoot) -> bool {
+        false
+    }
+
     fn run<'a>(&'a self, cap: &'a Capability) -> ExecFuture<'a>;
 }
 
@@ -89,6 +96,7 @@ fn capability_unit(cap: &Capability) -> Option<&str> {
         | Capability::UnitState { unit }
         | Capability::ReloadUnit { unit } => Some(unit),
         Capability::NixRollback
+        | Capability::CleanupTmp { .. }
         | Capability::VacuumJournal { .. }
         | Capability::DeletePod { .. }
         | Capability::RestartDeployment { .. }
@@ -242,6 +250,28 @@ pub async fn handle_command(
         }
     }
 
+    match ravn_core::cleanup_root(
+        &env.preconditions,
+        &env.steps,
+        env.verify.as_ref(),
+        env.rollback,
+    ) {
+        Err(e) => return reject(e.to_string()),
+        Ok(Some(root)) => {
+            if env.risk_tier < env.steps[0].min_risk_tier()
+                || !matches!(env.approval_ref, ravn_core::ApprovalRef::Human { .. })
+            {
+                return reject(
+                    "cleanup_tmp requires guarded risk or higher and human approval".into(),
+                );
+            }
+            if !executor.cleanup_enabled(root) {
+                return reject(format!("cleanup disabled for {}", root.path()));
+            }
+        }
+        Ok(None) => {}
+    }
+
     // 3. Check preconditions BEFORE running any step; a failed precondition
     //    means the world is not in the expected state, so we do nothing (#117).
     for cond in &env.preconditions {
@@ -265,8 +295,12 @@ pub async fn handle_command(
 
     // 4. Run the steps in order.
     for step in &env.steps {
-        if let Err(e) = executor.run(step).await {
-            return fail(format!("step failed: {e}"), None);
+        match executor.run(step).await {
+            Ok(detail) if matches!(step, Capability::CleanupTmp { .. }) => {
+                return make_result(ActionStatus::Succeeded, detail, None)
+            }
+            Ok(_) => {}
+            Err(e) => return fail(format!("step failed: {e}"), None),
         }
     }
 
@@ -354,10 +388,45 @@ async fn perform_rollback(
 /// kubeconfig or ServiceAccount token. The host actuator rejects such envelopes
 /// at its socket boundary, so reaching these arms is a programmer error and
 /// returns an [`ExecError`].
-pub struct SystemctlExecutor;
+#[derive(Default)]
+pub struct SystemctlExecutor {
+    cleanup_roots: Vec<ravn_core::CleanupRoot>,
+}
+
+impl SystemctlExecutor {
+    pub fn from_cleanup_roots(value: Option<std::ffi::OsString>) -> anyhow::Result<Self> {
+        use ravn_core::CleanupRoot;
+        let mut executor = Self::default();
+        if let Some(raw) = value.filter(|s| !s.is_empty()) {
+            let list = raw
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("RAVN_CLEANUP_ROOTS requires UTF-8"))?;
+            for item in list.split(':') {
+                let root = [CleanupRoot::Tmp, CleanupRoot::VarTmp]
+                    .into_iter()
+                    .find(|r| r.path() == item)
+                    .ok_or_else(|| anyhow::anyhow!("invalid RAVN_CLEANUP_ROOTS entry: {item:?}"))?;
+                executor.cleanup_roots.push(root);
+            }
+        }
+        Ok(executor)
+    }
+}
 
 impl CapabilityExecutor for SystemctlExecutor {
+    fn cleanup_enabled(&self, root: ravn_core::CleanupRoot) -> bool {
+        self.cleanup_roots.contains(&root)
+    }
+
     fn run<'a>(&'a self, cap: &'a Capability) -> ExecFuture<'a> {
+        if let Capability::CleanupTmp { root, .. } = cap {
+            if !self.cleanup_enabled(*root) {
+                return Box::pin(async { Err(ExecError("cleanup disabled".into())) });
+            }
+            if let Err(e) = cap.check_bounds() {
+                return Box::pin(async move { Err(ExecError(e.to_string())) });
+            }
+        }
         // Clone the capability so it can be moved into the blocking closure.
         let cap = cap.clone();
         Box::pin(async move {
@@ -394,6 +463,7 @@ fn run_systemctl_sync(cap: &Capability) -> Result<Option<String>, ExecError> {
             run_ok(&mut systemctl("reload", unit))?;
             Ok(None)
         }
+        Capability::CleanupTmp { .. } => cleanup::execute(cap),
         Capability::VacuumJournal { max_size_mb } => {
             run_vacuum(&mut journal_vacuum_cmd(*max_size_mb))?;
             Ok(None)
@@ -846,6 +916,10 @@ mod tests {
     }
 
     impl CapabilityExecutor for MockExecutor {
+        fn cleanup_enabled(&self, root: ravn_core::CleanupRoot) -> bool {
+            root == ravn_core::CleanupRoot::Tmp
+        }
+
         fn run<'a>(&'a self, cap: &'a Capability) -> ExecFuture<'a> {
             // Push to ran synchronously before returning the future so the
             // ordering is deterministic regardless of await scheduling.
@@ -862,9 +936,9 @@ mod tests {
                     Capability::NixRollback if fail_on_rollback => {
                         Err(ExecError("switch-to-configuration failed".into()))
                     }
-                    Capability::UnitState { .. } | Capability::NodeUnschedulable { .. } => {
-                        Ok(Some(unit_state))
-                    }
+                    Capability::CleanupTmp { .. }
+                    | Capability::UnitState { .. }
+                    | Capability::NodeUnschedulable { .. } => Ok(Some(unit_state)),
                     _ => Ok(None),
                 }
             })
@@ -1132,6 +1206,26 @@ mod tests {
         env
     }
 
+    pub(super) fn cleanup_command(key: &SigningKey, dry_run: bool) -> CommandEnvelope {
+        let mut env = signed_steps_envelope(
+            key,
+            vec![Capability::CleanupTmp {
+                root: ravn_core::CleanupRoot::Tmp,
+                min_age_secs: 604800,
+                max_files: 128,
+                max_bytes: 67108864,
+                dry_run,
+            }],
+        );
+        env.risk_tier = RiskTier::Guarded;
+        env.approval_ref = ApprovalRef::Human {
+            user: "operator".into(),
+            approved_at: Utc::now(),
+        };
+        sign_envelope(key, &mut env);
+        env
+    }
+
     fn signed_cordon(key: &SigningKey) -> CommandEnvelope {
         let node = "worker-1.eu.example";
         let mut env =
@@ -1143,6 +1237,94 @@ mod tests {
         });
         sign_envelope(key, &mut env);
         env
+    }
+
+    #[tokio::test]
+    async fn signed_cleanup_returns_executor_totals() {
+        let key = generate_signing_key();
+        let env = cleanup_command(&key, true);
+        let detail = "mode=dry_run files=2 bytes=7";
+        let result = handle_command(&MockExecutor::new(detail), &ring_of(&key), &env).await;
+        assert_eq!(result.status, ActionStatus::Succeeded);
+        assert_eq!(result.detail.as_deref(), Some(detail));
+    }
+
+    #[tokio::test]
+    async fn signed_cleanup_admission_precedes_every_executor_call() {
+        let key = generate_signing_key();
+        for dry in [true, false] {
+            let base = cleanup_command(&key, dry);
+            let exec = MockExecutor::new("active");
+            assert_eq!(
+                handle_command(&exec, &ring_of(&key), &base).await.status,
+                ActionStatus::Succeeded
+            );
+            for case in [
+                "before", "after", "mixed", "rollback", "tier", "auto", "age", "files", "bytes",
+                "disabled", "pre", "verify",
+            ] {
+                let mut env = base.clone();
+                let check = env.steps[0].clone();
+                match case {
+                    "before" => {
+                        env.steps.clear();
+                        env.preconditions.push(Condition {
+                            check,
+                            equals: "".into(),
+                        });
+                    }
+                    "after" => {
+                        env.steps = vec![Capability::NixRollback];
+                        env.verify = Some(Verify {
+                            check,
+                            equals: "".into(),
+                            timeout_s: 0,
+                        });
+                    }
+                    "pre" => env.preconditions.push(Condition {
+                        check: Capability::UnitState { unit: "a".into() },
+                        equals: "active".into(),
+                    }),
+                    "verify" => {
+                        env.verify = Some(Verify {
+                            check: Capability::UnitState { unit: "a".into() },
+                            equals: "active".into(),
+                            timeout_s: 0,
+                        })
+                    }
+                    "mixed" => env
+                        .steps
+                        .insert(0, Capability::RestartUnit { unit: "a".into() }),
+                    "rollback" => env.rollback = Rollback::NixGeneration,
+                    "tier" => env.risk_tier = RiskTier::Safe,
+                    "auto" => env.approval_ref = ApprovalRef::PolicyAuto,
+                    _ => {
+                        let Capability::CleanupTmp {
+                            root,
+                            min_age_secs,
+                            max_files,
+                            max_bytes,
+                            ..
+                        } = &mut env.steps[0]
+                        else {
+                            unreachable!()
+                        };
+                        match case {
+                            "age" => *min_age_secs = 604799,
+                            "files" => *max_files = 129,
+                            "bytes" => *max_bytes = 0,
+                            "disabled" => *root = ravn_core::CleanupRoot::VarTmp,
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                sign_envelope(&key, &mut env);
+                let exec = MockExecutor::new("active");
+                let result = handle_command(&exec, &ring_of(&key), &env).await;
+                assert_eq!(result.status, ActionStatus::Rejected, "{case}: {result:?}");
+                assert!(exec.ran.lock().unwrap().is_empty(), "{case}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1731,10 +1913,10 @@ mod tests {
     }
 
     /// Send `env` through the socket boundary and return the answer.
-    async fn submit(
+    pub(super) async fn submit(
         env: &CommandEnvelope,
         ring: &Keyring,
-        executor: &MockExecutor,
+        executor: &dyn CapabilityExecutor,
         agent_id: Uuid,
         ledger: &Arc<ReplayLedger>,
     ) -> ActionResult {

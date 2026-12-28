@@ -115,11 +115,45 @@ None recorded.
 
 ## Evidence
 
-Pending implementation and the manager's disposable-cluster run.
+- 1 red: `cargo test --locked -p ravn-core --lib previous_revision_wire_round_trip` → unknown variant `previous_revision`, expected `none` or `nix_generation`.
+- 1: `cargo test --locked -p ravn-core -p ravn-server -p ravn-actuator` → passed, including legacy signing bytes, policy rendering and signature tampering.
+- O1: `cargo test --locked -p ravn-core -p ravn-server -p ravn-actuator` → concrete preview matched the signed target, altered signatures and invalid scopes were rejected.
+- 2 red: `cargo test --locked -p ravn-actuator --lib previous_revision_restores_on_terminal_mismatch` → left: Rejected ("previous_revision unsupported"), right: Failed.
+- 2: `cargo test --locked -p ravn-agent -p ravn-actuator -p ravn-k8s` → passed, including signature, target, precondition, terminal verify, durable claim refusal and failed claim checks.
+- 3 red: `cargo test --locked -p ravn-k8s --lib previous_revision_restores_pinned_template` → preparation failed: previous_revision unsupported; attempted patches 0, expected 2.
+- 3: `cargo test --locked -p ravn-k8s --lib previous_revision` → all three signed stateful suites passed, including C→B→C after pruning C, conflicts, lost receipts and ambiguous acceptance.
+- O2: `cargo test --locked -p ravn-k8s --lib previous_revision` → one accepted forward patch and one exact restore for restart and undo. The step 2 durable ledger test dispatched once across reopen.
+- 4 red: `cargo test --locked -p ravn-k8s --lib scale_refuses_oversized_increase` → 2 to 5 accepted with 1 PATCH attempts.
+- 4: `cargo test --locked -p ravn-k8s --lib scale` → 3 passed, covering bounds, missing and negative counts, no-op and stale resourceVersion.
+- O4: `cargo test --locked -p ravn-k8s --lib scale` → 2→5 refused without a patch and the traffic HPA retained 6 replicas after the conflicting 2→4 request.
+- 5: `pnpm --dir portal test` → 17 passed, including the plain-language rollback target and legacy strings.
+- 5: `pnpm --dir portal build` → production build passed.
+- 5: `scripts/techdocs-sync.sh` → both updated guides match their canonical copies.
+- 5: `cargo test --locked -p ravn-server transitions_keep_the_first_result --no-run` → PostgreSQL audit test compiled.
+- O3: `cargo test --locked -p ravn-k8s --lib previous_revision` → signed contention and ambiguous-write cases passed, including preservation of the competing template. Live result and transition comparison: see the manager k3d line for step 6.
+- 6: `bash -n scripts/e2e-k8s.sh && shellcheck scripts/e2e-k8s.sh` → passed.
+- 6: `helm lint deploy/helm/ravn && bash scripts/test-helm-networking.sh && bash scripts/test-helm-template-keys.sh` → passed. The rendered executor ClusterRole has exactly the four existing pod, Deployment, ReplicaSet and scale rules.
+- 6: `ravn-server templates test` → each of the three generated templates matched its scoped fixture event, rendered the expected target and required approval.
+- O5: `bash -n scripts/e2e-k8s.sh` → harness syntax passed. Live red and green: see the manager k3d lines for step 6.
+
+Workspace checks passed with `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` (742 passed, 115 ignored).
+
+**Manager runs.** Run the following from this worktree. Set `DATABASE_URL` to the disposable PostgreSQL database. The red source copy under `target/` contains the approved base, step 1 implementation and the final two e2e harness files.
+
+```bash
+export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=4
+nice -n 19 cargo test --locked -p ravn-server transitions_keep_the_first_result -- --ignored
+(cd target/291-step1-red && E2E_CLUSTER=ravn291-red E2E_PROJECT=ravn291red E2E_IMAGE=ravn291-k8s:red bash scripts/e2e-k8s.sh)
+E2E_CLUSTER=ravn291-e2e E2E_PROJECT=ravn291 E2E_IMAGE=ravn291-k8s:e2e bash scripts/e2e-k8s.sh
+```
+
+The expected red reaches approval and reports the step 1 rejection before failing the restore-applied assertion. Record the observed failure as the step 6 red evidence when it runs. The green harness prints the command IDs, template digests, pinned revisions, dispositions, effective permissions and cleanup.
+- 6 red: `(cd target/291-step1-red && E2E_CLUSTER=ravn291-red E2E_PROJECT=ravn291red E2E_IMAGE=ravn291-k8s:red bash scripts/e2e-k8s.sh)` → exit 1, `{"result_status":"rejected","detail":"previous_revision unsupported"}` then `FAIL: ... expected failed with restore applied` (manager, k3d)
+- 6: `E2E_CLUSTER=ravn291-e2e E2E_PROJECT=ravn291 E2E_IMAGE=ravn291-k8s:e2e bash scripts/e2e-k8s.sh` → exit 0. recovery-applied: `failed`, verify failed and the final template hash equals the pinned original (`1e2dd0af…`). recovery-competing: `frozen`, the competing rollout is kept (final `3d0530fd…`, not the original `8047041f…`). relative-scale: `requested 5 replicas exceeds per-step limit 4 from 2`. Chart acceptance PASS (manager, k3d)
+- 5: `DATABASE_URL=<disposable Postgres 17> cargo test --locked -p ravn-server transitions_keep_the_first_result -- --ignored` → 1 passed; `cargo test -p ravn-server -- --ignored` → 113 passed (manager)
 
 ## Review triage
 
-Diff review is pending.
 
 - agy-plan r1: 5 findings
 - agy-plan r1 F1 Concrete red checks for heavy steps 1, 2, 3, 4 and 6, including a baseline for the live test => fixed (plan step 6)
@@ -127,3 +161,5 @@ Diff review is pending.
 - agy-plan r1 F3 Durable ledger directory, blocking I/O and admission outcomes => fixed (plan step 2)
 - agy-plan r1 F4 Expiry and verify deadlines for signed restart and undo fixtures => fixed (plan step 3)
 - agy-plan r1 F5 ReplicaSet read permissions for restart with recovery => fixed (plan step 5)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 stale "pending" wording on the O3 and O5 evidence lines and the triage note => fixed (they point to the manager's k3d red/green and Postgres lines)

@@ -35,9 +35,11 @@ use k8s_openapi::api::autoscaling::v1::Scale;
 use k8s_openapi::api::core::v1::{Node, Pod, PodTemplateSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{DeleteParams, ListParams, Patch, PatchParams, Preconditions};
+use kube::core::{ApiResource, DynamicObject};
 use kube::{Api, Client};
 use ravn_actuator::{CapabilityExecutor, ExecError, ExecFuture};
-use ravn_core::Capability;
+use ravn_core::{Capability, MAX_SCALE_REPLICAS};
+use serde_json::Value;
 
 /// Validate a Kubernetes resource name — the subset allowed by RFC 1123 DNS
 /// label rules that `kubectl` enforces. Rejects empty strings, names longer
@@ -239,14 +241,7 @@ fn undo_template(d: &Deployment, rss: &[ReplicaSet]) -> Result<(PodTemplateSpec,
     let uid = d.metadata.uid.as_deref().unwrap_or_default();
     let (rs, rev) = rss
         .iter()
-        .filter(|rs| {
-            !uid.is_empty()
-                && rs.metadata.owner_references.as_deref().is_some_and(|refs| {
-                    refs.iter()
-                        .any(|r| r.controller == Some(true) && r.uid == uid)
-                })
-        })
-        .filter_map(|rs| Some((rs, revision(&rs.metadata)?)))
+        .filter_map(|rs| Some((rs, owned_revision(&rs.metadata, uid)?)))
         .filter(|(_, rev)| *rev < current)
         .max_by_key(|(_, rev)| *rev)
         .ok_or_else(|| ExecError(format!("deployment {name}: no previous revision")))?;
@@ -300,20 +295,289 @@ fn deployment_state(d: &Deployment) -> &'static str {
 /// Refuses to lower it; the resourceVersion makes the API answer 409 if the
 /// count changed since the read, so a concurrent scale-up is never undone.
 fn scale_patch(scale: &Scale, replicas: u32) -> Result<(i32, serde_json::Value), ExecError> {
-    let current = scale.spec.as_ref().and_then(|s| s.replicas).unwrap_or(0);
+    let current = scale
+        .spec
+        .as_ref()
+        .and_then(|s| s.replicas)
+        .filter(|&n| n >= 0)
+        .ok_or_else(|| ExecError("scale has no nonnegative replica count".into()))?;
+    let limit = (2 * i64::from(current)).clamp(1, i64::from(MAX_SCALE_REPLICAS));
+    if i64::from(replicas) > limit {
+        return Err(ExecError(format!(
+            "requested {replicas} replicas exceeds per-step limit {limit} from {current}"
+        )));
+    }
     if i64::from(replicas) < i64::from(current) {
         return Err(ExecError(format!(
             "refusing to scale down from {current} to {replicas}"
         )));
     }
-    let Some(rv) = scale.metadata.resource_version.as_deref() else {
-        return Err(ExecError("scale has no resourceVersion".into()));
-    };
+    let rv = resource_version(&scale.metadata)?;
     let patch = serde_json::json!({
         "metadata": { "resourceVersion": rv },
         "spec": { "replicas": replicas },
     });
     Ok((current, patch))
+}
+
+// Keep pod templates as JSON. A typed client would drop fields added after this
+// binary's Kubernetes minor and could silently remove them during recovery.
+struct PinnedRevision {
+    namespace: String,
+    name: String,
+    uid: String,
+    revision: u64,
+    generation: i64,
+    original: Value,
+    forward: Forward,
+}
+
+enum Forward {
+    Prepared(Patch<Value>),
+    Applied(Value),
+}
+
+fn deployment_api(client: &Client, ns: &str) -> Api<DynamicObject> {
+    Api::namespaced_with(client.clone(), ns, &ApiResource::erase::<Deployment>(&()))
+}
+
+async fn replica_sets(client: &Client, ns: &str) -> Result<Vec<DynamicObject>, ExecError> {
+    let api: Api<DynamicObject> =
+        Api::namespaced_with(client.clone(), ns, &ApiResource::erase::<ReplicaSet>(&()));
+    Ok(api
+        .list(&ListParams::default())
+        .await
+        .map_err(|e| api_error("list ReplicaSets", e))?
+        .items)
+}
+
+fn api_error(operation: &str, error: kube::Error) -> ExecError {
+    // API messages can contain rejected pod specs; report only the status code.
+    match error {
+        kube::Error::Api(e) => ExecError(format!("{operation}: Kubernetes HTTP {}", e.code)),
+        _ => ExecError(format!("{operation}: no authoritative API response")),
+    }
+}
+
+fn owned_revision(meta: &ObjectMeta, uid: &str) -> Option<u64> {
+    if !uid.is_empty()
+        && meta
+            .owner_references
+            .as_deref()?
+            .iter()
+            .any(|r| r.controller == Some(true) && r.uid == uid)
+    {
+        revision(meta)
+    } else {
+        None
+    }
+}
+
+fn raw_template(d: &DynamicObject) -> Result<&Value, ExecError> {
+    d.data
+        .pointer("/spec/template")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| ExecError("missing pod template".into()))
+}
+
+fn history_template(sets: &[DynamicObject], uid: &str, revision: u64) -> Result<Value, ExecError> {
+    let mut found = sets
+        .iter()
+        .filter(|rs| owned_revision(&rs.metadata, uid) == Some(revision));
+    let rs = found
+        .next()
+        .ok_or_else(|| ExecError("missing owned revision".into()))?;
+    if found.next().is_some() || rs.metadata.deletion_timestamp.is_some() {
+        return Err(ExecError("ambiguous or terminating owned revision".into()));
+    }
+    let mut template = raw_template(rs)?.clone();
+    if let Some(labels) = template
+        .pointer_mut("/metadata/labels")
+        .and_then(Value::as_object_mut)
+    {
+        labels.remove("pod-template-hash");
+    }
+    Ok(template)
+}
+
+fn resource_version(meta: &ObjectMeta) -> Result<&str, ExecError> {
+    meta.resource_version
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ExecError("missing resourceVersion".into()))
+}
+
+fn replace_template(version: &str, template: &Value) -> Result<Patch<Value>, ExecError> {
+    serde_json::from_value(serde_json::json!([
+        {"op":"test","path":"/metadata/resourceVersion","value":version},
+        {"op":"replace","path":"/spec/template","value":template}
+    ]))
+    .map(Patch::Json)
+    .map_err(|_| ExecError("invalid template patch".into()))
+}
+
+fn live_unpaused(d: &DynamicObject) -> bool {
+    d.metadata.deletion_timestamp.is_none()
+        && d.data.pointer("/spec/paused") != Some(&Value::Bool(true))
+}
+
+impl PinnedRevision {
+    async fn capture(client: &Client, step: &Capability) -> Result<Self, ExecError> {
+        let (namespace, name) = match step {
+            Capability::RestartDeployment {
+                namespace,
+                deployment,
+            }
+            | Capability::RolloutUndo {
+                namespace,
+                deployment,
+            } => (namespace, deployment),
+            _ => return Err(ExecError("unsupported recovery step".into())),
+        };
+        let d = deployment_api(client, namespace)
+            .get(name)
+            .await
+            .map_err(|e| api_error("read Deployment", e))?;
+        let uid = d
+            .metadata
+            .uid
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ExecError("missing Deployment UID".into()))?;
+        let version = resource_version(&d.metadata)?;
+        let revision = revision(&d.metadata)
+            .filter(|&r| r > 0)
+            .ok_or_else(|| ExecError("missing positive Deployment revision".into()))?;
+        let generation = d
+            .metadata
+            .generation
+            .filter(|&g| g > 0)
+            .ok_or_else(|| ExecError("missing Deployment generation".into()))?;
+        if !live_unpaused(&d)
+            || d.data
+                .pointer("/status/observedGeneration")
+                .and_then(Value::as_i64)
+                != Some(generation)
+        {
+            return Err(ExecError(
+                "Deployment paused, terminating or generation unobserved".into(),
+            ));
+        }
+        let original = raw_template(&d)?;
+        let sets = replica_sets(client, namespace).await?;
+        if history_template(&sets, uid, revision)? != *original {
+            return Err(ExecError(
+                "Deployment template differs from its owned revision".into(),
+            ));
+        }
+        let patch = if matches!(step, Capability::RolloutUndo { .. }) {
+            let previous = sets
+                .iter()
+                .filter_map(|rs| owned_revision(&rs.metadata, uid))
+                .filter(|&r| r > 0 && r < revision)
+                .max()
+                .ok_or_else(|| ExecError("no previous revision".into()))?;
+            let next = history_template(&sets, uid, previous)?;
+            if next == *original {
+                return Err(ExecError("previous template already deployed".into()));
+            }
+            replace_template(version, &next)?
+        } else {
+            let mut patch = restart_patch();
+            patch["metadata"] = serde_json::json!({"resourceVersion":version});
+            Patch::Merge(patch)
+        };
+        Ok(Self {
+            namespace: namespace.clone(),
+            name: name.clone(),
+            uid: uid.to_owned(),
+            revision,
+            generation,
+            original: original.clone(),
+            forward: Forward::Prepared(patch),
+        })
+    }
+
+    async fn apply(&mut self, client: &Client) -> Result<(), ExecError> {
+        let Forward::Prepared(patch) = &self.forward else {
+            return Err(ExecError("forward write already applied".into()));
+        };
+        let response = deployment_api(client, &self.namespace)
+            .patch(&self.name, &PatchParams::default(), patch)
+            .await
+            .map_err(|e| api_error("forward patch", e))?;
+        let generation = response
+            .metadata
+            .generation
+            .filter(|&g| g > self.generation);
+        let template = raw_template(&response)?;
+        if response.metadata.uid.as_ref() != Some(&self.uid) || template == &self.original {
+            return Err(ExecError(
+                "forward response did not prove a change on the captured Deployment".into(),
+            ));
+        }
+        self.generation = generation
+            .ok_or_else(|| ExecError("forward response missing new generation".into()))?;
+        self.forward = Forward::Applied(template.clone());
+        Ok(())
+    }
+
+    async fn restore(&self, client: &Client) -> Result<(), ExecError> {
+        let Forward::Applied(expected) = &self.forward else {
+            return Err(ExecError("refused: no forward receipt".into()));
+        };
+        let api = deployment_api(client, &self.namespace);
+        let live = api
+            .get(&self.name)
+            .await
+            .map_err(|e| api_error("failed to read Deployment", e))?;
+        if !live_unpaused(&live)
+            || live.metadata.uid.as_ref() != Some(&self.uid)
+            || live.metadata.generation != Some(self.generation)
+            || live.data.pointer("/spec/template") != Some(expected)
+        {
+            return Err(ExecError(
+                "refused: Deployment no longer matches forward receipt".into(),
+            ));
+        }
+        let current = revision(&live.metadata)
+            .ok_or_else(|| ExecError("refused: missing revision".into()))?;
+        if current != self.revision {
+            if self.revision.checked_add(1) != Some(current) {
+                return Err(ExecError("refused: unrelated revision".into()));
+            }
+            let sets = replica_sets(client, &self.namespace)
+                .await
+                .map_err(|e| ExecError(format!("failed: {e}")))?;
+            let template = history_template(&sets, &self.uid, current)
+                .map_err(|e| ExecError(format!("refused: {e}")))?;
+            if template != *expected {
+                return Err(ExecError("refused: successor template differs".into()));
+            }
+        }
+        let version =
+            resource_version(&live.metadata).map_err(|e| ExecError(format!("refused: {e}")))?;
+        let patch = replace_template(version, &self.original)?;
+        api.patch(&self.name, &PatchParams::default(), &patch)
+            .await
+            .map_err(|e| {
+                let disposition = match &e {
+                    kube::Error::Api(r) if matches!(r.code, 404 | 409 | 422) => "refused",
+                    kube::Error::Api(r) if (400..500).contains(&r.code) && r.code != 408 => {
+                        "failed"
+                    }
+                    _ => "unknown",
+                };
+                api_error(disposition, e)
+            })?;
+        Ok(())
+    }
+}
+
+fn restart_patch() -> Value {
+    serde_json::json!({"spec":{"template":{"metadata":{"annotations":{
+        "kubectl.kubernetes.io/restartedAt": chrono::Utc::now().to_rfc3339()
+    }}}}})
 }
 
 /// The in-cluster Kubernetes capability executor.
@@ -324,6 +588,7 @@ fn scale_patch(scale: &Scale, replicas: u32) -> Result<(i32, serde_json::Value),
 /// replacement entries cannot leak into later commands.
 pub struct KubeExecutor {
     client: Client,
+    pinned: Mutex<Option<PinnedRevision>>,
     replaced: Mutex<HashMap<(String, String), (String, usize)>>,
 }
 
@@ -332,6 +597,7 @@ impl KubeExecutor {
     pub fn new(client: Client) -> Self {
         Self {
             client,
+            pinned: Mutex::new(None),
             replaced: Mutex::new(HashMap::new()),
         }
     }
@@ -370,18 +636,7 @@ impl KubeExecutor {
 
         // kubectl rollout restart sets a `restartedAt` annotation on the pod
         // template, which causes the Deployment controller to roll all pods.
-        let now = chrono::Utc::now().to_rfc3339();
-        let patch = serde_json::json!({
-            "spec": {
-                "template": {
-                    "metadata": {
-                        "annotations": {
-                            "kubectl.kubernetes.io/restartedAt": now
-                        }
-                    }
-                }
-            }
-        });
+        let patch = restart_patch();
         api.patch(
             deployment,
             &PatchParams::apply("ravn-k8s-executor").force(),
@@ -438,16 +693,24 @@ impl KubeExecutor {
         replicas: u32,
     ) -> Result<Option<String>, ExecError> {
         validate_ns_and_name(namespace, deployment, "deployment name")?;
+        if !(1..=MAX_SCALE_REPLICAS).contains(&replicas) {
+            return Err(ExecError(format!(
+                "replicas must be in 1..={MAX_SCALE_REPLICAS}"
+            )));
+        }
         let api: Api<Deployment> = Api::namespaced(self.client.clone(), namespace);
         let scale = api
             .get_scale(deployment)
             .await
-            .map_err(|e| ExecError(format!("reading scale of {namespace}/{deployment}: {e}")))?;
+            .map_err(|e| api_error("read scale", e))?;
         let (current, patch) = scale_patch(&scale, replicas)
             .map_err(|e| ExecError(format!("{namespace}/{deployment}: {}", e.0)))?;
+        if i64::from(current) == i64::from(replicas) {
+            return Ok(None);
+        }
         api.patch_scale(deployment, &PatchParams::default(), &Patch::Merge(&patch))
             .await
-            .map_err(|e| ExecError(format!("scaling {namespace}/{deployment}: {e}")))?;
+            .map_err(|e| api_error("scale patch", e))?;
         tracing::info!(
             namespace,
             deployment,
@@ -468,7 +731,7 @@ impl KubeExecutor {
         let d = api
             .get(deployment)
             .await
-            .map_err(|e| ExecError(format!("reading deployment {namespace}/{deployment}: {e}")))?;
+            .map_err(|e| api_error("reading Deployment state", e))?;
         Ok(Some(deployment_state(&d).to_string()))
     }
 
@@ -541,10 +804,48 @@ impl KubeExecutor {
 }
 
 impl CapabilityExecutor for KubeExecutor {
+    fn prepare_previous_revision<'a>(&'a self, step: &'a Capability) -> ExecFuture<'a, ()> {
+        Box::pin(async move {
+            let pin = PinnedRevision::capture(&self.client, step).await?;
+            *self.pinned.lock().expect("recovery mutex poisoned") = Some(pin);
+            Ok(())
+        })
+    }
+
+    fn restore_previous_revision(&self) -> ExecFuture<'_, String> {
+        Box::pin(async {
+            let pin = self
+                .pinned
+                .lock()
+                .expect("recovery mutex poisoned")
+                .take()
+                .ok_or_else(|| ExecError("restore refused: no pinned revision".into()))?;
+            let target = format!(
+                "{}/{} UID {} revision {}",
+                pin.namespace, pin.name, pin.uid, pin.revision
+            );
+            match pin.restore(&self.client).await {
+                Ok(()) => Ok(format!("{target}: restore applied")),
+                Err(e) => Err(ExecError(format!("{target}: restore {e}"))),
+            }
+        })
+    }
+
     fn run<'a>(&'a self, cap: &'a Capability) -> ExecFuture<'a> {
         // The K8s API calls are natively async (#144 made the executor trait
         // async), so we await them directly — no `block_on` runtime re-entry.
         Box::pin(async move {
+            if matches!(
+                cap,
+                Capability::RestartDeployment { .. } | Capability::RolloutUndo { .. }
+            ) {
+                let pin = self.pinned.lock().expect("recovery mutex poisoned").take();
+                if let Some(mut pin) = pin {
+                    pin.apply(&self.client).await?;
+                    *self.pinned.lock().expect("recovery mutex poisoned") = Some(pin);
+                    return Ok(None);
+                }
+            }
             match cap {
                 Capability::DeletePod { namespace, pod } => self.delete_pod(namespace, pod).await,
                 Capability::RestartDeployment {
@@ -1169,6 +1470,282 @@ mod tests {
         .expect("valid test ReplicaSet JSON")
     }
 
+    // Simulate the API server's resourceVersion check and the Deployment controller's
+    // separate reconciliation. accepted contains only writes that passed the lock.
+    #[derive(Clone)]
+    struct RevisionApi {
+        live: serde_json::Value,
+        sets: Vec<serde_json::Value>,
+        accepted: Vec<serde_json::Value>,
+        attempts: usize,
+        reconciled: bool,
+        scenario: &'static str,
+    }
+
+    impl RevisionApi {
+        fn new(scenario: &'static str) -> Self {
+            let mut live = serde_json::to_value(web(3, "web:C", false)).unwrap();
+            live["metadata"]["resourceVersion"] = "10".into();
+            live["metadata"]["generation"] = 7.into();
+            live["status"] = json!({"observedGeneration":7});
+            let mut sets: Vec<_> = [(1, "web:A"), (2, "web:B"), (3, "web:C")]
+                .into_iter()
+                .map(|(r, image)| serde_json::to_value(rs(r, image, "dep-uid")).unwrap())
+                .collect();
+            // A field introduced by a newer Kubernetes minor must round-trip exactly.
+            live["spec"]["template"]["spec"]["futurePodField"] = "keep".into();
+            sets[2]["spec"]["template"]["spec"]["futurePodField"] = "keep".into();
+            sets.push(serde_json::to_value(rs(3, "unrelated", "other-uid")).unwrap());
+            match scenario {
+                "missing" => {
+                    sets.remove(2);
+                }
+                "ambiguous" => sets.push(sets[2].clone()),
+                "inconsistent" => {
+                    sets[2]["spec"]["template"]["spec"]["futurePodField"] = "different".into()
+                }
+                "unobserved" => live["status"]["observedGeneration"] = 6.into(),
+                "paused" => live["spec"]["paused"] = true.into(),
+                "terminating" => {
+                    live["metadata"]["deletionTimestamp"] = "2026-12-01T00:00:00Z".into()
+                }
+                _ => (),
+            }
+            Self {
+                live,
+                sets,
+                accepted: Vec::new(),
+                attempts: 0,
+                reconciled: false,
+                scenario,
+            }
+        }
+
+        fn reconcile(&mut self) {
+            self.reconciled = true;
+            self.live["metadata"]["resourceVersion"] = "12".into();
+            if self.scenario == "status-only" {
+                return;
+            }
+            self.live["metadata"]["annotations"]["deployment.kubernetes.io/revision"] = "4".into();
+            self.live["status"]["observedGeneration"] = 8.into();
+            self.sets.retain(|rs| {
+                rs["metadata"]["annotations"]["deployment.kubernetes.io/revision"] != "3"
+            });
+            let mut current = serde_json::to_value(rs(4, "forward", "dep-uid")).unwrap();
+            current["spec"]["template"] = self.live["spec"]["template"].clone();
+            current["spec"]["template"]["metadata"]["labels"]["pod-template-hash"] = "new".into();
+            self.sets.push(current);
+            match self.scenario {
+                "other-rollout" => {
+                    self.live["spec"]["template"] = tpl("operator", None);
+                    self.live["metadata"]["generation"] = 9.into();
+                }
+                "changed-back" => self.live["metadata"]["generation"] = 10.into(),
+                "recreated" => self.live["metadata"]["uid"] = "another-uid".into(),
+                "wrong-revision" => {
+                    self.live["metadata"]["annotations"]["deployment.kubernetes.io/revision"] =
+                        "6".into()
+                }
+                "unproven-successor" => {
+                    self.sets.pop();
+                }
+                _ => (),
+            }
+        }
+
+        fn response(
+            &mut self,
+            method: Method,
+            path: &str,
+            patch: serde_json::Value,
+        ) -> (u16, serde_json::Value) {
+            if path == "/apis/apps/v1/namespaces/test/replicasets" {
+                assert_eq!(method, Method::GET);
+                return (
+                    200,
+                    json!({"apiVersion":"apps/v1","kind":"ReplicaSetList","metadata":{},"items":self.sets}),
+                );
+            }
+            assert_eq!(path, "/apis/apps/v1/namespaces/test/deployments/web");
+            if method == Method::GET {
+                if self.accepted.len() == 1 && !self.reconciled {
+                    self.reconcile();
+                }
+                return (200, self.live.clone());
+            }
+            assert_eq!(method, Method::PATCH);
+            self.attempts += 1;
+            let restore = !self.accepted.is_empty();
+            if (self.scenario == "forward-conflict" && !restore)
+                || (self.scenario == "late-conflict" && restore)
+            {
+                self.live["metadata"]["resourceVersion"] = "99".into();
+                self.live["spec"]["template"] = tpl("operator", None);
+            }
+            let rv = if patch.is_array() {
+                assert_eq!(patch[0]["op"], "test");
+                assert_eq!(patch[0]["path"], "/metadata/resourceVersion");
+                assert_eq!(patch.as_array().unwrap().len(), 2);
+                assert_eq!(patch[1]["op"], "replace");
+                assert_eq!(patch[1]["path"], "/spec/template");
+                &patch[0]["value"]
+            } else {
+                &patch["metadata"]["resourceVersion"]
+            };
+            let error = |code| {
+                (
+                    code,
+                    json!({"status":"Failure","code":code,"reason":"Conflict","message":"sensitive raw body"}),
+                )
+            };
+            if *rv != self.live["metadata"]["resourceVersion"] {
+                return error(409);
+            }
+            if restore && self.scenario == "denied" {
+                return error(403);
+            }
+            if patch.is_array() {
+                self.live["spec"]["template"] = patch[1]["value"].clone();
+            } else {
+                assert!(!restore);
+                let annotations = &patch["spec"]["template"]["metadata"]["annotations"];
+                assert!(annotations["kubectl.kubernetes.io/restartedAt"].is_string());
+                self.live["spec"]["template"]["metadata"]["annotations"] = annotations.clone();
+            }
+            self.live["metadata"]["generation"] = (if restore { 9 } else { 8 }).into();
+            self.live["metadata"]["resourceVersion"] = (if restore { "13" } else { "11" }).into();
+            self.accepted.push(self.live["spec"]["template"].clone());
+            if self.scenario == "ambiguous-response" && restore {
+                return error(500);
+            }
+            let mut response = self.live.clone();
+            if self.scenario == "missing-receipt" {
+                response["metadata"]["generation"] = serde_json::Value::Null;
+            }
+            (200, response)
+        }
+    }
+
+    async fn run_recovery(
+        scenario: &'static str,
+        fixture: &str,
+    ) -> (ravn_core::ActionResult, RevisionApi, serde_json::Value) {
+        let state = Arc::new(Mutex::new(RevisionApi::new(scenario)));
+        let original = state.lock().unwrap().live["spec"]["template"].clone();
+        let api = state.clone();
+        let svc = tower::service_fn(move |req: Request<Body>| {
+            let api = api.clone();
+            async move {
+                let (parts, body) = req.into_parts();
+                let bytes = body.collect_bytes().await.unwrap();
+                let patch = if bytes.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::from_slice(&bytes).unwrap()
+                };
+                let (code, value) =
+                    api.lock()
+                        .unwrap()
+                        .response(parts.method, parts.uri.path(), patch);
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(code)
+                        .body(Body::from(value.to_string().into_bytes()))
+                        .unwrap(),
+                )
+            }
+        });
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/previous-revision");
+        let ring = ravn_agent::remediation::load_pinned_keyring(&dir).unwrap();
+        let env = serde_json::from_slice(&std::fs::read(dir.join(fixture)).unwrap()).unwrap();
+        let result = ravn_actuator::handle_command(
+            &KubeExecutor::new(Client::new(svc, "test")),
+            &ring,
+            &env,
+        )
+        .await;
+        let state = state.lock().unwrap().clone();
+        (result, state, original)
+    }
+
+    #[tokio::test]
+    async fn previous_revision_restores_pinned_template() {
+        for fixture in ["undo.json", "restart.json"] {
+            for scenario in ["reconciled", "status-only"] {
+                let (result, api, original) = run_recovery(scenario, fixture).await;
+                assert_eq!(api.attempts, 2, "{:?}", result.detail);
+                assert_eq!(api.accepted.len(), 2);
+                if fixture == "undo.json" {
+                    assert_eq!(api.accepted[0], tpl("web:B", None));
+                }
+                assert_ne!(api.accepted[0], original);
+                assert_eq!(api.accepted[1], original);
+                assert_eq!(api.live["spec"]["template"], original);
+                assert_eq!(result.status, ravn_core::ActionStatus::Failed);
+                let detail = result.detail.unwrap();
+                for expected in ["restore applied", "test/web", "dep-uid", "revision 3"] {
+                    assert!(detail.contains(expected), "{detail}");
+                }
+                assert!(result.observed_state.is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn previous_revision_freezes_on_lost_ownership_or_ambiguous_restore() {
+        for (scenario, attempts, accepted, disposition) in [
+            ("other-rollout", 1, 1, "refused"),
+            ("changed-back", 1, 1, "refused"),
+            ("recreated", 1, 1, "refused"),
+            ("wrong-revision", 1, 1, "refused"),
+            ("unproven-successor", 1, 1, "refused"),
+            ("late-conflict", 2, 1, "refused"),
+            ("denied", 2, 1, "failed"),
+            ("ambiguous-response", 2, 2, "unknown"),
+        ] {
+            let (result, api, _) = run_recovery(scenario, "restart.json").await;
+            assert_eq!(
+                (api.attempts, api.accepted.len()),
+                (attempts, accepted),
+                "{scenario}"
+            );
+            assert_eq!(result.status, ravn_core::ActionStatus::Frozen);
+            let detail = result.detail.unwrap();
+            for expected in [disposition, "test/web", "dep-uid", "revision 3"] {
+                assert!(detail.contains(expected), "{detail}");
+            }
+            assert!(!detail.contains("sensitive"));
+            if matches!(scenario, "late-conflict" | "other-rollout") {
+                assert_eq!(api.live["spec"]["template"], tpl("operator", None));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn previous_revision_rejects_unproven_capture_or_forward_write() {
+        for (scenario, attempts, accepted) in [
+            ("missing", 0, 0),
+            ("ambiguous", 0, 0),
+            ("inconsistent", 0, 0),
+            ("unobserved", 0, 0),
+            ("paused", 0, 0),
+            ("terminating", 0, 0),
+            ("forward-conflict", 1, 0),
+            ("missing-receipt", 1, 1),
+        ] {
+            let (result, api, _) = run_recovery(scenario, "undo.json").await;
+            assert_eq!(
+                (api.attempts, api.accepted.len()),
+                (attempts, accepted),
+                "{scenario}"
+            );
+            assert_eq!(result.status, ravn_core::ActionStatus::Failed);
+            assert!(result.detail.unwrap().contains("restore not attempted"));
+        }
+    }
+
     #[test]
     fn undo_template_picks_previous_owned_revision() {
         let d = web(3, "web:3", false);
@@ -1283,6 +1860,116 @@ mod tests {
             })),
             "Progressing"
         );
+    }
+
+    async fn run_scale(
+        current: Option<i32>,
+        requested: u32,
+        hpa_write: bool,
+    ) -> (Result<Option<String>, ExecError>, usize, Option<i32>) {
+        let state = Arc::new(Mutex::new((0, current, "initial")));
+        let api = state.clone();
+        let hpa = Arc::new(json!({"metadata":{"name":"traffic"},"spec":{
+            "scaleTargetRef":{"kind":"Deployment","name":"web"}}, "status":{"desiredReplicas":6}}));
+        let svc = tower::service_fn(move |req: Request<Body>| {
+            let api = api.clone();
+            let hpa = hpa.clone();
+            async move {
+                assert_eq!(
+                    req.uri().path(),
+                    "/apis/apps/v1/namespaces/test/deployments/web/scale"
+                );
+                let (parts, body) = req.into_parts();
+                let bytes = body.collect_bytes().await.unwrap();
+                let mut state = api.lock().unwrap();
+                let (attempts, live, version) = &mut *state;
+                let mut code = 200;
+                if parts.method == Method::PATCH {
+                    *attempts += 1;
+                    if hpa_write && hpa["spec"]["scaleTargetRef"]["name"] == "web" {
+                        *live = Some(hpa["status"]["desiredReplicas"].as_i64().unwrap() as i32);
+                        *version = "autoscaled";
+                    }
+                    let patch: Value = serde_json::from_slice(&bytes).unwrap();
+                    if patch["metadata"]["resourceVersion"].as_str() != Some(*version) {
+                        code = 409;
+                    } else {
+                        *live = Some(patch["spec"]["replicas"].as_i64().unwrap() as i32);
+                        *version = "manual";
+                    }
+                } else {
+                    assert_eq!(parts.method, Method::GET);
+                }
+                let value = if code == 409 {
+                    json!({"code":409,"status":"Failure","reason":"Conflict","message":"stale scale"})
+                } else {
+                    json!({"metadata":{"resourceVersion":*version},"spec":{"replicas":live}})
+                };
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(code)
+                        .body(Body::from(value.to_string().into_bytes()))
+                        .unwrap(),
+                )
+            }
+        });
+        let exec = KubeExecutor::new(Client::new(svc, "test"));
+        let result = exec
+            .run(&Capability::ScaleDeployment {
+                namespace: "test".into(),
+                deployment: "web".into(),
+                replicas: requested,
+            })
+            .await;
+        let (attempts, live, _) = *state.lock().unwrap();
+        (result, attempts, live)
+    }
+
+    #[tokio::test]
+    async fn scale_refuses_oversized_increase() {
+        let (result, attempts, live) = run_scale(Some(2), 5, false).await;
+        assert!(
+            result.is_err(),
+            "2 to 5 accepted with {attempts} PATCH attempts"
+        );
+        assert_eq!((attempts, live), (0, Some(2)));
+    }
+
+    #[tokio::test]
+    async fn scale_relative_limits_and_hpa_conflict() {
+        for (current, requested, accepted, attempts) in [
+            (Some(0), 1, true, 1),
+            (Some(0), 2, false, 0),
+            (Some(1), 2, true, 1),
+            (Some(1), 3, false, 0),
+            (Some(10), 20, true, 1),
+            (Some(11), 21, false, 0),
+            (Some(4), 3, false, 0),
+            (Some(4), 4, true, 0),
+            (None, 1, false, 0),
+            (Some(-1), 1, false, 0),
+            (Some(1), 0, false, 0),
+            (Some(i32::MAX), 20, false, 0),
+        ] {
+            let (result, count, live) = run_scale(current, requested, false).await;
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "{current:?} to {requested}: {result:?}"
+            );
+            assert_eq!(count, attempts);
+            assert_eq!(
+                live,
+                if accepted {
+                    Some(requested as i32)
+                } else {
+                    current
+                }
+            );
+        }
+        let (result, count, live) = run_scale(Some(2), 4, true).await;
+        assert!(result.is_err());
+        assert_eq!((count, live), (1, Some(6)));
     }
 
     #[test]

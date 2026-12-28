@@ -36,8 +36,9 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use kube::Client;
-use ravn_actuator::handle_command;
+use ravn_actuator::{handle_command, ReplayLedger};
 use ravn_agent::{enrollment, remediation};
+use ravn_core::{ActionResult, ActionStatus, Rollback};
 use ravn_k8s::{executor::KubeExecutor, metrics::Metrics};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -51,6 +52,35 @@ fn env(name: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+// The pull loop checks the signature and agent identity before polling dispatch.
+async fn claim_and_run(
+    ledger: Arc<ReplayLedger>,
+    id: Uuid,
+    expiry: i64,
+    run: impl std::future::Future<Output = ActionResult>,
+) -> anyhow::Result<ActionResult> {
+    match tokio::task::spawn_blocking(move || ledger.claim(id, expiry)).await?? {
+        true => Ok(run.await),
+        false => Ok(ActionResult {
+            command_id: id,
+            status: ActionStatus::Frozen,
+            detail: Some("already claimed or expired; prior outcome unknown".into()),
+            observed_state: None,
+            finished_at: chrono::Utc::now(),
+        }),
+    }
+}
+
+async fn open_recovery_ledger(cred_dir: PathBuf) -> anyhow::Result<Arc<ReplayLedger>> {
+    Ok(tokio::task::spawn_blocking(move || {
+        let dir = cred_dir.join("previous-revision");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::File::open(cred_dir)?.sync_all()?;
+        ReplayLedger::open(&dir).map(Arc::new)
+    })
+    .await??)
 }
 
 #[tokio::main]
@@ -86,6 +116,9 @@ async fn main() -> anyhow::Result<()> {
     let ring = remediation::load_pinned_keyring(&cred_dir)
         .context("no pinned command keyring in the credential directory")?;
     let ledger = Arc::new(remediation::Ledger::load(cred_dir.join("command-ledger")));
+    let recovery_ledger = open_recovery_ledger(cred_dir.clone())
+        .await
+        .context("opening durable recovery ledger")?;
     let kube_client = Client::try_default()
         .await
         .context("building Kubernetes client (in-cluster or kubeconfig)")?;
@@ -106,12 +139,88 @@ async fn main() -> anyhow::Result<()> {
         move |env, ring| {
             // One executor per command: it remembers what that command deleted.
             let executor = KubeExecutor::new(kube_client.clone());
-            commands
-                .clone()
-                .dispatch(async move { Ok(handle_command(&executor, &ring, &env).await) })
+            let ledger = recovery_ledger.clone();
+            commands.clone().dispatch(async move {
+                let run = handle_command(&executor, &ring, &env);
+                if matches!(env.rollback, Rollback::PreviousRevision { .. }) {
+                    claim_and_run(ledger, env.command_id, env.expires_at.timestamp(), run).await
+                } else {
+                    Ok(run.await)
+                }
+            })
         },
         POLL_SECS,
     )
     .await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn durable_recovery_claim_refuses_replay_expiry_and_io_failure_before_dispatch() {
+        let dir = std::env::temp_dir().join(format!("ravn-{}", Uuid::now_v7()));
+        let id = Uuid::now_v7();
+        let expiry = chrono::Utc::now().timestamp() + 600;
+        let calls = AtomicUsize::new(0);
+        let run = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            ActionResult {
+                command_id: id,
+                status: ActionStatus::Failed,
+                detail: Some("restore applied".into()),
+                observed_state: None,
+                finished_at: chrono::Utc::now(),
+            }
+        };
+        let ledger = open_recovery_ledger(dir.clone()).await.unwrap();
+        assert_eq!(
+            claim_and_run(ledger, id, expiry, run())
+                .await
+                .unwrap()
+                .status,
+            ActionStatus::Failed
+        );
+        let reopened = open_recovery_ledger(dir.clone()).await.unwrap();
+        for (id, end) in [(id, expiry), (Uuid::now_v7(), 0)] {
+            let result = claim_and_run(reopened.clone(), id, end, run())
+                .await
+                .unwrap();
+            assert_eq!(result.status, ActionStatus::Frozen);
+            assert!(result.detail.unwrap().contains("prior outcome unknown"));
+        }
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/previous-revision");
+        let env: ravn_core::CommandEnvelope =
+            serde_json::from_slice(&std::fs::read(fixtures.join("restart.json")).unwrap()).unwrap();
+        let ring = remediation::load_pinned_keyring(&fixtures).unwrap();
+        let upstream = remediation::Ledger::load(dir.join("command-ledger"));
+        std::fs::remove_dir_all(dir.join("previous-revision")).unwrap();
+        for (agent, status) in [
+            (Uuid::now_v7(), ActionStatus::Rejected),
+            (env.agent_id.0, ActionStatus::Failed),
+        ] {
+            let result = remediation::process_command(
+                &env,
+                agent,
+                &ring,
+                &upstream,
+                chrono::Utc::now(),
+                claim_and_run(
+                    reopened.clone(),
+                    env.command_id,
+                    env.expires_at.timestamp(),
+                    run(),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.status, status);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 }

@@ -4,11 +4,11 @@
 # DeploymentSaturated fires with `ravn_remediate="true"` and `namespace` and
 # `deployment` labels. Not loaded by default: copy it into your templates dir.
 #
-# Risk: Guarded (the floor of scale_deployment). Ravn only scales up, to at
-#       most 20 replicas; asking for fewer than the current count is refused.
+# Risk: Guarded. Each step can at most double the live count, up to 20.
+# Zero can grow to one. This request for four requires two to four replicas.
 #
-# An HPA on the same Deployment overrides a manual scale: do not use this for
-# autoscaled workloads. The alert's host must map to the cluster's agent
+# An HPA can reconcile an accepted increase. A concurrent change refuses
+# the stale write. The alert's host must map to the cluster's agent
 # (docs/alert-ingest.md).
 
 id = "alert-deployment-scale-up"

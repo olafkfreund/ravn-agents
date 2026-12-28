@@ -5755,6 +5755,15 @@ pub(crate) mod tests {
             "command_id": command, "status": status, "finished_at": chrono::Utc::now()
         }))
         .unwrap();
+        report_action(state, agent, result).await
+    }
+
+    async fn report_action(
+        state: &AppState,
+        agent: Uuid,
+        result: ravn_core::ActionResult,
+    ) -> StatusCode {
+        let command = result.command_id;
         post_command_result(
             State(state.clone()),
             Extension(Principal::Agent {
@@ -5771,41 +5780,59 @@ pub(crate) mod tests {
     #[tokio::test]
     #[ignore = "requires live Postgres — run with DATABASE_URL set"]
     async fn transitions_keep_the_first_result() {
-        let (state, p) = pending_remediation().await;
-        let agent = p.agent_id.0;
-        assert_eq!(approve(&state, p.id).await, StatusCode::OK);
-        let command = pull(&state, agent).await[0].command_id;
-        assert_eq!(
-            report(&state, Uuid::now_v7(), command, "failed").await,
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            report(&state, agent, command, "succeeded").await,
-            StatusCode::ACCEPTED
-        );
-        // Any number of repeats leaves one `duplicate_result` (rows cannot be pruned).
-        for _ in 0..2 {
+        use ravn_core::ActionStatus::{Failed, Frozen, Succeeded};
+        for (status, disposition) in [
+            (Succeeded, "verified"),
+            (Failed, "restore applied"),
+            (Frozen, "restore refused"),
+            (Frozen, "restore failed"),
+        ] {
+            let (state, p) = pending_remediation().await;
+            let agent = p.agent_id.0;
+            assert_eq!(approve(&state, p.id).await, StatusCode::OK);
+            let command = pull(&state, agent).await[0].command_id;
+            let expected = ravn_core::ActionResult {
+                command_id: command,
+                status,
+                observed_state: Some("Progressing".into()),
+                detail: Some(format!(
+                    "verify mismatch; test/web UID dep-uid revision 3: {disposition}"
+                )),
+                finished_at: chrono::Utc::now(),
+            };
             assert_eq!(
-                report(&state, agent, command, "failed").await,
-                StatusCode::OK
+                report(&state, Uuid::now_v7(), command, "failed").await,
+                StatusCode::FORBIDDEN
             );
+            assert_eq!(
+                report_action(&state, agent, expected.clone()).await,
+                StatusCode::ACCEPTED
+            );
+            // Any number of repeats leaves one `duplicate_result` (rows cannot be pruned).
+            for _ in 0..2 {
+                assert_eq!(
+                    report(&state, agent, command, "failed").await,
+                    StatusCode::OK
+                );
+            }
+            let result = record_of(&state, p.id).await.result.unwrap();
+            assert_eq!(result, expected);
+            let actor = format!("agent:{agent}");
+            assert_eq!(
+                history(&state, p.id).await[3..],
+                pairs(&[
+                    ("result", actor.as_str()),
+                    ("duplicate_result", actor.as_str())
+                ])
+            );
+            assert!(pull(&state, agent).await.is_empty());
+            let listed = list_transitions(State(state), Path(p.id)).await;
+            let body = listed.into_body().collect().await.unwrap().to_bytes();
+            let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+            assert_eq!(rows.len(), 5);
+            assert_eq!(rows[1]["detail"]["by"]["user"], "user:alice@example.com");
+            assert_eq!(rows[3]["detail"], serde_json::to_value(&expected).unwrap());
         }
-        let result = record_of(&state, p.id).await.result.unwrap();
-        assert_eq!(result.status, ravn_core::ActionStatus::Succeeded);
-        let actor = format!("agent:{agent}");
-        assert_eq!(
-            history(&state, p.id).await[3..],
-            pairs(&[
-                ("result", actor.as_str()),
-                ("duplicate_result", actor.as_str())
-            ])
-        );
-        assert!(pull(&state, agent).await.is_empty());
-        let listed = list_transitions(State(state), Path(p.id)).await;
-        let body = listed.into_body().collect().await.unwrap().to_bytes();
-        let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
-        assert_eq!(rows.len(), 5);
-        assert_eq!(rows[1]["detail"]["by"]["user"], "user:alice@example.com");
     }
 
     #[tokio::test]

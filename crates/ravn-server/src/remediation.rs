@@ -535,34 +535,12 @@ pub fn build_command(
     approval: ApprovalRef,
     ttl_secs: i64,
 ) -> anyhow::Result<CommandEnvelope> {
-    let steps = template
-        .steps
-        .iter()
-        .map(|c| c.resolve(&proposal.params))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| anyhow::anyhow!("resolving steps: {e}"))?;
-    let preconditions = template
-        .preconditions
-        .iter()
-        .map(|c| {
-            Ok(ravn_core::Condition {
-                check: c.check.resolve(&proposal.params)?,
-                equals: c.equals.clone(),
-            })
-        })
-        .collect::<Result<Vec<_>, ravn_core::RenderError>>()
-        .map_err(|e| anyhow::anyhow!("resolving preconditions: {e}"))?;
-    let verify = match &template.verify {
-        Some(v) => Some(ravn_core::Verify {
-            check: v
-                .check
-                .resolve(&proposal.params)
-                .map_err(|e| anyhow::anyhow!("resolving verify: {e}"))?,
-            equals: v.equals.clone(),
-            timeout_s: v.timeout_s,
-        }),
-        None => None,
-    };
+    let StepPreview {
+        preconditions,
+        steps,
+        verify,
+        rollback,
+    } = preview_steps(template, &proposal.params)?;
     let now = Utc::now();
     let mut env = CommandEnvelope {
         command_id: Uuid::now_v7(),
@@ -573,7 +551,7 @@ pub fn build_command(
         preconditions,
         steps,
         verify,
-        rollback: template.rollback,
+        rollback,
         approval_ref: approval,
         nonce: Uuid::now_v7().to_string(),
         issued_at: now,
@@ -595,9 +573,7 @@ pub struct StepPreview {
     pub rollback: ravn_core::Rollback,
 }
 
-/// Resolve a template's actions against `params` without signing. Mirrors the
-/// resolution in [`build_command`] (kept separate so signing code stays
-/// untouched); `preview_matches_signed_command_for_every_template` pins them.
+/// Resolve a template's actions against `params` for both preview and signing.
 pub fn preview_steps(
     template: &Template,
     params: &BTreeMap<String, String>,
@@ -630,11 +606,13 @@ pub fn preview_steps(
         }),
         None => None,
     };
+    let rollback = template.rollback.resolve(params)?;
+    rollback.validate(template.risk_tier, &preconditions, &steps, verify.as_ref())?;
     Ok(StepPreview {
         preconditions,
         steps,
         verify,
-        rollback: template.rollback,
+        rollback,
     })
 }
 
@@ -1382,6 +1360,69 @@ pub(crate) mod tests {
         // And it verifies against the signer's public key.
         let pk = verifying_key_from_b64(signer.pubkey_b64()).unwrap();
         verify_envelope(&pk, &env, Utc::now()).unwrap();
+    }
+
+    #[test]
+    fn previous_revision_preview_and_signed_scope() {
+        let mut tpl: Template = toml::from_str(
+            r#"
+id = "test-restart"
+version = 1
+title = "Restart"
+risk_tier = "guarded"
+rollback = { previous_revision = { namespace = "{{ns}}", deployment = "{{app}}" } }
+[match]
+source = "kube_workload"
+[parameters]
+ns = { type = "string", from = "payload.namespace" }
+app = { type = "string", from = "payload.name" }
+[[steps]]
+capability = "restart_deployment"
+namespace = "{{ns}}"
+deployment = "{{app}}"
+[verify]
+check = { capability = "deployment_state", namespace = "{{ns}}", deployment = "{{app}}" }
+equals = "Available"
+"#,
+        )
+        .unwrap();
+        tpl.validate().unwrap();
+        let p = proposal(&[("ns", "payments"), ("app", "web")]);
+        let signer = signer();
+        let preview = preview_steps(&tpl, &p.params).unwrap();
+        let mut env = build_command(&p, &tpl, &signer, ApprovalRef::PolicyAuto, 300).unwrap();
+        assert_eq!(
+            preview.rollback,
+            Rollback::PreviousRevision {
+                namespace: "payments".into(),
+                deployment: "web".into()
+            }
+        );
+        assert_eq!(preview.rollback, env.rollback);
+        let pk = verifying_key_from_b64(signer.pubkey_b64()).unwrap();
+        verify_envelope(&pk, &env, Utc::now()).unwrap();
+        env.rollback = Rollback::PreviousRevision {
+            namespace: "payments".into(),
+            deployment: "other".into(),
+        };
+        assert!(verify_envelope(&pk, &env, Utc::now()).is_err());
+        signer.sign(&mut env);
+        verify_envelope(&pk, &env, Utc::now()).unwrap();
+        assert!(env
+            .rollback
+            .validate(
+                env.risk_tier,
+                &env.preconditions,
+                &env.steps,
+                env.verify.as_ref()
+            )
+            .is_err());
+        for bad in ["", "BAD/name"] {
+            assert!(preview_steps(&tpl, &proposal(&[("ns", bad), ("app", "web")]).params).is_err());
+        }
+        tpl.verify = None;
+        assert!(tpl.validate().is_err());
+        assert!(build_command(&p, &tpl, &signer, ApprovalRef::PolicyAuto, 300).is_err());
     }
 
     // ── Unit tests for the pure helpers (no DB needed) ─────────────────────

@@ -763,7 +763,8 @@ impl std::fmt::Display for RenderError {
             RenderError::OutOfBounds { field, value } => write!(
                 f,
                 "{field} = {value} is out of bounds (replicas 1..={MAX_SCALE_REPLICAS}, \
-                 max_size_mb >= {MIN_JOURNAL_VACUUM_MB})"
+                 max_size_mb >= {MIN_JOURNAL_VACUUM_MB}, min_age_secs >= {MIN_CLEANUP_AGE_SECS}, \
+                 max_files 1..={MAX_CLEANUP_FILES}, max_bytes 1..={MAX_CLEANUP_BYTES})"
             ),
             RenderError::InvalidUnit(unit) => write!(f, "invalid systemd unit name: {unit:?}"),
         }

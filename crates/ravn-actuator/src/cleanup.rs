@@ -103,6 +103,9 @@ fn lookup(dir: &File, name: &CStr) -> io::Result<Option<File>> {
 /// never `.` or `..`): O_NOFOLLOW pins a symlink itself, which eligible() then
 /// refuses, and a mount point is caught by its mount id (bind mounts share st_dev).
 fn lookup_by_openat(dir: &File, name: &CStr) -> io::Result<Option<File>> {
+    if matches!(name.to_bytes(), b"" | b"." | b"..") || name.to_bytes().contains(&b'/') {
+        return Err(io::Error::other("invalid cleanup basename"));
+    }
     let fd = unsafe {
         libc::openat(
             dir.as_raw_fd(),
@@ -453,6 +456,9 @@ mod tests {
         )
         .unwrap());
         assert!(lookup_by_openat(&dir, c"missing").unwrap().is_none());
+        for bad in [c"", c".", c"..", c"../outside"] {
+            assert!(lookup_by_openat(&dir, bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

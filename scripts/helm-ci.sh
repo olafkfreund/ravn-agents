@@ -12,6 +12,7 @@ full_values=(
   --set server.enabled=true
   --set portal.enabled=true
   --set executor.enabled=true
+  --set executor.nodeCordon=true
   --set metrics.serviceMonitor.enabled=true
   --set metrics.prometheusRule.enabled=true
   --set metrics.grafanaDashboard.enabled=true
@@ -66,6 +67,8 @@ kubeconform_once() {
     -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/d373214d580a4891427df490c2d40f0c00a78b9a/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
     "$1"
 }
+
+ruby "$CHART_DIR/../../../scripts/test-executor-node-rbac.rb"
 
 check_profile default
 check_profile full "${full_values[@]}"

@@ -299,7 +299,8 @@ rollback. The database and TLS Secret are operator-owned.
 | `nodeAgent.enabled` | Deploy the per-node DaemonSet | `true` |
 | `nodeAgent.tolerations` | DaemonSet tolerations | tolerate all taints |
 | `controller.podLogs` | Grant `get` on `pods/log`: previous-log evidence, and the log scraper starts emitting log-line events | `false` |
-| `executor.enabled` | Deploy the pod-healing executor | `false` |
+| `executor.enabled` | Deploy the supervised remediation executor | `false` |
+| `executor.nodeCordon` | Grant the executor cluster-wide `get` and `patch` on Nodes | `false` |
 | `namespace.create` | Have the chart manage the Namespace object | `false` |
 | `imagePullSecrets` | Image pull secrets | `[]` |
 
@@ -468,8 +469,8 @@ with this chart; see `SECURITY.md`). Bare pods without a controller owner are
 never deleted. The executor's RBAC: `get`, `list`, `delete` on pods; `get`,
 `patch` on deployments; `get`, `list` on replicasets (to find the previous
 revision for `rollout_undo`); `get`, `patch` on `deployments/scale`
-(`scale_deployment`, which never lowers the count). Nothing on nodes, no
-evictions, no `update` or `delete` on Deployments.
+(`scale_deployment`, which never lowers the count). Node access requires the
+separate grant below.
 
 Prerequisites:
 
@@ -504,6 +505,39 @@ Credentials and the command ledger are stored on a PersistentVolumeClaim
 (`/var/lib/ravn-executor`). Once the executor has enrolled, you can delete the
 `ravn-executor-enroll` Secret. If the PVC is lost or `clusterAgentId` changes,
 delete the old agent in the portal (or recreate the PVC) so it can re-enroll.
+
+### Enable cordon and uncordon
+
+Upgrade the in-cluster executor first so it understands the signed node
+capabilities. Then enable the grant and load the two alert templates on a
+control plane that supports them. Older executors reject these commands.
+
+- **Helm** — With `executor.enabled=true` and `serviceAccount.create=true`,
+  set `executor.nodeCordon=true` on upgrade. The chart binds the additional
+  ClusterRole to `ravn-executor` in the release namespace. Set the flag to
+  `false` on upgrade to revoke the grant. With externally managed RBAC,
+  supply the equivalent grant explicitly.
+- **Raw manifests** — Run `kubectl apply -f k8s/rbac/optional/executor-node-cordon.yaml`
+  to grant access to `ravn-system/ravn-k8s-executor`. Revoke it with
+  `kubectl delete -f k8s/rbac/optional/executor-node-cordon.yaml`.
+
+The grant permits GET and PATCH on every Node in the cluster. Kubernetes
+RBAC cannot limit PATCH to a single field. The executor sets only
+`spec.unschedulable` and requires the version it just read.
+
+For either alert, check that its host maps to the intended cluster executor.
+Compare the node in the proposed step **and** verify check with the
+maintenance request. Inspect that exact node in the intended cluster:
+
+```sh
+kubectl --context "$context" get node "$node" -o 'custom-columns=NAME:.metadata.name,UNSCHEDULABLE:.spec.unschedulable'
+```
+
+An omitted flag means scheduling is enabled. Cordon prevents new scheduling
+and leaves existing pods running. When the maintenance owner confirms that
+scheduling may resume, request and approve the companion uncordon on the
+same node. Each direction requires its own approval under default policy.
+Revoking RBAC leaves any existing cordon in place.
 
 ## Raw manifests (kubectl apply)
 

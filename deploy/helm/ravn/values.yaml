@@ -171,6 +171,8 @@ nodeAgent:
 # Secret (key `token`) in the release namespace for initial enrollment.
 executor:
   enabled: false
+  # Grant the executor cluster-wide get/patch on Nodes for cordon and uncordon.
+  nodeCordon: false
 
   # Control plane base URL passed as RAVN_ENROLL_ENDPOINT (e.g.
   # "https://ravn-cp.example.com"). Required when executor.enabled=true.

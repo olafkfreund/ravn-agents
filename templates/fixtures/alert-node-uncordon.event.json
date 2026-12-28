@@ -1,0 +1,23 @@
+{
+  "id": "019ed288-1000-7000-8000-000000000002",
+  "occurred_at": "2026-12-28T12:02:00Z",
+  "observed_at": "2026-12-28T12:02:00Z",
+  "agent_id": "019ed288-0000-7000-8000-0000000000aa",
+  "host": "maintenance-cluster",
+  "severity": "notice",
+  "title": "NodeUncordonRequested",
+  "category_hints": [],
+  "payload": {
+    "kind": "alert",
+    "alertname": "NodeUncordonRequested",
+    "status": "firing",
+    "fingerprint": "alert-node-uncordon",
+    "labels": {
+      "alertname": "NodeUncordonRequested",
+      "ravn_remediate": "true",
+      "host": "maintenance-cluster",
+      "node": "worker-1.eu.example"
+    },
+    "starts_at": "2026-12-28T12:02:00Z"
+  }
+}

@@ -35,7 +35,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use ravn_core::{
-    is_valid_k8s_label, ActionResult, ActionStatus, Capability, CommandEnvelope, Rollback,
+    is_valid_k8s_label, is_valid_k8s_subdomain, ActionResult, ActionStatus, Capability,
+    CommandEnvelope, Rollback,
 };
 use ravn_crypto::{verify_envelope_with, Keyring};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -93,6 +94,9 @@ fn capability_unit(cap: &Capability) -> Option<&str> {
         | Capability::RestartDeployment { .. }
         | Capability::RolloutUndo { .. }
         | Capability::ScaleDeployment { .. }
+        | Capability::CordonNode { .. }
+        | Capability::UncordonNode { .. }
+        | Capability::NodeUnschedulable { .. }
         | Capability::DeploymentState { .. }
         | Capability::PodState { .. } => None,
     }
@@ -136,6 +140,9 @@ fn capability_kube_ids(cap: &Capability) -> Vec<(&'static str, &str)> {
                 ("pod_prefix", pod_prefix.as_str()),
             ]
         }
+        Capability::CordonNode { node }
+        | Capability::UncordonNode { node }
+        | Capability::NodeUnschedulable { node } => vec![("node", node)],
         _ => Vec::new(),
     }
 }
@@ -153,6 +160,9 @@ fn envelope_contains_kube_capability(env: &CommandEnvelope) -> bool {
                 | Capability::PodState { .. }
                 | Capability::RolloutUndo { .. }
                 | Capability::ScaleDeployment { .. }
+                | Capability::CordonNode { .. }
+                | Capability::UncordonNode { .. }
+                | Capability::NodeUnschedulable { .. }
                 | Capability::DeploymentState { .. }
         )
     };
@@ -216,7 +226,11 @@ pub async fn handle_command(
             }
         }
         for (field, value) in capability_kube_ids(cap) {
-            if !is_valid_k8s_label(value) {
+            let valid = match field {
+                "node" => is_valid_k8s_subdomain(value),
+                _ => is_valid_k8s_label(value),
+            };
+            if !valid {
                 return reject(format!(
                     "invalid Kubernetes identifier for {field}: {value:?}"
                 ));
@@ -435,6 +449,9 @@ fn run_systemctl_sync(cap: &Capability) -> Result<Option<String>, ExecError> {
         ))),
         Capability::RolloutUndo { .. }
         | Capability::ScaleDeployment { .. }
+        | Capability::CordonNode { .. }
+        | Capability::UncordonNode { .. }
+        | Capability::NodeUnschedulable { .. }
         | Capability::DeploymentState { .. } => Err(ExecError(format!(
             "{cap:?} reached systemctl executor — \
              K8s capabilities require an in-cluster executor"
@@ -845,7 +862,9 @@ mod tests {
                     Capability::NixRollback if fail_on_rollback => {
                         Err(ExecError("switch-to-configuration failed".into()))
                     }
-                    Capability::UnitState { .. } => Ok(Some(unit_state)),
+                    Capability::UnitState { .. } | Capability::NodeUnschedulable { .. } => {
+                        Ok(Some(unit_state))
+                    }
                     _ => Ok(None),
                 }
             })
@@ -1113,6 +1132,71 @@ mod tests {
         env
     }
 
+    fn signed_cordon(key: &SigningKey) -> CommandEnvelope {
+        let node = "worker-1.eu.example";
+        let mut env =
+            signed_steps_envelope(key, vec![Capability::CordonNode { node: node.into() }]);
+        env.verify = Some(Verify {
+            check: Capability::NodeUnschedulable { node: node.into() },
+            equals: "true".into(),
+            timeout_s: 0,
+        });
+        sign_envelope(key, &mut env);
+        env
+    }
+
+    #[tokio::test]
+    async fn rejected_node_commands_run_nothing() {
+        let key = generate_signing_key();
+        let ring = ring_of(&key);
+        let mut tampered = signed_cordon(&key);
+        tampered.steps[0] = Capability::CordonNode {
+            node: "other.eu".into(),
+        };
+        let mut expired = signed_cordon(&key);
+        expired.issued_at -= chrono::Duration::minutes(10);
+        expired.expires_at -= chrono::Duration::minutes(10);
+        sign_envelope(&key, &mut expired);
+
+        let bad_check = Capability::NodeUnschedulable {
+            node: "a..b".into(),
+        };
+        let mut pre = signed_cordon(&key);
+        pre.preconditions.push(Condition {
+            check: bad_check.clone(),
+            equals: "false".into(),
+        });
+        let mut step = signed_cordon(&key);
+        step.steps.push(Capability::UncordonNode {
+            node: "a..b".into(),
+        });
+        let mut verify = signed_cordon(&key);
+        verify.verify.as_mut().unwrap().check = bad_check;
+        for env in [&mut pre, &mut step, &mut verify] {
+            sign_envelope(&key, env);
+        }
+        let exec = MockExecutor::new("false");
+        for env in [tampered, expired, pre, step, verify] {
+            let result = handle_command(&exec, &ring, &env).await;
+            assert_eq!(result.status, ActionStatus::Rejected, "{result:?}");
+            assert!(exec.ran.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn cordon_verify_mismatch_fails_without_undo() {
+        let key = generate_signing_key();
+        let env = signed_cordon(&key);
+        let exec = MockExecutor::new("false");
+        let result = handle_command(&exec, &ring_of(&key), &env).await;
+        assert_eq!(result.status, ActionStatus::Failed);
+        assert_eq!(result.observed_state.as_deref(), Some("false"));
+        assert_eq!(
+            *exec.ran.lock().unwrap(),
+            [env.steps[0].clone(), env.verify.unwrap().check]
+        );
+    }
+
     #[tokio::test]
     async fn out_of_bounds_scale_rejected_before_steps() {
         let key = generate_signing_key();
@@ -1198,6 +1282,15 @@ mod tests {
     fn host_actuator_guard_flags_new_kube_capabilities() {
         let key = generate_signing_key();
         for step in [
+            Capability::CordonNode {
+                node: "worker.eu".into(),
+            },
+            Capability::UncordonNode {
+                node: "worker.eu".into(),
+            },
+            Capability::NodeUnschedulable {
+                node: "worker.eu".into(),
+            },
             Capability::RolloutUndo {
                 namespace: "ns".into(),
                 deployment: "web".into(),

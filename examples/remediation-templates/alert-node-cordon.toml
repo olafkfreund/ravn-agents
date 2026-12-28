@@ -1,0 +1,21 @@
+id = "alert-node-cordon"
+version = 1
+title = "Cordon the named Kubernetes node"
+risk_tier = "guarded"
+rollback = "none"
+
+[match]
+source = "alert"
+conditions = { "payload.labels.alertname" = "NodeCordonRequested" }
+
+[parameters]
+node = { type = "string", from = "payload.labels.node" }
+
+[[steps]]
+capability = "cordon_node"
+node = "{{node}}"
+
+[verify]
+check = { capability = "node_unschedulable", node = "{{node}}" }
+equals = "true"
+timeout_s = 30

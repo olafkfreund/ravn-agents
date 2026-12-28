@@ -41,9 +41,7 @@ pub enum RiskTier {
 /// On the wire this is internally tagged by `capability`, e.g.
 /// `{ "capability": "restart_unit", "unit": "nginx.service" }`.
 ///
-/// Variants prefixed with `Kube*` or `DeletePod` / `RestartDeployment` /
-/// `PodState` are executed by the **in-cluster K8s executor** (#146) rather
-/// than the host actuator; the host actuator rejects them as unsupported.
+/// The in-cluster Kubernetes executor handles pod, Deployment and node capabilities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "capability", rename_all = "snake_case")]
 pub enum Capability {
@@ -112,6 +110,13 @@ pub enum Capability {
         deployment: String,
     },
 
+    /// Prevent new workload scheduling on the named node.
+    CordonNode { node: String },
+    /// Restore scheduling on the named node.
+    UncordonNode { node: String },
+    /// Read the named node's scheduling flag for a precondition or verification.
+    NodeUnschedulable { node: String },
+
     // ── Host capabilities added in #247 ─────────────────────────────────────
     /// Reload a systemd unit (`systemctl reload`).
     ReloadUnit { unit: String },
@@ -135,6 +140,7 @@ impl Capability {
             Capability::UnitState { .. }
                 | Capability::PodState { .. }
                 | Capability::DeploymentState { .. }
+                | Capability::NodeUnschedulable { .. }
         )
     }
 
@@ -171,10 +177,13 @@ impl Capability {
             | Capability::DeletePod { .. }
             | Capability::RestartDeployment { .. }
             | Capability::PodState { .. }
-            | Capability::DeploymentState { .. } => RiskTier::Safe,
+            | Capability::DeploymentState { .. }
+            | Capability::NodeUnschedulable { .. } => RiskTier::Safe,
             Capability::RolloutUndo { .. }
             | Capability::ScaleDeployment { .. }
-            | Capability::ReloadUnit { .. } => RiskTier::Guarded,
+            | Capability::ReloadUnit { .. }
+            | Capability::CordonNode { .. }
+            | Capability::UncordonNode { .. } => RiskTier::Guarded,
             Capability::VacuumJournal { .. } => RiskTier::Dangerous,
         }
     }
@@ -182,7 +191,24 @@ impl Capability {
     /// Resolve `{{param}}` placeholders in this capability's string fields against
     /// `values`, returning a concrete capability with no placeholders left.
     pub fn resolve(&self, values: &BTreeMap<String, String>) -> Result<Capability, RenderError> {
+        let resolve_node = |node: &str| {
+            let node = resolve_str(node, values)?;
+            if is_valid_k8s_subdomain(&node) {
+                Ok(node)
+            } else {
+                Err(RenderError::InvalidKubeIdentifier("node".into(), node))
+            }
+        };
         let resolved = match self {
+            Capability::CordonNode { node } => Capability::CordonNode {
+                node: resolve_node(node)?,
+            },
+            Capability::UncordonNode { node } => Capability::UncordonNode {
+                node: resolve_node(node)?,
+            },
+            Capability::NodeUnschedulable { node } => Capability::NodeUnschedulable {
+                node: resolve_node(node)?,
+            },
             Capability::ResetFailed { unit } => Capability::ResetFailed {
                 unit: resolve_str(unit, values)?,
             },
@@ -661,8 +687,8 @@ pub fn is_valid_k8s_subdomain(s: &str) -> bool {
 pub enum RenderError {
     /// A placeholder had no supplied value.
     MissingValue(String),
-    /// A Kubernetes identifier (namespace, pod, deployment name) failed RFC 1123
-    /// DNS-label validation. The tuple is `(field_name, invalid_value)`.
+    /// A Kubernetes identifier failed RFC 1123 validation (DNS subdomain for nodes,
+    /// single label for other fields). The tuple is `(field_name, invalid_value)`.
     InvalidKubeIdentifier(String, String),
     /// A numeric field is outside its bound (#247).
     OutOfBounds { field: String, value: u64 },
@@ -676,6 +702,10 @@ impl std::fmt::Display for RenderError {
             RenderError::MissingValue(p) => {
                 write!(f, "no value supplied for parameter {{{{{p}}}}}")
             }
+            RenderError::InvalidKubeIdentifier(field, val) if field == "node" => write!(
+                f,
+                "invalid Kubernetes identifier for node: {val:?} (must be an RFC 1123 DNS subdomain: 1–253 characters total, dot-separated labels of 1–63 characters each)"
+            ),
             RenderError::InvalidKubeIdentifier(field, val) => write!(
                 f,
                 "invalid Kubernetes identifier for {field}: {val:?} \
@@ -727,6 +757,9 @@ fn placeholders_in_capability(cap: &Capability) -> Vec<String> {
         | Capability::ReloadUnit { unit } => placeholders_in_str(unit),
         // No string fields, so no placeholders.
         Capability::NixRollback | Capability::VacuumJournal { .. } => Vec::new(),
+        Capability::CordonNode { node }
+        | Capability::UncordonNode { node }
+        | Capability::NodeUnschedulable { node } => placeholders_in_str(node),
         // K8s capabilities — collect from all string fields.
         Capability::DeletePod { namespace, pod } => {
             let mut v = placeholders_in_str(namespace);
@@ -993,6 +1026,15 @@ pub struct RemediationRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_capability_wire_tags() {
+        for tag in ["cordon_node", "uncordon_node", "node_unschedulable"] {
+            let wire = serde_json::json!({"capability": tag, "node": "worker-1.eu.example"});
+            let cap: Capability = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(cap).unwrap(), wire);
+        }
+    }
 
     // Regression: the Postgres audit store serializes a pending proposal's
     // `Decision` into a JSONB column and deserializes it on read. `Decision` is
@@ -1495,6 +1537,70 @@ mod tests {
         )
         .validate()
         .unwrap();
+    }
+
+    #[test]
+    fn node_actions_require_guarded_and_cannot_verify() {
+        for tag in ["cordon_node", "uncordon_node"] {
+            let step = format!("capability = '{tag}'\nnode = 'worker-1.eu.example'");
+            let mut tpl = floor_template("safe", &step);
+            assert!(matches!(
+                tpl.validate(),
+                Err(TemplateError::RiskTierBelowFloor {
+                    floor: RiskTier::Guarded,
+                    ..
+                })
+            ));
+            tpl.risk_tier = RiskTier::Guarded;
+            tpl.validate().unwrap();
+            tpl.verify = Some(Verify {
+                check: tpl.steps[0].clone(),
+                equals: "true".into(),
+                timeout_s: 0,
+            });
+            assert_eq!(tpl.validate(), Err(TemplateError::NonReadOnlyCheck));
+        }
+    }
+
+    #[test]
+    fn node_targets_validate_placeholders_and_subdomains() {
+        for tag in ["cordon_node", "uncordon_node", "node_unschedulable"] {
+            let tpl = floor_template(
+                "guarded",
+                &format!("capability = '{tag}'\nnode = '{{{{node}}}}'"),
+            );
+            assert_eq!(
+                tpl.validate(),
+                Err(TemplateError::UndeclaredParameter("node".into()))
+            );
+            let cap = &tpl.steps[0];
+            for name in ["a..b", "{{broken", "Bad.Node"] {
+                let err = cap
+                    .resolve(&BTreeMap::from([("node".into(), name.into())]))
+                    .unwrap_err();
+                assert!(err.to_string().contains("RFC 1123 DNS subdomain: 1–253 characters total, dot-separated labels of 1–63 characters each"));
+            }
+            let malformed = floor_template(
+                "guarded",
+                &format!("capability = '{tag}'\nnode = '{{{{node'"),
+            );
+            assert!(matches!(
+                malformed.steps[0].resolve(&BTreeMap::new()),
+                Err(RenderError::InvalidKubeIdentifier(..))
+            ));
+            let name = "worker-1.eu.example";
+            let resolved = cap
+                .resolve(&BTreeMap::from([("node".into(), name.into())]))
+                .unwrap();
+            assert_eq!(serde_json::to_value(resolved).unwrap()["node"], name);
+        }
+        let err = Capability::DeletePod {
+            namespace: "a.b".into(),
+            pod: "app".into(),
+        }
+        .resolve(&BTreeMap::new())
+        .unwrap_err();
+        assert!(err.to_string().contains("RFC 1123 DNS label: 1–63"));
     }
 
     #[test]

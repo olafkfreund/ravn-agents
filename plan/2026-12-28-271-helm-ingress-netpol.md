@@ -122,11 +122,39 @@ To withdraw public access, turn off `ingress.enabled` and upgrade the release. T
 
 ## Deviations
 
-None at draft.
+Step 1: #279 already set Chart.yaml to the approved target version 0.4.0. Kept that version and its templateKeysConfigMap support.
+
+Step 3: #270 exists on the implementation base. Extended its existing workflow with the enabled networking fixture and pinned strict schema, keeping scripts/helm-ci.sh intact.
+
+Step 4: Per handoff, runtime verification is reserved for the manager. Run `bash scripts/e2e-k8s.sh` in this worktree and record the results for O2, O3 and O5.
 
 ## Evidence
 
-Baseline at `03179ae`: default render 9 objects, whole-product render 16, each with zero Ingress and zero NetworkPolicies. Implementation and runtime checks are pending.
+Baseline at `03179ae`: default render 9 objects, whole-product render 16, each with zero Ingress and zero NetworkPolicies. The combined implementation base is 3052f3a.
+
+- 1 red: `set -o pipefail; helm template check deploy/helm/ravn --set 'portal.enabled=true,portal.upstream=http://external:8080,ingress.enabled=true,ingress.ingressClassName=traefik,ingress.hosts[0]=portal.example.test,ingress.tls.secretName=portal-tls' | awk '/^kind: Ingress$/ {n++} END {print n+0; exit (n != 1)}'` → 0 (exit 1)
+
+- 1: `helm template check deploy/helm/ravn --show-only templates/ingress.yaml --set 'server.enabled=true,server.database.existingSecret=db,server.auth.existingSecret=auth,portal.enabled=true,ingress.enabled=true,ingress.ingressClassName=traefik,ingress.hosts[0]=portal.example.test,ingress.hosts[1]=alternate.test,ingress.tls.secretName=portal-tls'` → both hosts use portal-tls, /api uses ravn-server:http and / uses ravn-portal:http. The external upstream used the portal for both. Missing portal, class, secret or concrete host each failed.
+- 2 red: `set -o pipefail; helm template check deploy/helm/ravn --set 'networkPolicy.enabled=true,controller.enabled=false,nodeAgent.enabled=false,portal.enabled=true,portal.upstream=http://external:8080' | awk '/^kind: NetworkPolicy$/ {n++} END {print n+0; exit (n == 0)}'` → 0 (exit 1)
+
+- 2: `helm template check deploy/helm/ravn --set 'networkPolicy.enabled=true,controller.enabled=false,nodeAgent.enabled=false,portal.enabled=true,portal.upstream=http://external:8080' --show-only templates/networkpolicy.yaml` → release deny and scoped DNS only. The full-stack render added component-specific rules for API, Postgres and both ends of the HTTP flows.
+
+- 3: `bash scripts/test-helm-networking.sh` → PASS Helm networking routes, policy matrix and rejected values.
+- 3: `helm lint deploy/helm/ravn` → 1 chart linted, 0 failed.
+- 3: `bash scripts/test-helm-template-keys.sh` → all four #279 server/template/key cases passed.
+- 3: `scripts/helm-ci.sh` → strict kubeconform validated 9 default and 25 full resources with zero skips. promtool passed all 12 rules.
+- 3: `kubeconform -strict -summary -kubernetes-version 1.34.0 -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/9e592d889a893482d023f542e28d6e24e3d7303f/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json' "$fixture"` → 29 enabled objects valid, 0 invalid, errors or skipped.
+- O1: `bash scripts/test-helm-networking.sh` → defaults, full product and independent switches passed. Compared renders to both 03179ae and merged base 3052f3a with only chart labels filtered: all 9 default and 16 whole-product objects matched.
+- O2: `bash scripts/test-helm-networking.sh` → verified both TLS hosts, class, Secret and exact local/external backends. Live browser checks pending.
+- O3: `bash scripts/test-helm-networking.sh` → both isolation directions and internal traffic assertions passed. Enforcement and fresh ingest pending.
+- O4: `bash scripts/test-helm-networking.sh` → scoped selectors, port matrix, disabled workloads, internal/external executor, broker, DNS, scraper and invalid values passed.
+- 4 red: `rg -n 'helm (install|upgrade) .*deploy/helm/ravn' scripts/e2e-k8s.sh` → no matches (exit 1).
+
+- 4: `bash -n scripts/e2e-k8s.sh && shellcheck scripts/e2e-k8s.sh` → both passed. The manager owns the live run and its evidence. The generated leaf also passed offline strict CA and hostname verification.
+
+- 5: `helm template ravn deploy/helm/ravn -n ravn-system -f values-prod.yaml -f networking.yaml` → the values extracted from the install guide rendered 23 resources, including Ingress and policies. Applying its optional peers fragment also rendered 23.
+- 5: `scripts/techdocs-sync.sh` → copied 23 generated files each run. The second run reproduced the first diff byte-for-byte.
+- O5: `cmp docs/kubernetes-install.md docs-techdocs/kubernetes-install.md` → synchronized guide with install, peer examples and rollback. Chart CI and render scripts passed. The live k3d result is pending.
 
 ## Review triage
 
@@ -137,3 +165,4 @@ Baseline at `03179ae`: default render 9 objects, whole-product render 16, each w
 - agy-plan r1 F4 Concrete failing NetworkPolicy renders => fixed (plan step 3)
 - agy-plan r1 F5 Required server egress for external NATS => fixed (plan step 2)
 - agy-plan r1 F6 Approved spec wording in the introduction => fixed (plan step 1)
+- agy-diff r1: 0 findings

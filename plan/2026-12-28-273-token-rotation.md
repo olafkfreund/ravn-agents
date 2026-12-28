@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 273
 author: olafkfreund
 spec: spec/2026-12-28-273-token-rotation.md

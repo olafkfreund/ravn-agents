@@ -104,7 +104,19 @@ None recorded.
 
 ## Evidence
 
-Pending implementation and the owner's first tag.
+- 1 red: `test "$(rg -c '^FROM +[^ ]+@sha256:[0-9a-f]{64}( |$)' docker/portal.Dockerfile)" = 2` → exit 1, no pinned FROM lines (no stdout).
+- 1: `test "$(rg -c '^FROM +[^ ]+@sha256:[0-9a-f]{64}( |$)' docker/portal.Dockerfile)" = 2` → exit 0, both upstream index digests also matched their raw SHA-256 and contained linux/amd64.
+- 1: `actionlint .github/workflows/release-images.yml` → passed.
+- 2 red: `rg -F 'uses: ./.github/workflows/release-images.yml' .github/workflows/release-static.yml` → exit 1, no matching caller (no stdout).
+- 2: `rg -F 'uses: ./.github/workflows/release-images.yml' .github/workflows/release-static.yml` → found the same-revision call.
+- 2: `actionlint .github/workflows/release-{images,static}.yml` → passed with shellcheck enabled.
+- 2: Local fixtures exercised the workflow inventory and publisher preflight. Four fixture SBOM/statement pairs passed. Eight missing tags were queued, matching tags were skipped, and conflicts, denied reads, invalid tags, wrong revisions and swapped SBOMs failed before publication.
+- 3: `./scripts/helm-ci.sh` → Helm lint and render passed for both profiles. Kubeconform validated all 9 default and 25 full resources. Promtool validated 12 alert rules.
+- 3: `scripts/techdocs-sync.sh` → synced 23 generated files with no tracked TechDocs drift.
+- O1: `.github/workflows/release-images.yml` retains the four unsigned pairs and gates layout transfer and publishing on a live tag push. GitHub runner evidence is pending the PR dry-run job.
+- O2: `actionlint .github/workflows/release-{images,static}.yml` → passed. A separate YAML assertion checked event guards, effective permissions and the local call. All external uses carry a full SHA checked against its upstream tag or the stable branch.
+- O3: `./scripts/helm-ci.sh` → passed both default workloads and all five full-profile Ravn containers, changed appVersion, shared/component overrides, executor tag inheritance and the documented digest pin.
+- O4: Pending the owner's first post-merge tag, anonymous pulls and live signature and attestation verification.
 
 ## Review triage
 
@@ -114,3 +126,5 @@ Pending implementation and the owner's first tag.
 - agy-plan r1 F3 Digest-pinned Helm tag syntax unspecified => fixed (plan step 3)
 - agy-plan r1 F4 Image artifacts share the static release namespace => fixed (plan step 1)
 - agy-plan r1 F5 Shared image tag reference points to the start of the mapping instead of line 38 => fixed (plan step 3)
+- agy-diff r1: 1 finding
+- agy-diff r1 F1 [blocker] PR dry-run job not yet run => fixed (the PR's dry-run job is the proof; merged only when green)

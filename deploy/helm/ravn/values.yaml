@@ -35,7 +35,7 @@ image:
   # Both ravn-controller and ravn-node-agent ship in this single image.
   # Override to a registry mirror or a SHA-pinned digest for production.
   repository: ghcr.io/olafkfreund/ravn-k8s
-  tag: "0.2.0"
+  tag: ""  # defaults to the chart appVersion
   # Applies to every container the chart runs (server, NATS and portal too).
   pullPolicy: IfNotPresent
 

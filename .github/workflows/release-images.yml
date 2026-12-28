@@ -1,0 +1,245 @@
+name: Release container images
+
+on:
+  pull_request:
+  workflow_call:
+    outputs:
+      images:
+        description: Verified image digest references for the release notes
+        value: ${{ jobs.publish.outputs.images }}
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY_PATH: ghcr.io/olafkfreund
+  IMAGES: ravn-server ravn-agent ravn-k8s ravn-portal
+  SLSA_TYPE: https://slsa.dev/provenance/v1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and inventory four linux/amd64 images
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+
+      - name: Build the locked Nix outputs and the portal
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          nix build --no-update-lock-file --out-link "$RUNNER_TEMP/image" \
+            .#ravn-server-image .#ravn-agent-image .#ravn-k8s-image
+          docker build --platform linux/amd64 --provenance=false --tag ravn-portal:latest -f docker/portal.Dockerfile .
+
+      - name: Install Syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: v1.57.2
+
+      - name: Inventory each final manifest and record its build inputs
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y skopeo
+          mkdir -p layouts metadata
+          source_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          workflow="$source_url/blob/$GITHUB_SHA/.github/workflows/release-images.yml"
+          run_url="$source_url/actions/runs/$GITHUB_RUN_ID"
+          for image in $IMAGES; do
+            if [[ "$image" == ravn-portal ]]; then
+              src="docker-daemon:$image:latest"
+              recipe=docker/portal.Dockerfile
+              bases=$(awk '$1 == "FROM" { print $2 }' "$recipe" | jq -Rn '
+                [inputs | split("@sha256:") | {uri: ("docker://"+.[0]), digest: {sha256: .[1]}}]')
+              jq -e 'length == 2 and all(.[]; .digest.sha256 | test("^[a-f0-9]{64}$"))' <<< "$bases"
+              method=docker
+            else
+              archive=$(nix path-info --no-update-lock-file ".#${image}-image")
+              src="docker-archive:$archive:$image:latest"
+              recipe=flake.lock
+              bases='[]'
+              method=nix
+            fi
+
+            layout="oci:layouts/$image:release"
+            skopeo copy --format oci "$src" "$layout"
+            skopeo inspect --config "$layout" | jq -e '.os == "linux" and .architecture == "amd64"'
+            skopeo inspect --raw "$layout" > "$RUNNER_TEMP/manifest"
+            jq -e '.mediaType == "application/vnd.oci.image.manifest.v1+json"' "$RUNNER_TEMP/manifest"
+            digest=$(sha256sum "$RUNNER_TEMP/manifest" | cut -d' ' -f1)
+            jq -e --arg digest "sha256:$digest" '
+              (.manifests | length == 1) and .manifests[0].digest == $digest' "layouts/$image/index.json"
+
+            sbom="metadata/$image.spdx.json"
+            statement="metadata/$image.slsa.json"
+            "$SYFT" scan "oci-dir:layouts/$image" -o "spdx-json=$sbom"
+            jq -e '(.spdxVersion | startswith("SPDX-")) and (.packages | type == "array" and length > 0)' "$sbom"
+
+            inputs=$(jq -n --arg source "$source_url" --arg revision "$GITHUB_SHA" \
+              --arg recipe "$recipe" --arg hash "$(sha256sum "$recipe" | cut -d' ' -f1)" \
+              --argjson bases "$bases" '[
+                {uri: $source, digest: {gitCommit: $revision}},
+                {uri: ($source + "/blob/" + $revision + "/" + $recipe), digest: {sha256: $hash}}
+              ] + $bases')
+            jq -n --arg name "$REGISTRY_PATH/$image" --arg hash "$digest" --arg type "$SLSA_TYPE" \
+              --arg sbom "$(sha256sum "$sbom" | cut -d' ' -f1)" \
+              --arg builder "$workflow" --arg method "$method" --arg run "$run_url" --argjson inputs "$inputs" '{
+                _type: "https://in-toto.io/Statement/v1", predicateType: $type,
+                subject: [{name: $name, digest: {sha256: $hash}}],
+                predicate: {
+                  buildDefinition: {buildType: ($builder + "#" + $method),
+                    externalParameters: {image: $name, platform: "linux/amd64"}, resolvedDependencies: $inputs},
+                  runDetails: {builder: {id: $builder}, metadata: {invocationId: $run},
+                    byproducts: [{name: "SPDX", digest: {sha256: $sbom}}]}
+                }
+              }' > "$statement"
+            jq -e --arg name "$REGISTRY_PATH/$image" --arg hash "$digest" --arg type "$SLSA_TYPE" \
+              --arg builder "$workflow" --arg method "$method" --arg run "$run_url" --argjson inputs "$inputs" '
+                ._type == "https://in-toto.io/Statement/v1" and .predicateType == $type and
+                .subject == [{name: $name, digest: {sha256: $hash}}] and
+                .predicate.buildDefinition.buildType == ($builder + "#" + $method) and
+                .predicate.buildDefinition.resolvedDependencies == $inputs and
+                .predicate.runDetails.builder.id == $builder and .predicate.runDetails.metadata.invocationId == $run
+              ' "$statement"
+          done
+          jq -se 'length == 4 and (map(.subject[0].digest.sha256) | unique | length == 4)' metadata/*.slsa.json
+
+      - name: Upload unsigned inventories and provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ravn-image-metadata
+          path: metadata/
+          if-no-files-found: error
+
+      - name: Transfer the exact layouts to the tag publisher
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ravn-image-layouts
+          path: layouts/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish and verify image digests
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    # Different version tags can share the same commit tag. Serialize registry writes.
+    concurrency: release-ghcr-images
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      images: ${{ steps.publish.outputs.images }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ravn-image-layouts
+          path: layouts
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ravn-image-metadata
+          path: metadata
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
+
+      - name: Install skopeo and authenticate to GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y skopeo
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Publish checked manifests, sign and verify by digest
+        id: publish
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version=${RELEASE_TAG#v}
+          [[ "$RELEASE_TAG" == v* && "$version" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          source_url=https://github.com/olafkfreund/ravn-agents
+          trust=(--certificate-oidc-issuer https://token.actions.githubusercontent.com
+                 --certificate-identity "$source_url/.github/workflows/release-images.yml@refs/tags/$RELEASE_TAG")
+
+          # Check every input and both remote tags before changing any package.
+          declare -A hashes
+          missing=()
+          for image in $IMAGES; do
+            repo="$REGISTRY_PATH/$image"
+            hash=$(skopeo inspect --raw "oci:layouts/$image:release" | sha256sum | cut -d' ' -f1)
+            hashes[$image]=$hash
+            sbom="metadata/$image.spdx.json"
+            jq -e '(.spdxVersion | startswith("SPDX-")) and (.packages | type == "array" and length > 0)' "$sbom"
+            jq -e --arg name "$repo" --arg hash "$hash" --arg type "$SLSA_TYPE" \
+              --arg sbom "$(sha256sum "$sbom" | cut -d' ' -f1)" --arg source "$source_url" --arg sha "$GITHUB_SHA" '
+                ._type == "https://in-toto.io/Statement/v1" and .predicateType == $type and
+                .subject == [{name: $name, digest: {sha256: $hash}}] and
+                .predicate.runDetails.byproducts == [{name: "SPDX", digest: {sha256: $sbom}}] and
+                any(.predicate.buildDefinition.resolvedDependencies[]; .uri == $source and .digest.gitCommit == $sha)
+              ' "metadata/$image.slsa.json"
+            for tag in "$version" "sha-$GITHUB_SHA"; do
+              target="$repo:$tag"
+              if skopeo inspect --raw "docker://$target" > remote.json 2> inspect.err; then
+                if [[ "$(sha256sum remote.json | cut -d' ' -f1)" != "$hash" ]]; then
+                  echo "Refusing to replace $target with a different manifest" >&2
+                  exit 1
+                fi
+              elif grep -Eiq 'manifest unknown|name unknown' inspect.err; then
+                missing+=("$image:$tag")
+              else
+                cat inspect.err >&2
+                exit 1
+              fi
+            done
+          done
+
+          for entry in "${missing[@]}"; do
+            skopeo copy --preserve-digests "oci:layouts/${entry%%:*}:release" "docker://$REGISTRY_PATH/$entry"
+          done
+          for image in $IMAGES; do
+            repo="$REGISTRY_PATH/$image"
+            hash=${hashes[$image]}
+            ref="$repo@sha256:$hash"
+            for tag in "$version" "sha-$GITHUB_SHA"; do
+              remote=$(skopeo inspect --raw "docker://$repo:$tag" | sha256sum | cut -d' ' -f1)
+              test "$remote" = "$hash"
+            done
+
+            sbom="metadata/$image.spdx.json"
+            jq -e '.predicate' "metadata/$image.slsa.json" > predicate.json
+            cosign sign --yes "$ref"
+            cosign attest --yes --type spdxjson --predicate "$sbom" "$ref"
+            cosign attest --yes --type "$SLSA_TYPE" --predicate predicate.json "$ref"
+            cosign verify "${trust[@]}" "$ref"
+            for type in spdxjson "$SLSA_TYPE"; do
+              predicate=predicate.json
+              if [[ "$type" == spdxjson ]]; then predicate=$sbom; fi
+              # A retry can yield several valid envelopes. Require this run's complete predicate.
+              cosign verify-attestation "${trust[@]}" --type "$type" "$ref" |
+                jq -se --arg name "$repo" --arg hash "$hash" --slurpfile predicate "$predicate" '
+                  any(.[] | .payload | @base64d | fromjson;
+                    .subject == [{name: $name, digest: {sha256: $hash}}] and .predicate == $predicate[0])'
+            done
+            printf -- '- %s\n' "$ref" >> verified-images.md
+          done
+          {
+            echo 'images<<EOF_IMAGES'
+            cat verified-images.md
+            echo 'EOF_IMAGES'
+          } >> "$GITHUB_OUTPUT"

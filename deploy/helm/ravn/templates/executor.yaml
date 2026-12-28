@@ -64,13 +64,7 @@ spec:
         {{- toYaml (merge (deepCopy .Values.podSecurityContext) (dict "fsGroup" 65532)) | nindent 8 }}
       containers:
         - name: executor
-          # Use executor.image override if provided; else fall back to the
-          # shared ravn-k8s image.
-          {{- if .Values.executor.image.repository }}
           image: {{ include "ravn.image" (list . .Values.executor.image) | quote }}
-          {{- else }}
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
-          {{- end }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["ravn-k8s-executor"]
           {{- if .Values.metrics.agents.enabled }}

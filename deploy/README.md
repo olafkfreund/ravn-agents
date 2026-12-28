@@ -21,8 +21,48 @@ See the full end-to-end walkthrough at
 
 ## Image
 
-Both controller and node-agent binaries ship in one image (`ravn-k8s`), built
-reproducibly with Nix:
+After the first successful `v*` tag release with image publishing, the GitHub
+Release lists four signed linux/amd64 images under `ghcr.io/olafkfreund/`:
+`ravn-k8s` (controller, node-agent and executor), `ravn-server`, `ravn-portal`
+and `ravn-agent` (the host agent). A Git tag such as `v0.2.0` publishes image
+tags `0.2.0` and `sha-<full git commit>`. The **Container images** section
+records the exact `repository@sha256:<digest>` references.
+
+The chart uses its appVersion as the default tag for every Ravn workload.
+For a mirror, set `image.repository` for the shared Kubernetes image and
+`server.image.repository` and `portal.image.repository` for their components.
+Each has a corresponding `tag` override. The executor inherits the shared
+repository and tag unless overridden with `executor.image.repository` or
+`executor.image.tag`.
+
+To pin a digest in a Helm values file, put the version and digest together
+in `tag`. Replace the example digest with the one in the release notes.
+
+```yaml
+image:
+  repository: ghcr.io/olafkfreund/ravn-k8s
+  tag: "0.2.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+```
+
+This renders `ghcr.io/olafkfreund/ravn-k8s:0.2.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`.
+
+### Verify container images
+
+Run these commands in Bash for each image listed in the release.
+
+```bash
+read -rp 'Image digest reference from the release (ghcr.io/...@sha256:...): ' image
+read -rp 'Git release tag (including v): ' tag
+trust=(--certificate-oidc-issuer https://token.actions.githubusercontent.com
+       --certificate-identity "https://github.com/olafkfreund/ravn-agents/.github/workflows/release-images.yml@refs/tags/${tag}")
+cosign verify "${trust[@]}" "$image"
+cosign verify-attestation "${trust[@]}" --type spdxjson "$image"
+cosign verify-attestation "${trust[@]}" --type https://slsa.dev/provenance/v1 "$image"
+```
+
+### Local development image
+
+For a local k3d cluster, build and import the shared image:
 
 ```sh
 nix build .#ravn-k8s-image
@@ -78,11 +118,6 @@ after mapping their DNS, API, database and integration peers.
 
 For an external NATS, set `nats.enabled=false` and `nats.url` (and optionally
 `nats.auth.existingSecret` with keys `user` and `password`).
-
-No workflow publishes the `ravn-server` and `ravn-portal` images yet. Build
-them with `nix build .#ravn-server-image` and
-`docker build -f docker/portal.Dockerfile .`, push them to your registry, and
-set `server.image.*` and `portal.image.*`.
 
 ### Monitoring
 
@@ -144,7 +179,7 @@ helm upgrade ravn deploy/helm/ravn \
 
 | Value | Purpose | Default |
 |-------|---------|---------|
-| `image.repository` / `image.tag` | Agent image | `ghcr.io/olafkfreund/ravn-k8s` / `0.2.0` |
+| `image.repository` / `image.tag` | Agent image | `ghcr.io/olafkfreund/ravn-k8s` / chart appVersion |
 | `controlPlane.ingestUrl` | Authenticated `/ingest` endpoint | example placeholder |
 | `controlPlane.tokenAudience` | Projected-token audience (matches server `RAVN_INGEST_AUDIENCE`) | `ravn` |
 | `cluster` | Cluster identity recorded on every event | `default` |

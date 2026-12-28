@@ -156,21 +156,9 @@ See [Upgrading](upgrading.md) for settings and rollout notes.
   ([#233](https://github.com/olafkfreund/ravn-agents/issues/233)).
 - **Event search.** Server-side filtering and pagination shipped ([#236](https://github.com/olafkfreund/ravn-agents/issues/236)).
 
-<<<<<<< HEAD
 The separate `ravn-eval` track has a scored comparison harness ([#157](https://github.com/olafkfreund/ravn-agents/issues/157)),
 an expanded fixture corpus, recorded results, and a weekly offline workflow
 ([#256](https://github.com/olafkfreund/ravn-agents/issues/256)). The live run on p510 remains open.
-=======
-**How.** Alertmanager / webhook ingest in: done in
-[#232](https://github.com/olafkfreund/ravn-agents/issues/232), see
-[Alert Ingest](alert-ingest.md). External alert sinks with routing rules by
-severity, kind and host — webhook and ntfy sinks shipped (#231, `RAVN_NOTIFY_FILE`);
-email (#239) and Slack (#240) remain, and routes are configured on the server, not in
-the portal. Plus richer portal
-dashboards, incident grouping, silences and maintenance windows (shipped, #233,
-[docs](silences.md)), and ChatOps approvals (shipped for ntfy and webhook, #254).
-Slack buttons follow the Slack sink (#240). Beyond this: more detection taps, more remediation templates, more models.
->>>>>>> origin/main
 
 ## Gap list, 2026-12-25
 

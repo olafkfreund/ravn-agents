@@ -157,6 +157,131 @@ kubectl apply -f k8s/test-workloads.yaml
 kubectl get events -n ravn-test
 ```
 
+## TLS Ingress and NetworkPolicy
+
+Both features default to disabled. For a full release, point your DNS record at
+the installed Ingress controller and create a `kubernetes.io/tls` Secret in the
+release namespace with a certificate covering every configured host. The
+controller terminates TLS on 443 and forwards plain HTTP to port 8080. Configure
+HTTP-to-HTTPS redirect or disable HTTP there. Suppress query strings in
+controller access and error logs for `/ws/`, where the browser sends its access
+token. [Kubernetes Ingress](https://kubernetes.io/docs/concepts/services-networking/ingress/).
+
+Identify the peers before enabling isolation. Check the resolver from a pod's
+`/etc/resolv.conf` and inspect the Services, EndpointSlices and backing pod labels.
+Service address translation and NodeLocal DNS can change which destination an
+enforcing CNI sees.
+
+```sh
+kubectl -n default get svc kubernetes -o wide
+kubectl -n default get endpointslice -l kubernetes.io/service-name=kubernetes -o yaml
+kubectl -n kube-system get svc kube-dns -o yaml
+kubectl -n kube-system get pods --show-labels
+kubectl get ingressclass
+```
+
+Save the following as `networking.yaml`. Replace the example names, API
+addresses and selectors with values from your cluster. The two API rules cover
+the Service and its backing endpoint. The default DNS peer selects CoreDNS pods
+labelled `k8s-app=kube-dns` in `kube-system` on UDP and TCP 53. Set
+`networkPolicy.dnsPeers` to override it.
+
+```yaml
+server:
+  enabled: true
+  database: {existingSecret: ravn-db}
+  auth: {existingSecret: ravn-auth}
+portal: {enabled: true}
+ingress:
+  enabled: true
+  ingressClassName: traefik
+  hosts: [portal.example.test]
+  tls: {secretName: portal-tls}
+networkPolicy:
+  enabled: true
+  ingressControllerPeers:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+      podSelector: {matchLabels: {app.kubernetes.io/name: traefik}}
+  kubeApiEgress:
+    - to: [{ipBlock: {cidr: 10.43.0.1/32}}]
+      ports: [{protocol: TCP, port: 443}]
+    - to: [{ipBlock: {cidr: 192.0.2.10/32}}]
+      ports: [{protocol: TCP, port: 6443}]
+  postgresEgress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: data}}
+          podSelector: {matchLabels: {app: postgres}}
+      ports: [{protocol: TCP, port: 5432}]
+```
+
+```sh
+helm template ravn deploy/helm/ravn -n ravn-system -f values-prod.yaml -f networking.yaml
+helm upgrade --install ravn deploy/helm/ravn -n ravn-system -f values-prod.yaml -f networking.yaml
+```
+
+The root path serves the portal. With the chart server and the default
+`portal.upstream`, the controller sends the `/api` prefix directly to the
+server. An overridden upstream sends both paths through the portal. nginx proxies
+`/auth/config`, `/openapi.json` and WebSocket upgrades at `/ws/`. When using
+your own Ingress, leave `ingress.enabled` off and set `ingressControllerPeers`
+to reach the portal.
+
+### Optional peers
+
+Add only the rules for integrations you use. This fragment adds a scraper and
+shows independent server destinations for an external NATS broker, remote JWKS,
+HTTPS notifications and SMTP submission. For external NATS, also set
+`nats.enabled=false` and `nats.url`. The default loopback sidecar requires zero
+broker rules.
+
+```yaml
+networkPolicy:
+  prometheusPeers:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+      podSelector: {matchLabels: {app: prometheus}}
+  serverExtraEgress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: messaging}}
+          podSelector: {matchLabels: {app: nats}}
+      ports: [{protocol: TCP, port: 4222}]
+    - to: [{ipBlock: {cidr: 192.0.2.11/32}}] # JWKS
+      ports: [{protocol: TCP, port: 443}]
+    - to: [{ipBlock: {cidr: 192.0.2.12/32}}] # webhook
+      ports: [{protocol: TCP, port: 443}]
+    - to: [{ipBlock: {cidr: 192.0.2.13/32}}] # SMTP
+      ports: [{protocol: TCP, port: 587}]
+```
+
+- An agents-only release needs API rules for watches plus
+  `controllerExtraEgress` and `nodeAgentExtraEgress` rules for the actual
+  external ingest endpoint. HTTP publishers normally need TCP 443. A publisher
+  configured with an empty `RAVN_INGEST_URL` uses NATS and needs its broker peer
+  and port. For agents outside the release, add their peers to `extraAgentPeers`
+  on the server and configure ingest authentication.
+- An executor gets a bidirectional allowance to the enabled local server when
+  `executor.controlPlaneUrl` is `http://ravn-server:8080` or
+  `http://ravn-server.<release-namespace>.svc:8080`. Substitute the release
+  namespace in the second form. Other URLs require `executorExtraEgress`.
+  Use `portalExtraEgress` for an overridden portal upstream. For rotating
+  external IPs, use a stable egress proxy or a CNI-specific FQDN policy.
+- Keep the namespace selector and pod selector together in a single peer to
+  require both. The peer owner must also allow the corresponding direction on
+  any isolated controller, scraper, database or broker. NetworkPolicies are
+  additive. An existing allow can widen access. TCP 8080 grants the scraper
+  access to all server routes on that port, subject to application auth.
+  Node and host-network traffic can receive special treatment. Clusters without
+  NetworkPolicy enforcement provide no isolation from these objects.
+  [Kubernetes NetworkPolicies](https://kubernetes.io/docs/concepts/services-networking/network-policies/).
+
+After upgrade, verify HTTPS, an authenticated API request and a fresh event at
+the server. Check that a selected scraper can fetch metrics and that a new
+connection from an unrelated pod to the same server port fails. To withdraw
+public access, disable the chart Ingress and upgrade. To recover a blocked
+dependency, correct its peer and port or use
+`helm rollback ravn <working-revision> -n ravn-system`. Disabling NetworkPolicy
+can widen access. Recheck readiness, ingest and portal authentication after
+rollback. The database and TLS Secret are operator-owned.
+
 ## Key values reference
 
 | Value | Purpose | Default |
@@ -258,6 +383,49 @@ external control plane.
 The portal's Settings page is saved to `settings.json` in `/var/lib/ravn`.
 By default that is an `emptyDir`, lost whenever the pod is replaced; set
 `server.persistence.existingClaim` to a PersistentVolumeClaim to keep it.
+
+#### Verify signed remediation templates
+
+Use a server image that supports `RAVN_TEMPLATE_KEYS_DIR` (#244) and the
+matching `ravn-server` CLI. On the offline signing host, sign the final bytes
+of `templates/failed-unit-restart.toml`. For a new signer, run these commands
+in a directory containing a copy of that file:
+
+```sh
+ravn-server templates keygen offline.key > release.pub
+ravn-server templates sign offline.key failed-unit-restart.toml
+```
+
+Keep `offline.key` on the signing host. Transfer only the public key, the
+TOML file and its signature. From the directory containing those three files,
+create the ConfigMaps in the release namespace:
+
+```sh
+kubectl -n ravn-system create configmap ravn-template-keys --from-file=release.pub
+kubectl -n ravn-system create configmap ravn-templates \
+  --from-file=failed-unit-restart.toml --from-file=failed-unit-restart.toml.sig
+```
+
+Grant template publishers write access only to `ravn-templates`. Anyone who
+can change `ravn-template-keys` can authorize a signer. If you keep keys in
+a mixed Secret, export only its base64 Ed25519 public keys to the dedicated
+ConfigMap, one per entry.
+
+Add the two names to the enabled server's Helm values:
+
+```yaml
+server:
+  templatesConfigMap: ravn-templates
+  templateKeysConfigMap: ravn-template-keys
+```
+
+The chart sets `RAVN_TEMPLATE_KEYS_DIR` for the server. Remove any duplicate
+entry from `server.extraEnv`. If you configure a policy file, sign it with
+`ravn-server templates sign-policy offline.key <policy-file>` and mount
+`<policy-file>.sig` beside it. A missing or invalid signature stops startup.
+After changing the trusted keys, run
+`kubectl -n ravn-system rollout restart deployment/ravn-server` so the
+server loads the new keyring.
 
 ## Security posture
 

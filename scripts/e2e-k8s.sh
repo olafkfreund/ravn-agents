@@ -8,7 +8,8 @@
 # CrashLoopBackOff/BackOff message reaches the control-plane API and lands in
 # Postgres. Then deploys the executor from k8s/rbac/, approves the proposed
 # remediation for a second crashlooping pod and asserts the pod is healed and
-# the record reads succeeded.
+# the record reads succeeded. A separate Helm release then checks TLS routes,
+# authenticated ingest and NetworkPolicy enforcement with real pod connections.
 #
 # Self-contained and idempotent: it tears everything down on exit.
 set -euo pipefail
@@ -65,6 +66,7 @@ api() {
   curl -sf -H "Authorization: Bearer $E2E_ADMIN_TOKEN" "$@" "$API$path"
 }
 
+forward_pid=""
 cluster_ready=""
 cleanup() {
   local status=$?
@@ -79,6 +81,7 @@ cleanup() {
     log "control plane logs"
     $COMPOSE logs --no-color --tail=80 control-plane || true
   fi
+  if [[ -n $forward_pid ]]; then kill "$forward_pid" 2>/dev/null || true; fi
   log "cleanup"
   k3d cluster delete "$CLUSTER" >/dev/null 2>&1 || true
   $COMPOSE down -v >/dev/null 2>&1 || true
@@ -87,6 +90,7 @@ cleanup() {
 trap cleanup EXIT
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
   -subj "/CN=ravn-e2e-ca" -keyout "$E2E_PKI/ca.key" -out "$E2E_PKI/ca.crt" 2>/dev/null
 
 log "build runtime image ($IMAGE)"
@@ -316,3 +320,174 @@ old_gone() { ! kubectl -n ravn-test get pod "$old_pod" >/dev/null 2>&1; }
 wait_for "$old_pod was not deleted" old_gone
 
 log "PASS: K8s controller -> control plane -> Postgres, and the executor healed $old_pod"
+
+log "prepare the chart acceptance namespace, images and throwaway Secrets"
+ns=ravn-chart-e2e
+release=ravn-network-e2e
+tls_host=portal.e2e.test
+kchart() { kubectl -n "$ns" "$@"; }
+kubectl create namespace "$ns"
+docker build -f docker/portal.Dockerfile -t ravn-portal:e2e .
+k3d image import ravn-portal:e2e -c "$CLUSTER"
+# IMAGE already contains both ravn-server and the Kubernetes agents.
+image_repo=${IMAGE%:*}
+image_tag=${IMAGE##*:}
+if [[ ${IMAGE##*/} != *:* ]]; then image_repo=$IMAGE; image_tag=latest; fi
+
+db_password=$(openssl rand -hex 24)
+kchart create secret generic chart-db --from-literal=POSTGRES_PASSWORD="$db_password" \
+  --from-literal=DATABASE_URL="postgres://postgres:$db_password@chart-db:5432/postgres"
+kchart create secret generic chart-auth --from-literal=admin-token="$E2E_ADMIN_TOKEN"
+kchart run chart-db --image=postgres:17-alpine --labels=app=chart-db --port=5432 \
+  --overrides='{"spec":{"containers":[{"name":"chart-db","image":"postgres:17-alpine","env":[
+    {"name":"POSTGRES_PASSWORD","valueFrom":{"secretKeyRef":{"name":"chart-db","key":"POSTGRES_PASSWORD"}}}]}]}}'
+kchart expose pod chart-db --port=5432
+kchart wait --for=condition=Ready pod/chart-db --timeout=120s
+wait_for "chart Postgres never accepted TCP connections" kchart exec chart-db -- pg_isready -h 127.0.0.1
+
+openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$tls_host" \
+  -keyout "$E2E_PKI/portal.key" -out "$E2E_PKI/portal.csr" 2>/dev/null
+openssl x509 -req -days 1 -in "$E2E_PKI/portal.csr" \
+  -CA "$E2E_PKI/ca.crt" -CAkey "$E2E_PKI/ca.key" -CAcreateserial \
+  -extfile <(echo "subjectAltName=DNS:$tls_host") -out "$E2E_PKI/portal.crt" 2>/dev/null
+kchart create secret tls chart-tls --cert="$E2E_PKI/portal.crt" --key="$E2E_PKI/portal.key"
+
+chart_args=(-n "$ns" --wait --timeout 5m
+  --set-string "image.repository=$image_repo,image.tag=$image_tag"
+  --set-string "server.image.repository=$image_repo,server.image.tag=$image_tag"
+  --set "server.enabled=true,server.database.existingSecret=chart-db,server.auth.existingSecret=chart-auth"
+  --set "portal.enabled=true,portal.image.repository=ravn-portal,portal.image.tag=e2e"
+  --set-string "cluster=$release,controller.watchNamespace=$ns")
+helm install "$release" deploy/helm/ravn "${chart_args[@]}"
+
+# Identical clients in both namespaces, plus one pod selected by the release deny.
+for probe_ns in "$ns" ravn-test; do
+  kubectl -n "$probe_ns" run unrelated --image=curlimages/curl:8.12.1 --restart=Never --command -- sleep 3600
+  kubectl -n "$probe_ns" wait --for=condition=Ready pod/unrelated --timeout=120s
+done
+for probe in scraper isolated; do
+  labels=app=scraper
+  if [[ $probe == isolated ]]; then labels="app.kubernetes.io/name=ravn,app.kubernetes.io/instance=$release"; fi
+  kchart run "$probe" --image=curlimages/curl:8.12.1 --labels="$labels" --restart=Never --command -- sleep 3600
+  kchart wait --for=condition=Ready "pod/$probe" --timeout=120s
+done
+server_ip=$(kchart get pods -l app.kubernetes.io/component=server -o jsonpath='{.items[0].status.podIP}')
+server_http="http://$server_ip:8080"
+# Reuse the independent HTTP listener from the raw manifest phase.
+listener_ip=$(kubectl -n ravn-test get pod db -o jsonpath='{.status.podIP}')
+listener_http="http://$listener_ip:8080/"
+pod_curl() {
+  local ns_arg=$1 pod=$2
+  shift 2
+  kubectl -n "$ns_arg" exec "$pod" -- curl --noproxy '*' --connect-timeout 3 --max-time 5 -s "$@"
+}
+for probe_ns in "$ns" ravn-test; do
+  pod_curl "$probe_ns" unrelated -f "$server_http/ready" | jq -e '.ready' >/dev/null
+done
+pod_curl "$ns" isolated -f "$listener_http" >/dev/null
+log "both switches off: unrelated pods reach the server and the selected pod reaches the test listener"
+
+# The Service selector must match real running pods. Keep namespace and pod in one peer.
+system_peer() {
+  local selector
+  selector=$(kubectl -n kube-system get service "$1" -o json | jq -ce '.spec.selector | select(length > 0)') || return 1
+  kubectl -n kube-system get pods -o json | jq -e --argjson sel "$selector" \
+    'any(.items[]; .status.phase == "Running" and (.metadata.labels | contains($sel)))' >/dev/null || return 1
+  jq -cn --argjson sel "$selector" \
+    '[{namespaceSelector:{matchLabels:{"kubernetes.io/metadata.name":"kube-system"}},podSelector:{matchLabels:$sel}}]'
+}
+dns_peers=$(system_peer kube-dns)
+traefik_peers=$(system_peer traefik)
+api_ip=$(kubectl -n default get svc kubernetes -o jsonpath='{.spec.clusterIP}')
+api_address=$(kubectl -n default get endpoints kubernetes -o jsonpath='{.subsets[0].addresses[0].ip}')
+api_port=$(kubectl -n default get endpoints kubernetes -o jsonpath='{.subsets[0].ports[0].port}')
+cat > "$E2E_PKI/networking.yaml" <<YAML
+ingress:
+  enabled: true
+  ingressClassName: traefik
+  hosts: [$tls_host]
+  tls: {secretName: chart-tls}
+controller:
+  podAnnotations: {phase: "isolated"} # Start a fresh Kubernetes watch under policy.
+networkPolicy:
+  enabled: true
+  ingressControllerPeers: $traefik_peers
+  dnsPeers: $dns_peers
+  prometheusPeers:
+    - podSelector: {matchLabels: {app: scraper}}
+  postgresEgress:
+    - to: [{podSelector: {matchLabels: {app: chart-db}}}]
+      ports: [{protocol: TCP, port: 5432}]
+  kubeApiEgress:
+    - to: [{ipBlock: {cidr: "$api_ip/32"}}]
+      ports: [{protocol: TCP, port: 443}]
+    - to: [{ipBlock: {cidr: "$api_address/32"}}]
+      ports: [{protocol: TCP, port: $api_port}]
+YAML
+helm upgrade "$release" deploy/helm/ravn "${chart_args[@]}" -f "$E2E_PKI/networking.yaml"
+for workload in deploy/ravn-server deploy/ravn-portal deploy/ravn-controller ds/ravn-node-agent; do
+  kchart rollout status "$workload" --timeout=150s
+done
+
+# A TCP timeout/refusal before connect counts. An HTTP error or a kubectl exec failure cannot pass.
+denied() {
+  local result rc=0
+  result=$(pod_curl "$1" "$2" -o /dev/null -w '%{http_code} %{time_connect}' "$3" 2>/dev/null) || rc=$?
+  [[ ( $rc == 7 || $rc == 28 ) && $result == '000 0.000000' ]]
+}
+ingress_isolated() {
+  pod_curl "$ns" scraper -f "$server_http/metrics" | grep '^ravn_heartbeats_total ' >/dev/null &&
+    pod_curl "$1" unrelated -f "$listener_http" >/dev/null &&
+    denied "$1" unrelated "$server_http/ready"
+}
+egress_isolated() {
+  pod_curl "$ns" unrelated -f "$listener_http" >/dev/null &&
+    denied "$ns" isolated "$listener_http"
+}
+for probe_ns in "$ns" ravn-test; do
+  wait_for "unrelated pod in $probe_ns can reach the server, or its positive control failed" ingress_isolated "$probe_ns"
+done
+wait_for "release egress to the test listener was not isolated" egress_isolated
+log "selected scraper reaches metrics; unrelated pods and unlisted release egress are blocked"
+
+# Forward only the controller's HTTPS port. The preceding pod probes use direct network connections.
+kubectl -n kube-system port-forward --address 127.0.0.1 service/traefik :443 >"$E2E_PKI/forward.log" 2>&1 &
+forward_pid=$!
+wait_for "Traefik HTTPS forward never started" grep -q '^Forwarding from 127.0.0.1:' "$E2E_PKI/forward.log"
+https_port=$(sed -nE 's/^Forwarding from 127\.0\.0\.1:([0-9]+) .*/\1/p' "$E2E_PKI/forward.log" | head -1)
+https() {
+  curl --noproxy '*' --cacert "$E2E_PKI/ca.crt" --resolve "$tls_host:$https_port:127.0.0.1" \
+    --max-time 10 -s "https://$tls_host:$https_port$1" "${@:2}"
+}
+portal_served() { https / -f | grep '<title>Ravn' >/dev/null; }
+wait_for "verified HTTPS did not serve the portal" portal_served
+https /auth/config -f | jq -e '.tokenRequired == true' >/dev/null
+https /openapi.json -f | jq -e '.paths["/api/events"].get' >/dev/null
+[[ $(https /api/events -o /dev/null -w '%{http_code}') == 401 ]] || fail "expected unauthenticated 401"
+auth_header="Authorization: Bearer $E2E_ADMIN_TOKEN"
+[[ $(https /api/events -H "$auth_header" -o /dev/null -w '%{http_code}') == 200 ]] || fail "expected authenticated 200"
+
+# Read only the upgrade headers, then close the stream. Keep the query credential out of logs and argv.
+python3 - "$tls_host" "$https_port" <<'PY'
+import base64, os, socket, ssl, sys
+host, port = sys.argv[1:]
+ctx = ssl.create_default_context(cafile=os.path.join(os.environ["E2E_PKI"], "ca.crt"))
+with socket.create_connection(("127.0.0.1", int(port)), timeout=8) as sock, ctx.wrap_socket(sock, server_hostname=host) as ws:
+    key = base64.b64encode(os.urandom(16)).decode()
+    request = (f"GET /ws/events?access_token={os.environ['E2E_ADMIN_TOKEN']} HTTP/1.1\r\n"
+               f"Host: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    ws.sendall(request.encode())
+    if ws.makefile("rb").readline(1024).split()[1:2] != [b"101"]:
+        sys.exit("authenticated WebSocket upgrade did not return 101")
+PY
+
+workload="chart-fault-${AGENT_ID:0:8}"
+kchart run "$workload" --image=busybox:1.36 --restart=Always --command -- sh -c 'exit 1'
+fresh_event() {
+  https '/api/events?source=kube_workload&limit=200' -f -H "$auth_header" |
+    jq -e --arg pod "$workload" --arg ns "$ns" \
+      'any(.[]; .source == "kube_workload" and .payload.name == $pod and .payload.namespace == $ns)' >/dev/null
+}
+wait_for "no fresh chart event for $workload via authenticated ingest" fresh_event
+log "PASS: TLS portal, proxied auth config/OpenAPI, API 401/200, WebSocket 101 and fresh chart ingest for $workload"

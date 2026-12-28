@@ -37,6 +37,48 @@ jobs:
       - name: Rust code is formatted (#237)
         run: cargo fmt --all -- --check
 
+  helm-ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install verified Helm validation tools
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          BIN="$RUNNER_TEMP/helm-ci-bin"
+          mkdir -p "$BIN"
+
+          curl -fsSL --retry 3 https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz -o helm.tar.gz
+          curl -fsSL --retry 3 https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz -o kubeconform.tar.gz
+          curl -fsSL --retry 3 https://github.com/prometheus/prometheus/releases/download/v3.17.0/prometheus-3.17.0.linux-amd64.tar.gz -o promtool.tar.gz
+
+          sha256sum -c <<'CHECKSUMS'
+          6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  helm.tar.gz
+          9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  kubeconform.tar.gz
+          9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427  promtool.tar.gz
+          CHECKSUMS
+
+          install_tool() {
+            local tool=$1 archive=$2 member=$3
+            tar -xzOf "$archive" "$member" > "$BIN/$tool" && chmod +x "$BIN/$tool"
+          }
+          install_tool helm helm.tar.gz linux-amd64/helm
+          install_tool kubeconform kubeconform.tar.gz kubeconform
+          install_tool promtool promtool.tar.gz prometheus-3.17.0.linux-amd64/promtool
+          echo "$BIN" >> "$GITHUB_PATH"
+      - name: Validate the Helm chart
+        shell: bash
+        run: |
+          helm version --short
+          kubeconform -v
+          promtool --version
+          ./scripts/helm-ci.sh
+          bash scripts/test-helm-networking.sh "$RUNNER_TEMP/networking.yaml"
+          kubeconform -strict -summary -kubernetes-version 1.34.0 \
+            -schema-location 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/9e592d889a893482d023f542e28d6e24e3d7303f/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json' \
+            "$RUNNER_TEMP/networking.yaml"
+
   e2e-smoke:
     name: e2e smoke (docker compose)
     runs-on: ubuntu-latest

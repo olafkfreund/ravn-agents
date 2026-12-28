@@ -256,6 +256,10 @@ server:
   # explains but proposes no remediation.
   templatesConfigMap: ""
 
+  # Dedicated ConfigMap of trusted template-signing public keys, one base64
+  # Ed25519 key per entry. Set to require signatures on templates and policy.
+  templateKeysConfigMap: ""
+
   # The server saves the portal's Settings page (inference and knowledge
   # settings, including their tokens) to settings.json in /var/lib/ravn.
   # Unset: an emptyDir, so the settings are lost when the pod is replaced
@@ -312,7 +316,7 @@ nats:
 # ---------------------------------------------------------------------------
 # The web UI: nginx serving the built portal and proxying /api/, /auth/config,
 # /openapi.json and /ws/ to the server. Deployment and ClusterIP Service
-# ravn-portal on port 8080; no Ingress (add your own, or port-forward).
+# ravn-portal on port 8080. Set ingress.enabled for external TLS access.
 # Runs as nginx's uid 101 on a read-only root filesystem.
 portal:
   enabled: false
@@ -389,3 +393,30 @@ containerSecurityContext:
   readOnlyRootFilesystem: true
   capabilities:
     drop: ["ALL"]
+
+# Browser access through an installed TLS-terminating Ingress controller.
+ingress:
+  enabled: false
+  ingressClassName: ""
+  hosts: []
+  tls:
+    secretName: ""
+
+# Standard networking.k8s.io/v1 peers and rules. See docs/kubernetes-install.md.
+networkPolicy:
+  enabled: false
+  ingressControllerPeers: []
+  prometheusPeers: []
+  extraAgentPeers: []
+  dnsPeers:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: kube-system}
+      podSelector:
+        matchLabels: {k8s-app: kube-dns}
+  kubeApiEgress: []
+  postgresEgress: []
+  serverExtraEgress: []
+  controllerExtraEgress: []
+  nodeAgentExtraEgress: []
+  executorExtraEgress: []
+  portalExtraEgress: []

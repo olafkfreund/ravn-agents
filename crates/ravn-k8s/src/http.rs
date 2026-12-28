@@ -37,6 +37,11 @@ impl HttpPublisher {
     /// POST a message with the current ServiceAccount token. `Ok` means the
     /// outbox entry can be removed (`ravn_agent::buffer::ack`).
     pub async fn publish(&self, message: &Message) -> anyhow::Result<()> {
+        self.publish_accepted(message).await.map(|_| ())
+    }
+
+    /// Whether the server stored the event. A permanent rejection retires it too.
+    pub(crate) async fn publish_accepted(&self, message: &Message) -> anyhow::Result<bool> {
         let token = tokio::fs::read_to_string(&self.token_file)
             .await
             .with_context(|| format!("reading ServiceAccount token at {}", self.token_file))?;
@@ -50,6 +55,7 @@ impl HttpPublisher {
             .await
             .with_context(|| format!("POSTing to {}", self.ingest_url))?;
 
-        ravn_agent::buffer::ack(&self.ingest_url, &response)
+        ravn_agent::buffer::ack(&self.ingest_url, &response)?;
+        Ok(response.status() == reqwest::StatusCode::ACCEPTED)
     }
 }

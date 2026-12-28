@@ -10,12 +10,14 @@
 
 use std::sync::Arc;
 
+use prometheus::IntCounter;
 use ravn_agent::buffer::{self, Buffer};
 use ravn_core::Message;
 use tokio::sync::Notify;
 
 use crate::config::Config;
 use crate::http::HttpPublisher;
+use crate::metrics::Metrics;
 use crate::nats::NatsPublisher;
 
 enum Transport {
@@ -23,23 +25,35 @@ enum Transport {
     Http(HttpPublisher),
 }
 
-impl Transport {
-    async fn publish(&self, message: &Message) -> anyhow::Result<()> {
-        match self {
-            Transport::Nats(p) => p.publish(message).await,
-            Transport::Http(p) => p.publish(message).await,
-        }
-    }
-}
-
 /// The outbox, its drain task and the connected transport.
+#[derive(Clone)]
 pub struct Publisher {
     outbox: Arc<Buffer>,
     wake: Arc<Notify>,
     transport: Arc<Transport>,
+    metrics: Metrics,
+    published: IntCounter,
+    failures: IntCounter,
 }
 
 impl Publisher {
+    pub fn metrics(&self) -> &Metrics {
+        &self.metrics
+    }
+
+    async fn send(&self, message: &Message) -> anyhow::Result<()> {
+        let accepted = match self.transport.as_ref() {
+            Transport::Nats(p) => p.publish(message).await.map(|()| true),
+            Transport::Http(p) => p.publish_accepted(message).await,
+        };
+        if matches!(accepted, Ok(true)) {
+            self.published.inc();
+        } else {
+            self.failures.inc();
+        }
+        accepted.map(|_| ())
+    }
+
     /// Open the outbox (in memory if `buffer_path` cannot be opened), connect
     /// the transport implied by the config (HTTP ingest when `ingest_url` is
     /// set, otherwise NATS) and start the drain.
@@ -62,23 +76,29 @@ impl Publisher {
                 Transport::Nats(NatsPublisher::connect(&config.nats_url).await?)
             }
         });
-        let drain_transport = transport.clone();
-        buffer::spawn_drain(outbox.clone(), wake.clone(), move |message| {
-            let transport = drain_transport.clone();
-            async move { transport.publish(&message).await }
-        });
-        Ok(Self {
+        let (metrics, published, failures) = Metrics::publisher(outbox.clone())?;
+        let publisher = Self {
             outbox,
             wake,
             transport,
-        })
+            metrics,
+            published,
+            failures,
+        };
+        let drain = Arc::new(publisher.clone());
+        buffer::spawn_drain(
+            publisher.outbox.clone(),
+            publisher.wake.clone(),
+            move |message| {
+                let drain = drain.clone();
+                async move { drain.send(&message).await }
+            },
+        );
+        Ok(publisher)
     }
 
     /// Queue a message for delivery; see [`buffer::queue`].
     pub async fn publish(&self, message: &Message) {
-        buffer::queue(&self.outbox, &self.wake, message, || {
-            self.transport.publish(message)
-        })
-        .await;
+        buffer::queue(&self.outbox, &self.wake, message, || self.send(message)).await;
     }
 }

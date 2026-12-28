@@ -73,7 +73,17 @@ spec:
           {{- end }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["ravn-k8s-executor"]
+          {{- if .Values.metrics.agents.enabled }}
+          ports:
+            - name: metrics
+              containerPort: {{ int .Values.metrics.agents.port }}
+              protocol: TCP
+          {{- end }}
           env:
+            {{- if .Values.metrics.agents.enabled }}
+            - name: RAVN_K8S_METRICS_BIND
+              value: "0.0.0.0:{{ int .Values.metrics.agents.port }}"
+            {{- end }}
             - name: RAVN_EXECUTOR_ID
               value: {{ $clusterAgentId | quote }}
             - name: RAVN_ENROLL_ENDPOINT

@@ -43,6 +43,7 @@ async fn main() -> anyhow::Result<()> {
         .context("building Kubernetes client (in-cluster or kubeconfig)")?;
 
     let publisher = Publisher::connect(&config).await?;
+    publisher.metrics().serve_from_env().await?;
 
     node::run(client, config.node_name, config.agent_id, host, publisher).await
 }

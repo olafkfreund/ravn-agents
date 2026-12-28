@@ -124,11 +124,36 @@ An error during 0020 rolls back the backfill and trigger changes together. After
 
 ## Deviations
 
-None yet.
+The shared-host limit of one PostgreSQL container superseded the test setup in the plan. A temporary Docker command adapter mapped the restore script’s source and destination to separate fresh databases on 127.0.0.1:55282. All SQL, pg_dump, pg_restore and script assertions ran against PostgreSQL 17.12.
 
 ## Evidence
 
-Pending implementation and live red/green checks.
+- 1 red: `cargo test -p ravn-server silence_chain_backfill -- --ignored` → PostgreSQL 42883: function ravn_audit_canonical(silence_audit) does not exist (0 passed, 1 failed on 0019).
+- 1: `cargo test -p ravn-server silence_chain_backfill -- --ignored` → passed after 0020, including comparison of original fields and canonical JSON for create, edit and delete.
+- 1: `cargo test -p ravn-server silence_writes_are_audited_and_append_only -- --ignored` → passed for the application writers.
+- 1: `cargo test -p ravn-server stale_snapshot_cannot_fork -- --ignored` → passed, including rejection on silence_audit_prev_hash_key.
+- 1: `cargo test -p ravn-server guards_still_refuse_changes -- --ignored` → UPDATE, DELETE and TRUNCATE refused on all three tables.
+- O1: `cargo test -p ravn-server silence_chain_backfill -- --ignored` → 44 rows with distinct predecessors and zero broken links after backfill and concurrent appends on PostgreSQL 17.12.
+- 2 red: `cargo test -p ravn-server silence_export -- --ignored` → both regressions failed at their clean database export with `export: UnknownTable` (0 passed, 2 failed).
+- 2: `cargo test -p ravn-server silence_export -- --ignored` → 2 passed, covering the intervening row, present and absent anchors, and a fresh export after rewriting the middle actor.
+- 2: `cargo test -p ravn-server audit_export -- --ignored` → 3 passed, including verifiable JSONL/CSV for admin and HTTP 403 for viewer and agent on silence_audit.
+- 2: `cargo test -p ravn-server audit::tests` → 5 offline tests passed.
+- 2: `cargo test -p ravn-server audit::tests -- --ignored` → all 13 live audit tests passed, including Asia/Kolkata writer and UTC export.
+- O2: `env -u DATABASE_URL target/debug/ravn-server audit verify target/282-check/silence.csv --expect "$head_hash"` → both CLI export formats verified offline, with the same head as the seeded JSONL export.
+- O3: `cargo test -p ravn-server silence_export -- --ignored` → clean JSONL verified, then a fresh database export reported line 2, the middle ID, and “hash does not match prev_hash and row”.
+- 3 red: `scripts/backup-restore-check.sh` → FAIL: chained tables are 'control_state_audit remediation_transitions silence_audit', this script checks 'control_state_audit remediation_transitions': update chain_tables.
+- 3: `bash -n scripts/backup-restore-check.sh` → passed.
+- 3: `scripts/backup-restore-check.sh` → counts and audit content matched across 17 tables, “ok: restored silence_audit chain verifies”, all three tables refused UPDATE, DELETE and TRUNCATE, PASS.
+- 3: `scripts/backup-restore-check.sh target/282-check/0019.dump` → one restored row in each audit table, both older chains verified, silence chain skipped, all three guard checks passed, PASS.
+- 4: `scripts/techdocs-sync.sh` → regenerated 23 files.
+- 4: `cmp docs/upgrading.md docs-techdocs/upgrading.md && cmp docs/operations-backup.md docs-techdocs/operations-backup.md` → both copies match their sources byte for byte.
+- 4: `ravn-server audit verify silence.jsonl` → documented CLI export and offline verification passed on the seeded database.
+- O4: `env -u DATABASE_URL ravn-server audit verify restored.csv --expect "$SILENCE_HEAD"` → full pg_restore into an empty database preserved the saved silence head and the exact CSV export. The current and 0019 drills passed and both TechDocs pages matched their sources.
+- 1: `git ls-tree -r --name-only origin/main -- crates/ravn-server/migrations` → latest migration on the locally tracked origin/main was 0019 at final verification.
+- 2: `cargo fmt --all && cargo fmt --all -- --check` → passed.
+- 2: `cargo clippy --workspace --all-targets -- -D warnings` → passed.
+- 2: `cargo test --workspace` → 708 passed, 0 failed, 115 ignored across workspace test targets.
+- 2: `cargo test -p ravn-server -- --include-ignored` → 359 passed, 0 failed, 0 ignored against a fresh database in the same PostgreSQL 17.12 container.
 
 ## Review triage
 
@@ -136,3 +161,4 @@ Pending implementation and live red/green checks.
 - agy-plan r1 F1 Silence hash lacks a non-UTC writer regression => fixed (plan step 2)
 - agy-plan r1 F2 Stale silence writer lacks a constraint-specific fork check => fixed (plan step 1)
 - agy-plan r1 F3 Rust guard test omits silence audit rows => fixed (plan step 1)
+- agy-diff r1: 0 findings

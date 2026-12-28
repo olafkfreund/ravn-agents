@@ -1,5 +1,5 @@
 ---
-status: draft
+status: approved
 issue: 282
 intent: intent/2026-12-28-282-silence-audit-chain.md
 ---

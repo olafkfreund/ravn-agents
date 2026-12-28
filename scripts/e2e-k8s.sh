@@ -32,11 +32,11 @@ AGENT_ID="$(cat /proc/sys/kernel/random/uuid)"
 
 # Throwaway CA and tokens for this run. Exported before the trap: compose needs
 # them to tear the stack down too.
-scratch=$(mktemp -d)
-E2E_PKI="$scratch/pki"
-mkdir "$E2E_PKI"
-export KUBECONFIG="$scratch/kubeconfig"
-E2E_TEMPLATES="$HERE/templates"
+E2E_WORK="$(mktemp -d)"
+E2E_PKI="$E2E_WORK/pki"
+E2E_TEMPLATES="$E2E_WORK/templates"
+export KUBECONFIG="$E2E_WORK/kubeconfig"
+mkdir -p "$E2E_PKI" "$E2E_TEMPLATES"
 E2E_ALERT_TOKEN=""
 cluster_args=()
 executor_host=ravn-dev
@@ -45,9 +45,7 @@ if [[ ${E2E_DRAIN:-0} == 1 ]]; then
   E2E_ALERT_TOKEN=$(openssl rand -hex 24)
   executor_host=$CLUSTER
   controller_host=$CLUSTER
-  E2E_TEMPLATES="$scratch/templates"
-  mkdir "$E2E_TEMPLATES"
-  cp templates/*.toml examples/remediation-templates/alert-node-{drain,uncordon}.toml "$E2E_TEMPLATES/"
+  cp examples/remediation-templates/alert-node-{drain,uncordon}.toml "$E2E_TEMPLATES/"
   cluster_args=(--agents 1 --k3s-arg '--node-taint=ravn-drain-test=true:NoSchedule@agent:0')
 fi
 export E2E_TEMPLATES E2E_ALERT_TOKEN
@@ -102,15 +100,55 @@ cleanup() {
   fi
   if [[ -n $forward_pid ]]; then kill "$forward_pid" 2>/dev/null || true; fi
   log "cleanup"
-  if [[ -n $cluster_created ]]; then k3d cluster delete "$CLUSTER" >/dev/null 2>&1 || true; fi
-  $COMPOSE down -v >/dev/null 2>&1 || true
-  rm -rf "$scratch"
+  if [[ -n $cluster_created ]]; then k3d cluster delete "$CLUSTER" || status=1; fi
+  $COMPOSE down -v || status=1
+  rm -rf "$E2E_WORK"
+  exit "$status"
 }
 trap cleanup EXIT
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
   -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
   -subj "/CN=ravn-e2e-ca" -keyout "$E2E_PKI/ca.key" -out "$E2E_PKI/ca.crt" 2>/dev/null
+
+# Each synthetic Warning is scoped to one healthy test target. These templates
+# exist only in the directory mounted by this Compose project.
+cp templates/*.toml "$E2E_TEMPLATES/"
+for name in recovery-applied recovery-competing relative-scale; do
+  {
+    cat <<TOML
+id = "e2e-$name"
+version = 1
+title = "Exercise $name"
+risk_tier = "guarded"
+TOML
+    if [[ $name != relative-scale ]]; then
+      echo 'rollback = { previous_revision = { namespace = "{{ns}}", deployment = "{{app}}" } }'
+    fi
+    cat <<TOML
+[match]
+source = "kube_workload"
+conditions = { "payload.reason" = "RavnRecoveryTest", "payload.namespace" = "ravn-test", "payload.object_kind" = "Deployment", "payload.name" = "$name" }
+[parameters]
+ns = { type = "string", from = "payload.namespace" }
+app = { type = "string", from = "payload.name" }
+[[steps]]
+namespace = "{{ns}}"
+deployment = "{{app}}"
+TOML
+    if [[ $name == relative-scale ]]; then
+      printf '%s\n' 'capability = "scale_deployment"' 'replicas = 5'
+    else
+      cat <<'TOML'
+capability = "restart_deployment"
+[verify]
+check = { capability = "deployment_state", namespace = "{{ns}}", deployment = "{{app}}" }
+equals = "IntentionallyUnsatisfied"
+timeout_s = 45
+TOML
+    fi
+  } >"$E2E_TEMPLATES/e2e-$name.toml"
+done
 
 log "build runtime image ($IMAGE)"
 docker build -t "$IMAGE" .
@@ -341,6 +379,129 @@ old_gone() { ! kubectl -n ravn-test get pod "$old_pod" >/dev/null 2>&1; }
 wait_for "$old_pod was not deleted" old_gone
 
 log "PASS: K8s controller -> control plane -> Postgres, and the executor healed $old_pod"
+
+kwork() { kubectl -n ravn-test "$@"; }
+executor_sa=system:serviceaccount:ravn-system:ravn-k8s-executor
+check_permission() {
+  local expected=$1 answer rc=0
+  shift
+  answer=$(kwork auth can-i --as="$executor_sa" "$@") || rc=$?
+  [[ $answer == "$expected" && ( $rc == 0 || ( $rc == 1 && $expected == no ) ) ]] ||
+    fail "executor permission $*: expected $expected, got $answer (exit $rc)"
+  log "executor permission $*: $answer"
+}
+for verb in get patch; do
+  check_permission yes "$verb" deployments.apps
+  check_permission yes "$verb" deployments.apps --subresource=scale
+done
+for verb in get list; do check_permission yes "$verb" replicasets.apps; done
+for resource in replicasets.apps horizontalpodautoscalers.autoscaling; do
+  for verb in create patch update delete; do check_permission no "$verb" "$resource"; done
+done
+for verb in update delete; do check_permission no "$verb" deployments.apps; done
+
+live_deployment() { kwork get deployment "$name" -o json; }
+template_of() { jq -cS '.spec.template'; }
+template_digest() { sha256sum | cut -d' ' -f1; }
+owned_revision_ready() {
+  local current
+  current=$(live_deployment) || return 1
+  uid=$(jq -er '.metadata.uid' <<<"$current") || return 1
+  revision=$(jq -er '.metadata.annotations["deployment.kubernetes.io/revision"] | select(tonumber > 0)' <<<"$current") || return 1
+  kwork get rs -o json | jq -e --arg uid "$uid" --arg rev "$revision" '
+    [.items[] | select(.metadata.annotations["deployment.kubernetes.io/revision"] == $rev
+      and any(.metadata.ownerReferences[]?; .controller == true and .uid == $uid))] | length == 1' >/dev/null
+}
+pending_test_proposal() {
+  remediation=$(api /api/remediations | jq -er --arg id "$AGENT_ID" --arg tpl "e2e-$name" '
+    first(.[] | select(.proposal.agent_id == $id and .proposal.template_id == $tpl
+      and .decision.decision == "pending") | .proposal.id)') && [[ -n $remediation ]]
+}
+command_result() {
+  record=$(api "/api/remediations/$remediation") &&
+    jq -e --arg cmd "$command" '.command_id == $cmd and .result_status != null' <<<"$record" >/dev/null
+}
+forward_or_report() {
+  forward=$(live_deployment | template_of) || return 1
+  [[ $forward != "$original" ]] || command_result
+}
+assert_report() {
+  local status=$1 disposition=$2
+  wait_for "no executor result for $command" command_result
+  log "command $command: $(jq -c '{result_status,detail,observed_state}' <<<"$record")"
+  jq -e --arg s "$status" --arg d "$disposition" '.result_status == $s and (.detail | contains($d))' \
+    <<<"$record" >/dev/null || fail "$command expected $status with $disposition"
+  api "/api/remediations/$remediation/transitions" | jq -e --argjson r "$record" '
+    [.[] | select(.kind == "result") | .detail | {command_id,status,detail,observed_state,finished_at}] ==
+    [{command_id:$r.command_id, status:$r.result_status, detail:$r.detail,
+      observed_state:$r.observed_state, finished_at:$r.finished_at}]' >/dev/null ||
+    fail "result transition differs from the command result for $command"
+}
+
+for name in recovery-applied recovery-competing relative-scale; do
+  replicas=1
+  if [[ $name == relative-scale ]]; then replicas=2; fi
+  kwork create deployment "$name" --image=busybox:1.36 --replicas="$replicas" -- sleep 3600
+  kwork rollout status "deployment/$name" --timeout=150s
+  if [[ $name == relative-scale ]]; then
+    kwork autoscale deployment "$name" --name=traffic --min=2 --max=2
+    kwork get hpa traffic -o json | jq -e --arg n "$name" '
+      .spec.scaleTargetRef.name == $n and .spec.minReplicas == 2 and .spec.maxReplicas == 2' >/dev/null
+  fi
+  wait_for "no current owned ReplicaSet for $name" owned_revision_ready
+  initial=$(live_deployment)
+  original=$(template_of <<<"$initial")
+  log "$name UID $uid pinned revision $revision original $(template_digest <<<"$original")"
+  kwork create -f - <<YAML
+apiVersion: v1
+kind: Event
+metadata: {name: e2e-$name, namespace: ravn-test}
+type: Warning
+reason: RavnRecoveryTest
+involvedObject: {apiVersion: apps/v1, kind: Deployment, name: $name, namespace: ravn-test, uid: "$uid"}
+source: {component: ravn-e2e}
+message: Trigger the scoped recovery acceptance test
+count: 1
+YAML
+  wait_for "no proposal for $name" pending_test_proposal
+  preview=$(api "/api/remediations/$remediation/preview")
+  jq -e --arg n "$name" '.steps | length == 1 and .[0].namespace == "ravn-test" and .[0].deployment == $n' \
+    <<<"$preview" >/dev/null
+  if [[ $name == relative-scale ]]; then
+    jq -e '.steps[0].capability == "scale_deployment" and .steps[0].replicas == 5 and .rollback == "none"' <<<"$preview" >/dev/null
+  else
+    jq -e --arg n "$name" '.rollback == {previous_revision:{namespace:"ravn-test",deployment:$n}}
+      and .steps[0].capability == "restart_deployment" and .verify.check.deployment == $n' <<<"$preview" >/dev/null
+  fi
+  command=$(api "/api/remediations/$remediation/approve" -X POST | jq -er 'select(.approved) | .command_id')
+  log "approved $name as command $command"
+  if [[ $name == relative-scale ]]; then
+    assert_report failed "per-step limit 4 from 2"
+    live_deployment | jq -e --argjson initial "$initial" '
+      .spec.replicas == 2 and .metadata.generation == $initial.metadata.generation' >/dev/null ||
+      fail "oversized scale changed the Deployment"
+    continue
+  fi
+  wait_for "no forward restart or terminal result for $command" forward_or_report
+  if [[ $name == recovery-competing ]]; then
+    [[ $forward != "$original" ]] || fail "competing rollout requires an observed forward write"
+    jq -e '.metadata.annotations["kubectl.kubernetes.io/restartedAt"]' <<<"$forward" >/dev/null
+    expected=$(kwork patch deploy "$name" --type merge -o json \
+      -p '{"spec":{"template":{"metadata":{"annotations":{"e2e-operator":"during-verify"}}}}}' | template_of)
+    jq -e '.metadata.annotations["e2e-operator"] == "during-verify"' <<<"$expected" >/dev/null
+    assert_report frozen "restore refused"
+  else
+    expected=$original
+    assert_report failed "restore applied"
+    [[ $forward != "$original" ]] || fail "did not observe the accepted forward restart"
+  fi
+  jq -e --arg uid "$uid" --arg target "ravn-test/$name" --arg rev "revision $revision" '
+    .observed_state != null and (.detail | contains($uid) and contains($target) and contains($rev))' <<<"$record" >/dev/null
+  final=$(live_deployment)
+  [[ $(jq -r .metadata.uid <<<"$final") == "$uid" && $(template_of <<<"$final") == "$expected" ]] ||
+    fail "unexpected final Deployment identity or template"
+  log "$name forward $(template_digest <<<"$forward") final $(template_digest <<<"$expected")"
+done
 
 if [[ ${E2E_DRAIN:-0} == 1 ]]; then
   worker="k3d-${CLUSTER}-agent-0"

@@ -15,6 +15,7 @@ import {
   nextEventCursor,
   previewErrorMessage,
   previewRemediation,
+  rollbackText,
   safeRunbookUrl,
 } from "./api.ts";
 
@@ -51,6 +52,13 @@ test("previewRemediation fetches the encoded id and names both 404 causes", asyn
   assert.equal(capabilityText(preview.steps[0]), "restart_unit unit=nginx.service");
   const err = await previewRemediation("gone").catch((e: unknown) => e);
   assert.match(previewErrorMessage(err), /update ravn-server.*no longer exists/);
+});
+
+test("rollback preview names the approved Deployment and keeps legacy policies readable", () => {
+  assert.equal(rollbackText("none"), "none");
+  assert.equal(rollbackText("nix_generation"), "nix_generation");
+  assert.equal(rollbackText({ previous_revision: { namespace: "payments", deployment: "web" } }),
+    "Restore the pre-command pod template of Deployment payments/web if verification fails");
 });
 
 const events = (...ids: string[]) => ids.map((id) => ({ id, occurred_at: `t-${id}` }));

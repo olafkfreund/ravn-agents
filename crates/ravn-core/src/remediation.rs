@@ -172,7 +172,7 @@ pub fn cleanup_root(
     preconditions: &[Condition],
     steps: &[Capability],
     verify: Option<&Verify>,
-    rollback: Rollback,
+    rollback: &Rollback,
 ) -> Result<Option<CleanupRoot>, TemplateError> {
     if let ([], [Capability::CleanupTmp { root, .. }], None, Rollback::None) =
         (preconditions, steps, verify, rollback)
@@ -457,7 +457,7 @@ fn default_verify_timeout() -> u64 {
 }
 
 /// What to do if verification fails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Rollback {
     /// No rollback (the remediation is idempotent/safe).
@@ -465,6 +465,95 @@ pub enum Rollback {
     None,
     /// Roll the host back to its previous NixOS generation — the universal net.
     NixGeneration,
+    /// Restore the exact pre-write Deployment template on terminal verify failure.
+    PreviousRevision {
+        namespace: String,
+        deployment: String,
+    },
+}
+
+impl Rollback {
+    pub fn resolve(&self, values: &BTreeMap<String, String>) -> Result<Self, RenderError> {
+        if let Self::PreviousRevision {
+            namespace,
+            deployment,
+        } = self
+        {
+            let (namespace, deployment) = resolve_ns_deployment(namespace, deployment, values)?;
+            Ok(Self::PreviousRevision {
+                namespace,
+                deployment,
+            })
+        } else {
+            Ok(self.clone())
+        }
+    }
+
+    /// Validate the concrete authority at both signing and execution.
+    pub fn validate(
+        &self,
+        tier: RiskTier,
+        preconditions: &[Condition],
+        steps: &[Capability],
+        verify: Option<&Verify>,
+    ) -> Result<(), RenderError> {
+        if let Self::PreviousRevision {
+            namespace,
+            deployment,
+        } = self
+        {
+            if !is_valid_k8s_label(namespace) || !is_valid_k8s_label(deployment) {
+                return Err(RenderError::InvalidRollback);
+            }
+            self.check_scope(tier, preconditions, steps, verify, |a, b| a == b)?;
+        }
+        Ok(())
+    }
+
+    fn check_scope(
+        &self,
+        tier: RiskTier,
+        preconditions: &[Condition],
+        steps: &[Capability],
+        verify: Option<&Verify>,
+        matches: impl Fn(&str, &str) -> bool,
+    ) -> Result<(), RenderError> {
+        let Self::PreviousRevision {
+            namespace,
+            deployment,
+        } = self
+        else {
+            return Ok(());
+        };
+        let target = |ns: &str, name: &str| matches(ns, namespace) && matches(name, deployment);
+        let read = |c: &Capability| {
+            matches!(c,
+            Capability::DeploymentState { namespace, deployment } if target(namespace, deployment))
+        };
+        let mut writes = 0;
+        for step in steps {
+            match step {
+                Capability::RestartDeployment {
+                    namespace,
+                    deployment,
+                }
+                | Capability::RolloutUndo {
+                    namespace,
+                    deployment,
+                } if target(namespace, deployment) => writes += 1,
+                other if read(other) => (),
+                _ => return Err(RenderError::InvalidRollback),
+            }
+        }
+        if tier < RiskTier::Guarded
+            || writes != 1
+            || !verify.is_some_and(|v| read(&v.check))
+            || !preconditions.iter().all(|c| read(&c.check))
+        {
+            return Err(RenderError::InvalidRollback);
+        }
+        Ok(())
+    }
 }
 
 /// The kind of a declared template parameter. Only strings exist in P1.
@@ -599,7 +688,7 @@ impl Template {
             &self.preconditions,
             &self.steps,
             self.verify.as_ref(),
-            self.rollback,
+            &self.rollback,
         )?;
         for (path, matcher) in &self.match_.conditions {
             matcher.validate(path)?;
@@ -643,6 +732,10 @@ impl Template {
             .steps
             .iter()
             .map(Capability::min_risk_tier)
+            .chain(
+                matches!(self.rollback, Rollback::PreviousRevision { .. })
+                    .then_some(RiskTier::Guarded),
+            )
             .max()
             .unwrap_or(RiskTier::Safe);
         if self.risk_tier < floor {
@@ -651,12 +744,40 @@ impl Template {
                 floor,
             });
         }
+        if let Rollback::PreviousRevision {
+            namespace,
+            deployment,
+        } = &self.rollback
+        {
+            for token in placeholders_in_str(namespace)
+                .into_iter()
+                .chain(placeholders_in_str(deployment))
+            {
+                if !self.parameters.contains_key(&token) {
+                    return Err(TemplateError::UndeclaredParameter(token));
+                }
+            }
+            self.rollback
+                .check_scope(
+                    self.risk_tier,
+                    &self.preconditions,
+                    &self.steps,
+                    self.verify.as_ref(),
+                    |a, b| {
+                        let parameterized = |s: &str| !placeholders_in_str(s).is_empty();
+                        (is_valid_k8s_label(a) || parameterized(a))
+                            && (is_valid_k8s_label(b) || parameterized(b))
+                            && (a == b || parameterized(a) || parameterized(b))
+                    },
+                )
+                .map_err(|_| TemplateError::InvalidRollback)?;
+        }
         if let Some((node, _)) = drain_shape(
             self.risk_tier,
             &self.preconditions,
             &self.steps,
             self.verify.as_ref(),
-            self.rollback,
+            &self.rollback,
         )? {
             if placeholders_in_str(node).is_empty() && !is_valid_k8s_subdomain(node) {
                 return Err(TemplateError::InvalidDrain);
@@ -671,7 +792,7 @@ fn drain_shape<'a>(
     preconditions: &[Condition],
     steps: &'a [Capability],
     verify: Option<&Verify>,
-    rollback: Rollback,
+    rollback: &Rollback,
 ) -> Result<Option<(&'a str, bool)>, TemplateError> {
     let drain = |cap: &Capability| matches!(cap, Capability::DrainNode { .. });
     if preconditions.iter().any(|c| drain(&c.check)) || verify.is_some_and(|v| drain(&v.check)) {
@@ -695,7 +816,7 @@ fn drain_shape<'a>(
             && node == checked
             && equals == "true"
             && verify.is_none()
-            && rollback == Rollback::None
+            && rollback == &Rollback::None
         {
             return Ok(Some((node, *allow_empty_dir)));
         }
@@ -706,6 +827,7 @@ fn drain_shape<'a>(
 /// Why a [`Template`] failed validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TemplateError {
+    InvalidRollback,
     InvalidDrain,
     BadMatcher(String),
     CleanupShape,
@@ -727,6 +849,7 @@ pub enum TemplateError {
 impl std::fmt::Display for TemplateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            TemplateError::InvalidRollback => RenderError::InvalidRollback.fmt(f),
             TemplateError::InvalidDrain => f.write_str("drain requires a sole dangerous step, same-node cordon check, no verify and no rollback"),
             TemplateError::CleanupShape => {
                 f.write_str("cleanup_tmp requires one step, no checks and no rollback")
@@ -826,13 +949,17 @@ pub fn is_valid_k8s_subdomain(s: &str) -> bool {
 /// Failure resolving `{{param}}` placeholders against supplied values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderError {
+    InvalidRollback,
     /// A placeholder had no supplied value.
     MissingValue(String),
     /// A Kubernetes identifier failed RFC 1123 validation (DNS subdomain for nodes,
     /// single label for other fields). The tuple is `(field_name, invalid_value)`.
     InvalidKubeIdentifier(String, String),
     /// A numeric field is outside its bound (#247).
-    OutOfBounds { field: String, value: u64 },
+    OutOfBounds {
+        field: String,
+        value: u64,
+    },
     /// A systemd unit name failed [`is_valid_unit`] (#247).
     InvalidUnit(String),
 }
@@ -840,6 +967,7 @@ pub enum RenderError {
 impl std::fmt::Display for RenderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            RenderError::InvalidRollback => f.write_str("previous_revision requires a guarded restart or rollout undo and DeploymentState verification on a single valid Deployment target"),
             RenderError::MissingValue(p) => {
                 write!(f, "no value supplied for parameter {{{{{p}}}}}")
             }
@@ -1022,7 +1150,7 @@ impl CommandEnvelope {
             &self.preconditions,
             &self.steps,
             self.verify.as_ref(),
-            self.rollback,
+            &self.rollback,
         )
     }
 
@@ -1189,6 +1317,13 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn previous_revision_wire_round_trip() {
+        let wire = serde_json::json!({"previous_revision":{"namespace":"test","deployment":"web"}});
+        let policy: Rollback = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(policy).unwrap(), wire);
+    }
 
     #[test]
     fn drain_template_requires_same_target_and_dangerous_shape() {
@@ -1564,6 +1699,16 @@ mod tests {
         let env: CommandEnvelope = serde_json::from_str(json).unwrap();
         assert!(env.preconditions.is_empty());
         assert_eq!(env.rollback, Rollback::None);
+        let canonical = r#"{"command_id":"018f0000-0000-7000-8000-000000000000","agent_id":"018f0000-0000-7000-8000-000000000001","template_id":"failed-unit-restart","template_version":3,"risk_tier":"safe","preconditions":[],"steps":[{"capability":"restart_unit","unit":"nginx.service"}],"verify":null,"rollback":"none","approval_ref":{"kind":"policy_auto"},"nonce":"n","issued_at":"2026-06-05T00:00:00Z","expires_at":"2026-06-05T00:05:00Z"}"#;
+        assert_eq!(env.signing_payload(), canonical.as_bytes());
+        let mut env = env;
+        env.rollback = Rollback::NixGeneration;
+        assert_eq!(
+            env.signing_payload(),
+            canonical
+                .replace("\"none\"", "\"nix_generation\"")
+                .as_bytes()
+        );
     }
 
     #[test]

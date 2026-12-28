@@ -507,6 +507,43 @@ Credentials and the command ledger are stored on a PersistentVolumeClaim
 `ravn-executor-enroll` Secret. If the PVC is lost or `clusterAgentId` changes,
 delete the old agent in the portal (or recreate the PVC) so it can re-enroll.
 
+### Pinned Deployment recovery
+
+To authorize a rollback after failed verification, put the following declaration
+at the root of a template, before its first TOML table. Declare both parameters
+and use their resolved namespace and Deployment throughout the template.
+
+```toml
+risk_tier = "guarded"
+rollback = { previous_revision = { namespace = "{{namespace}}", deployment = "{{deployment}}" } }
+```
+
+Use exactly one `restart_deployment` or explicit `rollout_undo` write and a
+`deployment_state` verify. Preconditions and read-only steps may only check
+that same Deployment with `deployment_state`. The portal shows the target
+before approval. After preconditions pass, the executor pins the live
+Deployment's template and revision before writing, including for an explicit
+undo. It attempts one conditional restore only on terminal verification failure.
+
+`Failed` with **restore applied** means Kubernetes accepted the saved template.
+Check rollout health separately. `Frozen` means recovery was refused, failed
+or had an unknown outcome. Inspect the reported UID, pinned revision and live
+template before intervening. Keep the executor's credential PVC across restarts
+so redelivery cannot repeat a write.
+
+The raw `ravn-executor-deployment-restarter` Role alone lacks ReplicaSet reads.
+Bind `ravn-executor-rollout-undoer` in every target namespace for its existing
+ReplicaSet `get,list` and Deployment `get,patch` grants, including for a restart
+with recovery. The full raw manifest already binds it in `ravn-test`. The
+Helm executor already has these permissions.
+
+A `scale_deployment` step uses `get,patch` on `deployments/scale`. Each increase
+can at most double the current desired replicas, up to 20. Zero can grow to
+one. An equal in-range target succeeds without a write. Scale-downs and stale
+writes fail. The same bounds apply to HPA-managed workloads regardless of the
+HPA name. The executor needs no HPA permissions, and the HPA may reconcile an
+accepted change. Scale steps cannot authorize pod-template recovery.
+
 ### Enable cordon and uncordon
 
 Upgrade the in-cluster executor first so it understands the signed node

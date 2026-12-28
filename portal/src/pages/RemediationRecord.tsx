@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
 import { EventContent } from "../components/EventDrawer";
-import { capabilityText, getRemediation, listTransitions, previewErrorMessage, previewRemediation, remediationErrorMessage, safeRunbookUrl } from "../lib/api";
+import { capabilityText, getRemediation, listTransitions, previewErrorMessage, previewRemediation, remediationErrorMessage, rollbackText, safeRunbookUrl } from "../lib/api";
 import { absoluteTime, relativeTime } from "../lib/format";
 
 export function RunbookLink({ url }: { url?: string | null }) {
@@ -78,7 +78,7 @@ export function RemediationRecord() {
                   {previewQ.data.verify.timeout_s}s
                 </div>
               )}
-              <div className="text-fg-mute">rollback: {previewQ.data.rollback}</div>
+              <div className="text-fg-mute">rollback: {rollbackText(previewQ.data.rollback)}</div>
             </div>
           )}
         </div>

@@ -55,8 +55,8 @@ const VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Boxed, pinned future returned by [`CapabilityExecutor::run`]. Using a boxed
 /// future makes the trait dyn-compatible so callers can accept
 /// `&dyn CapabilityExecutor` without monomorphising the entire call chain.
-pub type ExecFuture<'a> =
-    Pin<Box<dyn std::future::Future<Output = Result<Option<String>, ExecError>> + Send + 'a>>;
+pub type ExecFuture<'a, T = Option<String>> =
+    Pin<Box<dyn std::future::Future<Output = Result<T, ExecError>> + Send + 'a>>;
 
 /// Status and operator detail from one deadline-bound node drain.
 pub type DrainFuture<'a> =
@@ -75,6 +75,15 @@ pub trait CapabilityExecutor: Send + Sync {
     }
 
     fn run<'a>(&'a self, cap: &'a Capability) -> ExecFuture<'a>;
+
+    /// Capture the validated mutation's recovery target before any step runs.
+    fn prepare_previous_revision<'a>(&'a self, _step: &'a Capability) -> ExecFuture<'a, ()> {
+        Box::pin(async { Err(ExecError("previous_revision unsupported".into())) })
+    }
+    /// Consume the capture and report the disposition of one conditional restore.
+    fn restore_previous_revision(&self) -> ExecFuture<'_, String> {
+        Box::pin(async { Err(ExecError("previous_revision unsupported".into())) })
+    }
 
     fn drain<'a>(
         &'a self,
@@ -195,7 +204,8 @@ fn envelope_contains_kube_capability(env: &CommandEnvelope) -> bool {
                 | Capability::DeploymentState { .. }
         )
     };
-    env.preconditions.iter().any(|c| is_kube(&c.check))
+    matches!(env.rollback, Rollback::PreviousRevision { .. })
+        || env.preconditions.iter().any(|c| is_kube(&c.check))
         || env.steps.iter().any(is_kube)
         || env.verify.as_ref().is_some_and(|v| is_kube(&v.check))
 }
@@ -239,6 +249,21 @@ pub async fn handle_command(
     if let Err(e) = verify_envelope_with(ring, env, Utc::now()) {
         return reject(e.to_string());
     }
+
+    if let Err(e) = env.rollback.validate(
+        env.risk_tier,
+        &env.preconditions,
+        &env.steps,
+        env.verify.as_ref(),
+    ) {
+        return reject(e.to_string());
+    }
+    let recovery = matches!(env.rollback, Rollback::PreviousRevision { .. });
+    let skipped = if recovery {
+        "; restore not attempted"
+    } else {
+        ""
+    };
 
     // 2. Validate every targeted identifier before doing anything (preconditions,
     //    steps, and the verify check). Covers both systemd unit names and
@@ -295,7 +320,7 @@ pub async fn handle_command(
         &env.preconditions,
         &env.steps,
         env.verify.as_ref(),
-        env.rollback,
+        &env.rollback,
     ) {
         Err(e) => return reject(e.to_string()),
         Ok(Some(root)) => {
@@ -323,14 +348,25 @@ pub async fn handle_command(
                     return make_result(
                         ActionStatus::PreconditionFailed,
                         Some(format!(
-                            "precondition failed: expected {:?}, observed {:?}",
+                            "precondition failed: expected {:?}, observed {:?}{skipped}",
                             cond.equals, observed
                         )),
                         Some(observed),
                     );
                 }
             }
-            Err(e) => return fail(format!("precondition check errored: {e}"), None),
+            Err(e) => return fail(format!("precondition check errored: {e}{skipped}"), None),
+        }
+    }
+
+    if recovery {
+        let step = env
+            .steps
+            .iter()
+            .find(|step| !step.is_read_only())
+            .expect("validated recovery scope");
+        if let Err(e) = executor.prepare_previous_revision(step).await {
+            return fail(format!("preparation failed: {e}{skipped}"), None);
         }
     }
 
@@ -341,7 +377,7 @@ pub async fn handle_command(
                 return make_result(ActionStatus::Succeeded, detail, None)
             }
             Ok(_) => {}
-            Err(e) => return fail(format!("step failed: {e}"), None),
+            Err(e) => return fail(format!("step failed: {e}{skipped}"), None),
         }
     }
 
@@ -351,6 +387,7 @@ pub async fn handle_command(
     if let Some(verify) = &env.verify {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(verify.timeout_s);
 
+        let mut last = String::new();
         loop {
             match executor.run(&verify.check).await {
                 Ok(observed) => {
@@ -366,11 +403,14 @@ pub async fn handle_command(
                         );
                         return perform_rollback(executor, env, detail, observed).await;
                     }
+                    if recovery {
+                        last = observed;
+                    }
                     tokio::time::sleep(VERIFY_POLL_INTERVAL).await;
                 }
                 Err(e) => {
                     let detail = format!("verify check errored: {e}");
-                    return perform_rollback(executor, env, detail, String::new()).await;
+                    return perform_rollback(executor, env, detail, last).await;
                 }
             }
         }
@@ -399,6 +439,15 @@ async fn perform_rollback(
     };
 
     match env.rollback {
+        Rollback::PreviousRevision { .. } => {
+            let (status, outcome) = match executor.restore_previous_revision().await {
+                Ok(detail) => (ActionStatus::Failed, detail),
+                Err(e) => (ActionStatus::Frozen, e.0),
+            };
+            let detail: String = verify_detail.chars().take(256).collect();
+            let outcome: String = outcome.chars().take(512).collect();
+            finished(status, format!("{detail}; {outcome}"))
+        }
         Rollback::None => finished(ActionStatus::Failed, verify_detail),
         Rollback::NixGeneration => match executor.run(&Capability::NixRollback).await {
             Ok(_) => finished(
@@ -1064,6 +1113,250 @@ mod tests {
         env
     }
 
+    #[derive(Default)]
+    struct RecoveryRecorder {
+        calls: Mutex<Vec<&'static str>>,
+        reads: Mutex<std::collections::VecDeque<Result<&'static str, &'static str>>>,
+        fail: Option<&'static str>,
+    }
+
+    impl RecoveryRecorder {
+        fn call(&self, phase: &'static str) -> Result<(), ExecError> {
+            self.calls.lock().unwrap().push(phase);
+            if self.fail == Some(phase) {
+                return Err(ExecError(phase.into()));
+            }
+            Ok(())
+        }
+    }
+
+    impl CapabilityExecutor for RecoveryRecorder {
+        fn prepare_previous_revision<'a>(&'a self, _: &'a Capability) -> ExecFuture<'a, ()> {
+            Box::pin(async { self.call("prepare") })
+        }
+        fn restore_previous_revision(&self) -> ExecFuture<'_, String> {
+            Box::pin(async {
+                self.call("restore")?;
+                Ok("restore applied".into())
+            })
+        }
+        fn run<'a>(&'a self, cap: &'a Capability) -> ExecFuture<'a> {
+            Box::pin(async move {
+                if cap.is_read_only() {
+                    self.call("read")?;
+                    self.reads
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .expect("unexpected read")
+                        .map(|s| Some(s.into()))
+                        .map_err(|s| ExecError(s.into()))
+                } else {
+                    self.call("write")?;
+                    Ok(None)
+                }
+            })
+        }
+    }
+
+    fn recovery_command(key: &SigningKey) -> CommandEnvelope {
+        let mut env = signed_restart_envelope(key, None);
+        env.risk_tier = RiskTier::Guarded;
+        env.rollback = Rollback::PreviousRevision {
+            namespace: "test".into(),
+            deployment: "web".into(),
+        };
+        env.steps = vec![Capability::RestartDeployment {
+            namespace: "test".into(),
+            deployment: "web".into(),
+        }];
+        env.verify = Some(Verify {
+            check: Capability::DeploymentState {
+                namespace: "test".into(),
+                deployment: "web".into(),
+            },
+            equals: "Available".into(),
+            timeout_s: 0,
+        });
+        sign_envelope(key, &mut env);
+        env
+    }
+
+    #[tokio::test]
+    async fn previous_revision_restores_on_terminal_mismatch() {
+        let key = generate_signing_key();
+        let env = recovery_command(&key);
+        let exec = RecoveryRecorder::default();
+        exec.reads.lock().unwrap().push_back(Ok("Progressing"));
+        let result = handle_command(&exec, &ring_of(&key), &env).await;
+        assert_eq!(result.status, ActionStatus::Failed, "{:?}", result.detail);
+        assert_eq!(result.observed_state.as_deref(), Some("Progressing"));
+        assert_eq!(
+            *exec.calls.lock().unwrap(),
+            ["prepare", "write", "read", "restore"]
+        );
+    }
+
+    #[tokio::test]
+    async fn previous_revision_only_terminal_verify_can_restore() {
+        use ActionStatus::*;
+        let key = generate_signing_key();
+        for (precondition, fail, reads, expected, calls) in [
+            (
+                true,
+                None,
+                vec![Ok("Progressing")],
+                PreconditionFailed,
+                vec!["read"],
+            ),
+            (true, None, vec![Err("unavailable")], Failed, vec!["read"]),
+            (
+                true,
+                Some("prepare"),
+                vec![Ok("Available")],
+                Failed,
+                vec!["read", "prepare"],
+            ),
+            (
+                false,
+                Some("write"),
+                vec![],
+                Failed,
+                vec!["prepare", "write"],
+            ),
+            (
+                false,
+                None,
+                vec![Ok("Progressing"), Ok("Available")],
+                Succeeded,
+                vec!["prepare", "write", "read", "read"],
+            ),
+            (
+                false,
+                None,
+                vec![Err("unavailable")],
+                Failed,
+                vec!["prepare", "write", "read", "restore"],
+            ),
+            (
+                false,
+                Some("restore"),
+                vec![Err("unavailable")],
+                Frozen,
+                vec!["prepare", "write", "read", "restore"],
+            ),
+        ] {
+            let mut env = recovery_command(&key);
+            let verify = env.verify.as_mut().unwrap();
+            verify.timeout_s = 3;
+            if precondition {
+                env.preconditions.push(Condition {
+                    check: verify.check.clone(),
+                    equals: verify.equals.clone(),
+                });
+            }
+            sign_envelope(&key, &mut env);
+            let exec = RecoveryRecorder {
+                reads: Mutex::new(reads.into()),
+                fail,
+                ..Default::default()
+            };
+            let result = handle_command(&exec, &ring_of(&key), &env).await;
+            assert_eq!(result.status, expected, "{:?}", result.detail);
+            assert_eq!(*exec.calls.lock().unwrap(), calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn previous_revision_read_error_retains_last_verify_observation() {
+        let key = generate_signing_key();
+        let mut env = recovery_command(&key);
+        env.verify.as_mut().unwrap().timeout_s = 3;
+        sign_envelope(&key, &mut env);
+        let exec = RecoveryRecorder::default();
+        exec.reads
+            .lock()
+            .unwrap()
+            .extend([Ok("Progressing"), Err("read failed")]);
+        let result = handle_command(&exec, &ring_of(&key), &env).await;
+        assert_eq!(result.status, ActionStatus::Failed);
+        assert_eq!(result.observed_state.as_deref(), Some("Progressing"));
+        assert_eq!(
+            *exec.calls.lock().unwrap(),
+            ["prepare", "write", "read", "read", "restore"]
+        );
+    }
+
+    #[tokio::test]
+    async fn previous_revision_rejects_invalid_signed_scope_before_reads() {
+        let key = generate_signing_key();
+        let base = recovery_command(&key);
+        let mut cases = Vec::new();
+        for rollback in [
+            Rollback::PreviousRevision {
+                namespace: "test".into(),
+                deployment: "other".into(),
+            },
+            Rollback::PreviousRevision {
+                namespace: "".into(),
+                deployment: "web".into(),
+            },
+        ] {
+            cases.push(CommandEnvelope {
+                rollback,
+                ..base.clone()
+            });
+        }
+        cases.push(CommandEnvelope {
+            risk_tier: RiskTier::Safe,
+            ..base.clone()
+        });
+        cases.push(CommandEnvelope {
+            steps: vec![base.steps[0].clone(); 2],
+            ..base.clone()
+        });
+        cases.push(CommandEnvelope {
+            steps: vec![Capability::ScaleDeployment {
+                namespace: "test".into(),
+                deployment: "web".into(),
+                replicas: 2,
+            }],
+            ..base.clone()
+        });
+        cases.push(CommandEnvelope {
+            verify: None,
+            ..base.clone()
+        });
+        cases.push(CommandEnvelope {
+            preconditions: vec![Condition {
+                check: base.steps[0].clone(),
+                equals: "".into(),
+            }],
+            ..base.clone()
+        });
+        cases.push(CommandEnvelope {
+            expires_at: Utc::now() - chrono::Duration::seconds(1),
+            ..base.clone()
+        });
+        for mut env in cases {
+            sign_envelope(&key, &mut env);
+            let exec = RecoveryRecorder::default();
+            assert_eq!(
+                handle_command(&exec, &ring_of(&key), &env).await.status,
+                ActionStatus::Rejected
+            );
+            assert!(exec.calls.lock().unwrap().is_empty());
+        }
+        let exec = RecoveryRecorder::default();
+        assert_eq!(
+            handle_command(&exec, &ring_of(&generate_signing_key()), &base)
+                .await
+                .status,
+            ActionStatus::Rejected
+        );
+        assert!(exec.calls.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn happy_path_runs_steps_and_verifies() {
         let key = generate_signing_key();
@@ -1698,6 +1991,11 @@ mod tests {
         // A systemd envelope is not.
         let systemd = signed_envelope(&key, EnvelopeOpts::default());
         assert!(!envelope_contains_kube_capability(&systemd));
+        let policy_only = CommandEnvelope {
+            rollback: recovery_command(&key).rollback,
+            ..systemd
+        };
+        assert!(envelope_contains_kube_capability(&policy_only));
     }
 
     #[tokio::test]

@@ -366,7 +366,13 @@ export interface StepPreview {
   preconditions: { check: ResolvedCapability; equals: string }[];
   steps: ResolvedCapability[];
   verify: { check: ResolvedCapability; equals: string; timeout_s: number } | null;
-  rollback: string;
+  rollback: "none" | "nix_generation" | { previous_revision: { namespace: string; deployment: string } };
+}
+
+export function rollbackText(policy: StepPreview["rollback"]): string {
+  if (typeof policy === "string") return policy;
+  const { namespace, deployment } = policy.previous_revision;
+  return `Restore the pre-command pod template of Deployment ${namespace}/${deployment} if verification fails`;
 }
 
 /** The steps, checks and rollback approval would sign for a proposal. */

@@ -1,0 +1,38 @@
+{
+  "command_id": "66cd72d3-9995-4d66-8fa6-684f00fbe3ae",
+  "agent_id": "899315e9-fa88-4bda-87e2-00b51105b106",
+  "template_id": "restart",
+  "template_version": 1,
+  "risk_tier": "guarded",
+  "preconditions": [],
+  "steps": [
+    {
+      "capability": "restart_deployment",
+      "namespace": "test",
+      "deployment": "web"
+    }
+  ],
+  "verify": {
+    "check": {
+      "capability": "deployment_state",
+      "namespace": "test",
+      "deployment": "web"
+    },
+    "equals": "NeverAvailable",
+    "timeout_s": 0
+  },
+  "rollback": {
+    "previous_revision": {
+      "namespace": "test",
+      "deployment": "web"
+    }
+  },
+  "approval_ref": {
+    "kind": "policy_auto"
+  },
+  "nonce": "fixture",
+  "issued_at": "2026-12-28T00:00:00Z",
+  "expires_at": "9999-12-31T00:00:00Z",
+  "kid": "CwGaUWcZ9GSQhfH3",
+  "sig": "QnKJzTQ104b1Otz4KsiJheWG6f9cl5N39AjloNqG/5QoWe89R+gmDujk/dmvOfLgzvLyE/x2KcPTvtOS4zg3AA=="
+}

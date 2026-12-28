@@ -6,6 +6,21 @@ permalink: /upgrading/
 
 Changes that need action when you upgrade. Newest first.
 
+## Pinned Deployment recovery and scale bounds (#291)
+
+Upgrade the Kubernetes executors and portal first, retaining each executor's
+credential PVC. Then upgrade every control-plane replica before enabling
+templates with a `previous_revision` target. Existing `none` and
+`nix_generation` commands retain their signing format. Check existing scale
+templates against the new per-step limit of twice the live desired count and
+the absolute limit of 20. From zero, only one replica is accepted.
+
+Before downgrading, disable affected templates and wait for signed commands
+to finish or expire. Then downgrade the server, executors and preview clients.
+Keep replay ledgers and audit history. A binary downgrade does not undo an
+accepted Kubernetes patch. Check the UID and live template in the cluster
+when a record reports `Frozen`.
+
 ## Silence and maintenance audit history (#282)
 
 At startup, migration `0020_silence_audit_chain.sql` gives `silence_audit` its
